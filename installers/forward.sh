@@ -703,8 +703,8 @@ PY
 if ! "$MISE" which forward >/dev/null 2>&1; then
     "$MISE" install forward
 fi
-if [[ "$role" = daemon ]] && ! "$MISE" which omp >/dev/null 2>&1; then
-    "$MISE" install "github:sjawhar/oh-my-pi"
+if [[ "$role" = daemon ]]; then
+    "$DOTFILES_DIR/forward/omp-browser-relay" install
 fi
 
 mkdir -p "${HOME}/.config/systemd/user"
@@ -774,7 +774,6 @@ for unit in "${units[@]}"; do
 done
 
 if [ "${1:-}" = daemon ]; then
-    "$MISE" exec "github:sjawhar/oh-my-pi" -- omp browser-relay install --dir "$HOME/.omp/browser-relay/extension"
     if command -v flatpak >/dev/null 2>&1 \
         && flatpak info com.google.Chrome >/dev/null 2>&1; then
         flatpak override --user \

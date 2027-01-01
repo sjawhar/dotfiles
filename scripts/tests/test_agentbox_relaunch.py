@@ -18,7 +18,7 @@ from typing import cast, final
 import pytest
 
 DOTFILES = Path(__file__).resolve().parents[2]
-SID = "01daaaaa-0000-7000-8000-000000000001"
+SID = "01daaaaa-0000-7000-8000-" + os.urandom(6).hex()
 PODS = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
 FAKE = r'''
 import ctypes, json, os, signal, subprocess, sys, time, tty
@@ -482,6 +482,25 @@ def test_dry_run_takes_a_context_only_where_a_config_names_it(h: Harness) -> Non
     assert not h.pending.exists()
 
 
+@pytest.mark.parametrize("config_dir", [None, ".omp-launch"])
+def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness, config_dir: str | None) -> None:
+    h.start("idle", SID, *([f"PI_CONFIG_DIR={config_dir}"] if config_dir else []))
+    db = h.home / (config_dir or ".omp") / "run/daemon/daemon.db"
+    db.parent.mkdir(parents=True)
+    db.touch()
+    omp, mine = h.home / "bin/omp", {"kind": "proc", "owner": SID, "state": "running"}
+    for answer, reason in ((json.dumps({"daemon": {}, "reports": [{"units": [mine]}]}), "jobs (owned service)"),
+                           (json.dumps({"daemon": {}, "reports": [{"units": [{**mine, "owner": PODS}, {**mine, "state": "exited"},
+                                                                            {**mine, "kind": "lsp"}]}]}), "would relaunch"),
+                           (json.dumps({"reports": [{"units": [{**mine, "state": "exited", "exitReason": "daemon exited"}]}]}),
+                            "UNKNOWN: no omp daemon answered"), ("", "UNKNOWN: omp ps --all --json could not be read")):
+        _ = omp.write_text(f"#!/bin/bash\n[[ \"$*\" == 'ps --all --json' && $OMP_DAEMON_DIR == {db.parent} ]] && echo '{answer}'\n")
+        omp.chmod(0o700)
+        assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
+    assert not h.pending.exists()
+    assert not h.record()
+
+
 def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:
     h.start("idle")
     meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
@@ -490,6 +509,44 @@ def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:
     assert "jobs (owned service)" in h.launch(SID, "--dry-run")
     assert not h.pending.exists()
     assert not h.record()
+
+
+@pytest.mark.parametrize(("env", "daemon", "reason"), [
+    ((), "home/.omp/run/daemon", "jobs (owned service)"),
+    (("PI_CONFIG_DIR=.omp-launch",), "home/.omp-launch/run/daemon", "jobs (owned service)"),
+    (("OMP_CONFIG_ROOT={root}/config",), "config/run/daemon", "jobs (owned service)"),
+    (("OMP_CONFIG_ROOT=~/config",), "home/config/run/daemon", "jobs (owned service)"),
+    (("XDG_STATE_HOME={root}/state",), "state/omp/run/daemon", "jobs (owned service)"),
+    (("XDG_STATE_HOME={root}/state", "OMP_CONFIG_ROOT={root}/config"), "state/omp/run/daemon", "jobs (owned service)"),
+    (("XDG_STATE_HOME={root}/none",), "home/.omp/run/daemon", "jobs (owned service)"),
+    (("OMP_PROFILE=work",), "home/.omp/run/daemon", "jobs (owned service)"),
+    (("OMP_DAEMON_DIR={root}/daemon",), "daemon", "jobs (owned service)"),
+    (("OMP_DAEMON_DIR={root}/missing/../daemon",), "daemon", "jobs (owned service)"),
+    (("OMP_DAEMON_DIR={root}/via/../daemon",), "daemon", "jobs (owned service)"),
+    (("XDG_STATE_HOME={root}/locked/state",), "home/.omp/run/daemon", "jobs (owned service)"),
+    (("OMP_CONFIG_ROOT={root}/config",), "home/.omp/run/daemon", "would relaunch"),
+    (("XDG_STATE_HOME={root}/state",), "home/.omp/run/daemon", "would relaunch"),
+])
+def test_dry_run_finds_the_omp_19_daemon_where_omp_19_puts_it(h: Harness, env: tuple[str, ...], daemon: str,
+                                                               reason: str) -> None:
+    root = h.home.parent
+    (root / "state/omp").mkdir(parents=True)
+    (root / "state/daemon").mkdir()
+    (root / "locked").mkdir(mode=0o000)
+    (root / "via").symlink_to(root / "state/omp")
+    h.start("idle", SID, *(item.format(root=root) for item in env))
+    db = root / daemon / "daemon.db"
+    db.parent.mkdir(parents=True)
+    db.touch()
+    answer = json.dumps({"daemon": {}, "reports": [{"units": [{"kind": "proc", "owner": SID, "state": "running"}]}]})
+    omp = h.home / "bin/omp"
+    _ = omp.write_text(f"#!/bin/bash\n[[ \"$*\" == 'ps --all --json' && $OMP_DAEMON_DIR == {db.parent} ]] && echo '{answer}'\n")
+    omp.chmod(0o700)
+    try:
+        assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
+    finally:
+        (root / "locked").chmod(0o700)
+    assert not h.pending.exists()
 
 
 def test_already_idle_relaunches_without_an_attention_event(h: Harness) -> None:

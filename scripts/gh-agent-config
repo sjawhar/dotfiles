@@ -2,11 +2,41 @@
 set -euo pipefail
 
 user_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh"
+# The person's gh config directory as gh reads it: gh cleans XDG_CONFIG_HOME/gh as text, so other/link/.. is other. A
+# failed realpath ends the script here (set -e), before it writes anything.
+user_text="$(realpath -ms -- "$user_cfg")"
+[[ -n "$user_text" ]] || { echo "gh-agent-config: realpath gave no path for $user_cfg: it writes nothing." >&2; exit 1; }
 dir="${user_cfg}-agent"
 account="no-user-login-in-agent-sessions"
 token="agent-session-placeholder-not-a-token.gh-must-run-through-dotfiles-shims-gh"
 
 mkdir -p "$dir"
+named="$dir"
+# gh cleans GH_CONFIG_DIR as text (other/link/.. is other to gh), while a file read follows the link and goes up from
+# its target: the physical path names one directory to both. The x keeps a newline at the end of the name, which $(...)
+# drops: a review's gh-agent linked to "gh<newline>" had the person's gh written in its place.
+dir="$(CDPATH='' cd -P -- "$dir" && pwd -P && printf x)"
+dir="${dir%$'\n'x}"
+if [[ "$dir" == *$'\n'* ]]; then
+    echo "gh-agent-config: the physical path of $named holds a newline, which each caller that reads the printed path as a line would cut: it writes nothing there. Make it a directory whose path holds no newline." >&2
+    exit 1
+fi
+# mv -f below would replace the person's own hosts.yml, login and all, where the agent's directory is the person's gh
+# config directory, as a file read finds it or as gh does, or where its hosts.yml is the person's file.
+if [[ "$dir" -ef "$user_cfg" || "$dir" -ef "$user_text" ]]; then
+    echo "gh-agent-config: $named is the person's gh config directory $user_cfg (one is a link to the other, also as gh reads that path, with each .. taken as text): it writes no placeholder login there, which would replace the person's. Make $named a directory of its own." >&2
+    exit 1
+fi
+hosts="$dir/hosts.yml"
+# mv -f moves a file into a directory of that name, a link to one too, and leaves the directory as it is.
+if [[ -d "$hosts" ]]; then
+    echo "gh-agent-config: $hosts is a directory, or a link to one, not the file it writes: it writes nothing in $dir. Move it out of $dir." >&2
+    exit 1
+fi
+if [[ "$hosts" -ef "$user_cfg/hosts.yml" || "$hosts" -ef "$user_text/hosts.yml" ]]; then
+    echo "gh-agent-config: $hosts is the person's own hosts.yml (a link, or the same file): it writes no placeholder login there, which would replace the person's. Give the person's gh config a hosts.yml of its own." >&2
+    exit 1
+fi
 cfg="$dir/config.yml"
 [[ -L "$cfg" && ! -e "$cfg" ]] && rm -f "$cfg"
 if [[ ! -e "$cfg" ]]; then
@@ -16,7 +46,6 @@ if [[ ! -e "$cfg" ]]; then
         : > "$cfg"
     fi
 fi
-hosts="$dir/hosts.yml"
 want="github.com:
     users:
         $account:
@@ -25,10 +54,16 @@ want="github.com:
     user: $account
     oauth_token: $token
 "
-if [[ ! -f "$hosts" || "$(cat "$hosts")"$'\n' != "$want" ]]; then
+# Any byte that differs writes the file again, a newline more at its end or a NUL byte too: shims/gh runs gh on no other
+# file. read -d '' stops at a NUL byte with status 0, and reads to the end with status 1.
+text=""
+if [[ ! -f "$hosts" ]] || { IFS= read -r -d '' text < "$hosts"; } 2> /dev/null || [[ "$text" != "$want" ]]; then
     tmp="$(mktemp "$dir/.hosts.yml.XXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
     printf '%s' "$want" > "$tmp"
     chmod 600 "$tmp"
-    mv -f "$tmp" "$hosts"
+    # -T: a directory, or a link to one, made at hosts.yml since the check above gets no file inside it: mv fails on a
+    # directory, and replaces a link.
+    mv -fT -- "$tmp" "$hosts"
 fi
 printf '%s\n' "$dir"

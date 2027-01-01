@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """shims/omp stops what a session left in its scope when omp ends by a signal, records it, and gives the record to
-a resume of that session. It leaves running omp's daemon broker and the services that broker runs in persist or
-detached mode or for another session.
+a resume of that session. It leaves running omp's daemon broker, the services that broker runs and the processes of
+other sessions.
 
 On 2026-12-14 and -15 one session's omp aborted at its memory ceiling, twice, and its children went on in its scope
 for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand. At 09:02:10Z on 2026-12-24 a
@@ -10,9 +10,17 @@ with it.
 
 Technique: run the shim's own child_scope, scope_cleanup and crash_note functions, taken from shims/omp, in a bash
 started with BoundedTestCase.launch. The cleanup cases use a real systemd user scope whose main process ends by
-SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker case puts a
-stand-in for omp's broker in the scope: a process with omp's broker argument, the runtime directory in its
-environment, and a record (meta.json) for each service it starts, as omp's broker writes them.
+SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker cases put a
+stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
+of the session, one of another session and detached ones that write their unit's output.log. omp 19's daemon also
+runs four units as omp 19 does (its children, each in a process group of its own, with pipes to the daemon), with
+rows in the units table of the daemon.db it holds open (its OMP_DAEMON_DIR names an empty decoy; the rows' labels hold
+a newline and a stop line): a persist unit, whose row starts 50 s off its process, as after a clock step, beside a
+stale lease row with its pid nearer its start; a lease-held unit, whose row starts with it; a unit whose only row is
+a lease row a day older than it; and a unit whose row starts with it and holds it by null. omp 18's broker runs a
+persist service and a session-mode one, each with the record (meta.json) omp 18 writes for it. Each of these forks a
+second process into a session of its own, as `ssh -f` does: the lease-held and session-mode ones' are stopped, the
+others' stay.
 """
 
 from __future__ import annotations
@@ -42,36 +50,86 @@ BROKER_MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
 echo "tool $!" >>"$1"
-OMP_DAEMON_RUNTIME_DIR="$4" setsid bash "$3" "$1" __omp_worker_daemon_broker </dev/null >/dev/null 2>&1 &
+rt=(); [ "$5" = daemons ] && rt=(OMP_DAEMON_RUNTIME_DIR="$4"); [ "$5" = units ] && rt=(OMP_DAEMON_DIR="$4/decoy")
+setsid env "${rt[@]}" bash "$3" "$1" "$4" "$5" "$6" </dev/null >/dev/null 2>&1 &
 echo "broker $!" >>"$1"
 for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
 sleep 1
 eval "$2"
 """ % SESSION
 BROKER = """\
-pids=$1 rt=$OMP_DAEMON_RUNTIME_DIR
-boot=$(cat /proc/sys/kernel/random/boot_id)
-record() { # NAME PID PERSIST DETACHED OWNER
-    printf '{"daemon":{"name":"%%s","pid":%%s,"processStart":"%%s:%%s","state":"running","persist":%%s,"detached":%%s,"owner":"%%s"}}' \\
-        "$1" "$2" "$boot" "$(awk '{print $22}' "/proc/$2/stat")" "$3" "$4" "$5" >"$rt/daemons/$1/meta.json"
-    echo "$1 $2" >>"$pids"
-}
-mkdir -p "$rt/daemons/det" "$rt/daemons/keep" "$rt/daemons/mine" "$rt/daemons/theirs" "$rt/daemons/old"
-PI_TOOL_CALL_ID=call-old setsid -f bash -c 'echo old $$ >>"$0"; exec sleep 600' "$pids" </dev/null >>"$rt/daemons/old/output.log" 2>&1
+pids=$1 dir=$2 units=$3
+mkdir -p "$dir/$units/det" "$dir/$units/old"
+PI_TOOL_CALL_ID=call-old setsid -f bash -c 'echo old $$ >>"$0"; exec sleep 600' "$pids" </dev/null >>"$dir/$units/old/output.log" 2>&1
 PI_TOOL_CALL_ID=call-det setsid bash -c 'setsid -f bash -c "echo escape \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; sleep 600; :' "$pids" \\
-    </dev/null >>"$rt/daemons/det/output.log" 2>&1 &
-record det $! true true %s
-PI_TOOL_CALL_ID=call-keep setsid sleep 600 </dev/null >/dev/null 2>&1 &
-record keep $! true false %s
+    </dev/null >>"$dir/$units/det/output.log" 2>&1 &
+echo "det $!" >>"$pids"
 PI_TOOL_CALL_ID=call-mine setsid sleep 600 </dev/null >/dev/null 2>&1 &
-record mine $! false false %s
+echo "mine $!" >>"$pids"
 OMP_SESSION_ID=%s PI_TOOL_CALL_ID=call-theirs setsid sleep 600 </dev/null >/dev/null 2>&1 &
-record theirs $! false false %s
+echo "theirs $!" >>"$pids"
 OMP_SESSION_ID=%s PI_TOOL_CALL_ID=call-gone setsid -f bash -c 'echo orphan $$ >>"$0"; exec sleep 600' "$pids" </dev/null >/dev/null 2>&1
-for _ in $(seq 100); do grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" && break; sleep 0.1; done
+if [ "$units" = daemons ]; then
+    service() {
+        mkdir -p "$dir/daemons/$1"
+        PI_TOOL_CALL_ID="call-$1" setsid bash -c 'setsid -f bash -c "echo $1child \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; exec sleep 600' \\
+            "$pids" "$1" </dev/null >/dev/null 2>&1 &
+        printf '{"daemon":{"name":"%%s","pid":%%s,"processStart":"%%s:%%s","state":"running","persist":%%s,"detached":false,"owner":"%s"}}' \\
+            "$1" "$!" "$(cat /proc/sys/kernel/random/boot_id)" "$(awk '{print $22}' "/proc/$!/stat")" "$2" >"$dir/daemons/$1/meta.json"
+        echo "$1 $!" >>"$pids"
+    }
+    service keep true
+    service sess false
+fi
+if [ "$units" = units ]; then
+    unit() {
+        exec {out}< <(PI_TOOL_CALL_ID="call-$1" exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' \\
+            bash -c 'setsid -f bash -c "echo $1child \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; exec sleep 600' "$pids" "$1" </dev/null 2>&1)
+        echo "$1 $!" >>"$pids"
+        rows+=("$1" "$!")
+    }
+    rows=()
+    unit unit
+    unit lease
+    unit lost
+    unit odd
+    python3 - "$dir/daemon.db" "$pids" "${rows[@]}" <<'EOF'
+import json, os, sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode = WAL")
+db.execute("CREATE TABLE units (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, scope_key TEXT NOT NULL, "
+           "key TEXT NOT NULL, label TEXT NOT NULL, policy TEXT NOT NULL, proc TEXT, env_hash TEXT, snapshot TEXT NOT NULL, "
+           "pid INTEGER, pid_started_at INTEGER, child_fds TEXT, module_state TEXT, output_offset INTEGER NOT NULL DEFAULT 0, "
+           "owner TEXT, completion TEXT NOT NULL DEFAULT '{}', pending_completions TEXT NOT NULL DEFAULT '[]', "
+           "updated_at INTEGER NOT NULL)")
+btime = next(int(line.split()[1]) for line in open("/proc/stat") if line.startswith("btime "))
+theirs = next(line.split()[1] for line in open(sys.argv[2]) if line.startswith("theirs "))
+held = {"unit": [("persist", 50000), ("leases", -10000)], "lease": [("leases", 0)], "lost": [("leases", -86400000)],
+        "odd": [(None, 0)]}
+args = sys.argv[3:]
+for name, pid in zip(args[0::2], args[1::2]):
+    start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+    for n, (hold, offset) in enumerate(held[name]):
+        policy = {"hold": hold, "idleMs": 0, "onIdle": "stop", "restart": "no", "survive": "exec"}
+        db.execute("INSERT INTO units (id, kind, scope, scope_key, key, label, policy, snapshot, pid, pid_started_at, "
+                   "owner, updated_at) VALUES (?, 'proc', 'global', '', ?, ?, ?, '{}', ?, ?, ?, ?)",
+                   (f"{name}{n}", name, name + "\\nstop\\t" + theirs, json.dumps(policy), int(pid),
+                    btime * 1000 + start * 1000 // os.sysconf("SC_CLK_TCK") + offset,
+                    os.environ["OMP_SESSION_ID"], int(time.time() * 1000)))
+db.commit()
+EOF
+    exec {db}<"$dir/daemon.db"
+fi
+for _ in $(seq 100); do
+    grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" &&
+        { [ "$units" != daemons ] || { grep -q '^keepchild ' "$pids" && grep -q '^sesschild ' "$pids"; }; } &&
+        { [ "$units" != units ] || { grep -q '^unitchild ' "$pids" && grep -q '^leasechild ' "$pids" && grep -q '^lostchild ' "$pids" &&
+            grep -q '^oddchild ' "$pids"; }; } && break
+    sleep 0.1
+done
 echo ready >>"$pids"
 wait
-""" % (SESSION, SESSION, SESSION, OTHER, OTHER, OTHER)
+""" % (OTHER, OTHER, SESSION)
 
 
 def functions() -> str:
@@ -139,15 +197,14 @@ class CrashCleanup(BoundedTestCase):
         self.addCleanup(lambda: [os.kill(pid, 9) for pid in self.alive(pids)])
         return run, sorted(set(pids))
 
-    def run_broker_scope(self) -> tuple[subprocess.CompletedProcess, dict[str, int]]:
-        """A scope whose main process starts a tool process and a broker with its services, then ends by SIGABRT."""
+    def run_broker_scope(self, worker: str, units: str) -> tuple[subprocess.CompletedProcess, dict[str, int]]:
+        """A scope whose main process starts a tool process and a broker (argument WORKER, unit logs under UNITS) with
+        its services, then ends by SIGABRT."""
         labels = self.root / "pids"
         main, broker = self.root / "main.sh", self.root / "broker.sh"
         main.write_text(BROKER_MAIN, encoding="utf-8")
         broker.write_text(BROKER, encoding="utf-8")
-        runtime = self.root / "run" / "daemons" / "c0de"
-        runtime.mkdir(parents=True)
-        run = self.wrapped(str(main), str(labels), "kill -ABRT $$", str(broker), str(runtime))
+        run = self.wrapped(str(main), str(labels), "kill -ABRT $$", str(broker), str(self.root / "daemon"), units, worker)
         pids: dict[str, int] = {}
         for line in labels.read_text(encoding="ascii").splitlines() if labels.exists() else []:
             label, _, pid = line.partition(" ")
@@ -180,12 +237,21 @@ class CrashCleanup(BoundedTestCase):
         self.assertFalse(self.crash_dir.exists())
 
     @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
-    def test_a_signal_end_leaves_the_broker_and_the_services_that_outlive_the_session(self) -> None:
-        run, pids = self.run_broker_scope()
+    def test_a_signal_end_leaves_the_broker_and_its_services(self) -> None:
+        self.check_broker_scope("__omp_worker_daemon", "units")
+
+    @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
+    def test_a_signal_end_leaves_omp_18_s_broker_and_its_services(self) -> None:
+        self.check_broker_scope("__omp_worker_daemon_broker", "daemons")
+
+    def check_broker_scope(self, worker: str, units: str) -> None:
+        run, pids = self.run_broker_scope(worker, units)
         said = run.stdout + run.stderr
         self.assertIn("status=134", run.stdout, said)
-        kept = ("broker", "det", "escape", "keep", "old", "orphan", "theirs")
-        stopped = ("tool", "mine")
+        kept: tuple[str, ...] = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
+        kept += {"daemons": ("keep", "keepchild", "sess"),
+                 "units": ("unit", "unitchild", "lease", "lost", "lostchild", "odd", "oddchild")}[units]
+        stopped = ("tool", {"daemons": "sesschild", "units": "leasechild"}[units])
         self.assertEqual(sorted(pids), sorted(kept + stopped), said)
         self.assertEqual(self.alive([pids[label] for label in stopped]), [], f"a process the session left runs: {said}")
         for label in kept:
@@ -197,6 +263,13 @@ class CrashCleanup(BoundedTestCase):
             self.assertRegex(text, rf"(?m)^pid={pids[label]} ", label)
         for label in kept:
             self.assertRegex(text, rf"(?m)^kept pid={pids[label]} ", label)
+        held = {os.readlink(f"/proc/{pids['broker']}/fd/{fd}") for fd in os.listdir(f"/proc/{pids['broker']}/fd")}
+        for label in ("unit", "lease", "lost", "odd") if units == "units" else ():
+            fields = Path(f"/proc/{pids[label]}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            self.assertEqual((int(fields[1]), int(fields[2])), (pids["broker"], pids[label]), label)
+            for fd in (1, 2):
+                end = os.readlink(f"/proc/{pids[label]}/fd/{fd}")
+                self.assertTrue(end.startswith("pipe:") and end in held, f"{label} fd {fd}: {end}")
 
     def test_a_resume_gets_the_record_once(self) -> None:
         self.crash_dir.mkdir(parents=True)

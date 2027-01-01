@@ -101,10 +101,17 @@ class ForwardInstallerHarness(unittest.TestCase):
             '''printf 'cloudflared installer\\n' >> "$CALL_LOG"
 if [[ -n "${CLOUDFLARED_FAIL:-}" ]]; then exit "$CLOUDFLARED_FAIL"; fi''',
         )
+        self.relay_omp = self.root / "relay-omp"
+        (self.relay_omp / "bin").mkdir(parents=True)
+        write_executable(
+            self.relay_omp / "bin" / "omp",
+            '''[[ "$*" == "browser-relay install --dir $HOME/.omp/browser-relay/extension" ]] || { echo "unexpected omp arguments: $*" >&2; exit 2; }''',
+        )
         write_executable(
             self.dotfiles / "bin" / "mise",
             '''case "$*" in
-                "which forward"|"which omp"|"activate --shims bash"|"exec github:sjawhar/oh-my-pi -- omp browser-relay install --dir $HOME/.omp/browser-relay/extension"|"install github:sjawhar/ctx-memory@0.3.9") exit 0 ;;
+                "where github:sjawhar/oh-my-pi@"*) echo "$RELAY_OMP_DIR" ;;
+                "which forward"|"activate --shims bash"|"install github:sjawhar/ctx-memory@0.3.9") exit 0 ;;
                 *) echo "unexpected mise arguments: $*" >&2; exit 2 ;;
             esac''',
         )
@@ -285,6 +292,7 @@ printf ' %s\\n' "$PS_PPID"''',
             "PS_PPID": "4242",
             "FORWARD_ORYX_SETTLE_SECONDS": "0",
             "FORWARD_ORYX_WAIT_SECONDS": "2",
+            "RELAY_OMP_DIR": str(self.relay_omp),
         }
         self.config = self.config_home / "forward" / "config.toml"
 
@@ -381,24 +389,25 @@ class ForwardInstaller(ForwardInstallerHarness):
 
     def test_daemon_installs_extension_at_the_flatpak_allowed_path(self) -> None:
         log = self.root / "relay-install-args"
-        write_executable(self.dotfiles / "bin/mise", f'''case "$*" in
-            *browser-relay*) printf '%s\\n' "$@" > "{log}" ;;
-        esac''')
-        install = self.install("daemon")
-        self.assertEqual(install.returncode, 0, install.stderr)
-        self.assertEqual(log.read_text().splitlines()[-2:],
-                         ["--dir", str(self.home / ".omp/browser-relay/extension")])
+        extension = self.home / ".omp/browser-relay/extension"
+        write_executable(self.relay_omp / "bin/omp", f'''printf '%s\\n' "$@" > "{log}"
+mkdir -p "{extension}" && rm -f "{extension}/m" && : >"{extension}/m"''')
+        for _ in range(2):  # the second install writes into the extension that the first left read-only to other omps
+            install = self.install("daemon")
+            self.assertEqual(install.returncode, 0, install.stderr)
+            self.assertEqual(log.read_text().splitlines(), ["browser-relay", "install", "--dir", str(extension)])
+            self.assertEqual(extension.stat().st_mode & 0o222, 0)
 
     def test_daemon_without_omp_installs_the_pinned_release(self) -> None:
         log = self.root / "mise-installs"
         write_executable(self.dotfiles / "bin/mise", f'''case "$*" in
-            "which omp") exit 1 ;;
+            where*) [[ -e "{log}" && "$(<"{log}")" == *oh-my-pi* ]] || exit 1; echo "$RELAY_OMP_DIR" ;;
             install*) printf '%s\\n' "$*" >> "{log}" ;;
         esac''')
         install = self.install("daemon")
         self.assertEqual(install.returncode, 0, install.stderr)
-        self.assertEqual([line for line in log.read_text().splitlines() if "oh-my-pi" in line],
-                         ["install github:sjawhar/oh-my-pi"])
+        self.assertRegex(" ".join(line for line in log.read_text().splitlines() if "oh-my-pi" in line),
+                         r"^install github:sjawhar/oh-my-pi@18\.\S+$")
 
     def test_daemon_generates_one_literal_peer_set_and_installs_one_daemon(self) -> None:
         install = self.install("daemon", STUB_HOSTNAME="sami")

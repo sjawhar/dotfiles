@@ -217,6 +217,12 @@ def message(e: object) -> dict[str, object]:
     return cast(dict[str, object], e) if isinstance(e, dict) else {}
 
 
+def items(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise TypeError("not a JSON list")
+    return cast(list[object], value)
+
+
 def turn(path: Path) -> str:
     with path.open("rb") as stream:
         end = stream.seek(0, os.SEEK_END)
@@ -278,7 +284,31 @@ def ledger_pending(path: Path, start: int) -> bool:
     return bool(pending)
 
 
-def owned_service(s: Session) -> bool:
+def omp_join(*parts: str) -> Path:
+    return Path(os.path.normpath("/".join(parts)))
+
+
+def omp_root(env: dict[str, str], home: str) -> Path:
+    value = env.get("OMP_CONFIG_ROOT", "").strip()
+    if value == "~" or value.startswith(("~/", "~\\")):
+        value = home + value[1:]
+    return Path(os.path.normpath(value)) if os.path.isabs(value) else omp_join(home, env.get("PI_CONFIG_DIR") or ".omp")
+
+
+def omp_xdg_state(env: dict[str, str], cwd: str) -> Path | None:
+    value = env.get("XDG_STATE_HOME", "")
+    path = Path(cwd, omp_join(value, "omp")) if value else None
+    return path if path and os.path.exists(path) else None
+
+
+def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
+    if env.get("OMP_DAEMON_DIR"):
+        return Path(os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"])))
+    return (omp_xdg_state(env, cwd) or omp_root(env, home)) / "run/daemon"
+
+
+def owned_service(s: Session) -> str:
+    """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
     env = environment(PROC / str(s.proc.pid))
     run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
     for meta in run.glob("daemons/*/daemons/*/meta.json"):
@@ -287,8 +317,23 @@ def owned_service(s: Session) -> bool:
         except FileNotFoundError:
             continue
         if daemon.get("owner") == s.sid and daemon.get("state") not in (None, "", "exited", "stopped", "failed"):
-            return True
-    return False
+            return "jobs (owned service)"
+    daemon = str(omp_19_daemon(env, s.home, s.cwd))
+    if not (Path(daemon) / "daemon.db").exists():
+        return ""
+    try:
+        board = entry(subprocess.run(["omp", "ps", "--all", "--json"], capture_output=True, timeout=30, check=True,
+                                     env={**os.environ, "OMP_DAEMON_DIR": daemon}).stdout)
+        units = [message(u) for r in items(board["reports"]) for u in items(message(r)["units"])]
+        owned = [u for u in units if u["kind"] == "proc" and u.get("owner") == s.sid]
+        live = any(u["state"] not in ("exited", "failed") for u in owned)
+        # With no daemon answering, omp ps reads the store and shows each live unit as exited by "daemon exited".
+        unread = "daemon" not in board and any(u.get("exitReason") == "daemon exited" for u in owned)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return "jobs (owned service UNKNOWN: omp ps --all --json could not be read)"
+    if unread and not live:
+        return "jobs (owned service UNKNOWN: no omp daemon answered omp ps)"
+    return "jobs (owned service)" if live else ""
 
 
 def pane_pid(s: Session) -> int:
@@ -641,8 +686,7 @@ def probe(s: Session) -> tuple[Guard | None, str]:
         reason = tree_work(s, tree)
         if not reason and tree_snapshot(s.path) != tree:
             reason = "changed subagent transcript while checking idle"
-    if not reason and owned_service(s):
-        reason = "jobs (owned service)"
+    reason = reason or owned_service(s)
     if not reason and snapshot(s.path) != snap:
         reason = "changed transcript while checking idle"
     return (None, reason) if reason else (Guard(snap, pane), "")
@@ -902,8 +946,8 @@ def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit
         if reason := tree_work(s, tree):
             note(s.sid, f"skip: {reason}")
             return False
-        if owned_service(s):
-            note(s.sid, "skip: jobs (owned service)")
+        if reason := owned_service(s):
+            note(s.sid, f"skip: {reason}")
             return False
         chain = encode_chain(pane_chain(s, guard.pane))
         pane_dev, pane_inode = executable_identity(guard.pane)

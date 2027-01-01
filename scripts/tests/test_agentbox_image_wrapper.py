@@ -145,27 +145,32 @@ class BoxImageWrapper(unittest.TestCase):
         gh as it was given, and an alias reaches it as the command it stands for: the image copies
         this tree's shim and the alias helper beside it. Reading the Dockerfile's COPY lines back
         proves only that they were written, so this case stages them the way docker does, from the
-        build contexts scripts/agentbox passes, and then RUNS the staged shim."""
+        build contexts scripts/agentbox passes, and then RUNS the staged shim. The agent config is
+        the one this tree's scripts/gh-agent-config writes: the image has no copy of it, and the shim
+        runs gh on no other hosts.yml."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             stage_copies(DOTFILES, root)
             staged = root / IMAGE_DOTFILES.lstrip("/") / "shims" / "gh"
             self.assertTrue(staged.is_file(), f"the image stages no gh at {IMAGE_DOTFILES}/shims/gh")
             home = root / "home"
-            agent_config = home / ".config" / "gh-agent"
-            agent_config.mkdir(parents=True)
-            _ = (agent_config / "hosts.yml").write_text(
-                "github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
+            made = subprocess.run([str(DOTFILES / "scripts" / "gh-agent-config")], capture_output=True, text=True,
+                                  check=False, timeout=60, env={"PATH": "/usr/bin:/bin", "HOME": str(home)})
+            self.assertEqual(made.returncode, 0, made.stderr)
+            agent_config = Path(made.stdout.strip())
+            self.assertEqual(agent_config, home / ".config" / "gh-agent")
             calls = root / "calls"
             binaries = root / "bin"
             binaries.mkdir()
             gh = binaries / "gh"
             _ = gh.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n', encoding="utf-8")
             gh.chmod(0o755)
+            # KNIVES_GH_BYPASS hands the call to gh itself, which an agent's call reaches only with a token of its own:
+            # the shim refuses an agent call that would reach GitHub with no token.
             base = {"PATH": os.pathsep.join([str(binaries), "/usr/bin", "/bin"]), "HOME": str(home),
                     "XDG_CONFIG_HOME": str(home / ".config"), "TMPDIR": str(root),
                     "CALLS": str(calls), "OMP_SESSION_ID": SESSION,
-                    "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1"}
+                    "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1", "GH_TOKEN": "caller-token"}
 
             for config, argv in (("", ["pr", "view", "17"]), ('{"aliases": {"pv": "pr view"}}', ["pv", "17"])):
                 with self.subTest(config=config):

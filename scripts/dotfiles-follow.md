@@ -347,7 +347,7 @@ strings. Number spelling, such as 1.10 against 1.1, can differ between jq and Py
 scope, so no shared row requires agreement on it. Its raw rows are written into the two files as
 JSON text, so the installer reads them as stored.
 The marketplace and jj cases share one fake omp, `scripts/tests/fake_omp.py`. It models the
-`plugin` commands of the Oh My Pi that `mise.toml` pins: `plugin marketplace update` fetches a
+`plugin` commands of Oh My Pi 18.18.6: `plugin marketplace update` fetches a
 registered catalog, `plugin upgrade` raises a plugin to the catalog's version, and a command it
 does not model exits 99. A JSON state file holds its registrations and the failures a case asks
 for; its call log holds each call's arguments and whether the profile variables were set.

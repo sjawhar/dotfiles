@@ -3,8 +3,10 @@
 does: git runs the credential helper ~/.gitconfig names for github.com, `!gh auth git-credential`, which is shims/gh,
 and the shim execs gh-app-token on the same request. Both are the real shims in real processes; only the broker client
 (agent-secrets) and the secrets store (secrets) are stubs, the ones test_gh_app_token uses. The broker's release covers
-other owners but not METR, so the push gets the profile's fallback token. Each case runs under BoundedTestCase.launch,
-which gives the helper the request down a pipe in a session with no controlling terminal, as git does."""
+other owners but not METR. This ~/.gitconfig names a fallback secret for the agent profile, and the push is still
+refused: the repository's own .gitconfig defines that profile, and a profile it defines never answers with a personal
+token. Each case runs under BoundedTestCase.launch, which gives the helper the request down a pipe in a session with no
+controlling terminal, as git does."""
 from __future__ import annotations
 
 import os
@@ -26,7 +28,7 @@ OTHER_TOKEN = "ghs_the_other_variable"
 GITCONFIG = """[gh-app "agent"]
     app-id = 123
     broker-secret = GITHUB_APP_SJAWHAR
-    fallback-secret = SAMI_GH_PUBLIC_REPO_PAT
+    fallback-secret = FALLBACK_PAT_STUB
 """
 USER_HELPER = (
     '[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n'
@@ -76,17 +78,16 @@ class GhPushCredential(BoundedTestCase):
     def calls(log: Path) -> list[str]:
         return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
-    def test_a_push_to_an_owner_the_app_never_covered_gets_the_fallback_token(self) -> None:
+    def test_a_push_to_an_owner_the_app_never_covered_is_refused_whatever_git_config_names(self) -> None:
+        """On 2026-12-31 a review added gh-app.agent.fallback-secret to a git config other than the repository's
+        .gitconfig, and git's request for an owner the App does not cover got the personal token. The agent profile
+        reads no fallback secret from any git config: no personal token is read, from secretsd or the broker."""
         result: subprocess.CompletedProcess[str] = self.launch(
             ["gh", "auth", "git-credential", "get"], cwd=self.root, env=self.agent, input=REQUEST, timeout=60)
-        self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
-        self.assertEqual(
-            result.stdout.splitlines(),
-            ["protocol=https", "host=github.com", "username=x-access-token", "password=ghp_stub_upstream_token"],
-        )
-        self.assertIn("using the personal token SAMI_GH_PUBLIC_REPO_PAT", result.stderr)
-        self.assertNotIn("refusing", result.stderr)
-        self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual((result.returncode, result.stdout), (1, "quit=1\n"), result.stderr)
+        self.assertIn("no App installation for owner METR, and profile agent answers with no personal token",
+                      result.stderr)
+        self.assertEqual(self.calls(self.secrets_log), [])
         self.assertEqual(
             self.calls(self.client_log),
             ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],
@@ -103,11 +104,14 @@ class GhPushCredential(BoundedTestCase):
         self.client_log.unlink(missing_ok=True)
 
     def test_a_fill_with_no_token_exported_still_gets_the_app_helpers_answer(self) -> None:
-        """The control for the two cases below: with nothing exported the App helper answers, as it always has."""
+        """The control for the two cases below: with nothing exported the App helper answers, as it always has, and
+        for METR its answer is the refusal, after it asked the broker."""
         result = self.fill()
-        self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
-        self.assertIn("password=ghp_stub_upstream_token", result.stdout.splitlines())
-        self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertNotEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
+        self.assertNotIn("password=", result.stdout)
+        self.assertIn("no App installation for owner METR, and profile agent answers with no personal token",
+                      result.stderr)
+        self.assertEqual(self.calls(self.secrets_log), [])
         self.assertEqual(
             self.calls(self.client_log),
             ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],

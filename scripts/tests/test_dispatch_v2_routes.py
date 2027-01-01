@@ -34,7 +34,7 @@ import dispatch_v2_routes  # noqa: E402
 SERVER = "http://127.0.0.1:8766"
 SAMPLES = {"key": "DEMO-3", "id": "00000000-0000-4000-8000-000000000003", "number": "3"}
 
-OLD_ISSUES_ROUTE = {"method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "updated_from"]}
+OLD_ISSUES_ROUTE = {"method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "project"]}
 OLD_TABLE = {"routes": [
     OLD_ISSUES_ROUTE,
     {"method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["limit", "sort"]},
@@ -147,8 +147,8 @@ class RouteTable(unittest.TestCase):
                     self.assertIn(reason, str(e.exception))
 
     def test_the_cut_key_is_refused_where_the_table_does_not_declare_it(self) -> None:
-        """The old issues route refuses SS1 with `as_of`; a route that declares it serves the same call."""
-        row = next(r for r in dispatch_v2_routes.calls() if r["id"] == "SS1")
+        """The old issues route refuses E3 with `as_of`; a route that declares it serves the same call."""
+        row = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E3")
         self.assertEqual(row["at_cut"], ["as_of"])
         url = f"{filled(row)}&{urllib.parse.urlencode({'as_of': CUT})}"
         with mock.patch.object(dispatch_v2_routes, "routes", return_value=OLD_TABLE):
@@ -184,15 +184,15 @@ class RouteTable(unittest.TestCase):
         rows = [r for r in dispatch_v2_routes.calls() if r.get("at_cut")]
         self.assertEqual({r["path"] for r in rows}, set(READ_KEYS))
         self.assertEqual(lacking(rows), [])
-        e2, ss1 = (next(r for r in rows if r["id"] == i) for i in ("E2", "SS1"))
-        self.assertEqual(lacking([{**e2, "uses": []}, {**ss1, "uses": [m for m in ss1["uses"] if m != "key"]}]),
-                         ["E2 lacks ['key']", "SS1 lacks ['key']"])
+        e2, e3 = (next(r for r in rows if r["id"] == i) for i in ("E2", "E3"))
+        self.assertEqual(lacking([{**e2, "uses": []}, {**e3, "uses": [m for m in e3["uses"] if m != "key"]}]),
+                         ["E2 lacks ['key']", "E3 lacks ['key']"])
 
     def test_missing_names_each_call_a_document_does_not_serve(self) -> None:
         table = [{**r, "query": [k for k in r["query"] if k != "as_of"]} for r in dispatch_v2_routes.routes()["routes"]]
         rows = dispatch_v2_routes.calls()
         gone = route_of(next(r for r in rows if r["id"] == "E2"))
-        cut, key = route_of(next(r for r in rows if r["id"] == "SS1")), "updated_from"
+        cut, key = route_of(next(r for r in rows if r["id"] == "E3")), "project"
         self.assertNotEqual(gone, cut)
         part = []
         for route in table:
@@ -205,17 +205,16 @@ class RouteTable(unittest.TestCase):
         self.assertEqual(len(part), len(table) - 1)
         want = {r["id"]: f"{r['method']} {r['path']}: no operation" for r in rows if route_of(r) == gone}
         want |= {r["id"]: f"declares no query key {key}" for r in rows if route_of(r) == cut and key in r["query"]}
-        ss1_route = route_of(next(r for r in rows if r["id"] == "SS1"))
-        added = {ss1_route: "as_of"}
+        added = {cut: "as_of"}
         declares = [{**r, "query": sorted([*r["query"], added[route_of(r)]])} if route_of(r) in added else r
                     for r in table]
         by_offset = [r for r in rows if "offset" in r["query"]]
-        self.assertEqual(len(by_offset), 3)
+        self.assertEqual(len(by_offset), 2)
         self.assertEqual([r["id"] for r in rows if r.get("at_cut") == ["as_of"]], [r["id"] for r in by_offset])
         self.assertEqual([r["id"] for r in rows if r.get("uses")], [r["id"] for r in by_offset])
         undeclared = [f"{r['id']} as_of not declared" for r in by_offset]
-        declared = [f"{r['id']} as_of {'declared' if route_of(r) == ss1_route else 'not declared'}" for r in by_offset]
-        self.assertIn("SS1 as_of declared", declared)
+        declared = [f"{r['id']} as_of {'declared' if route_of(r) == cut else 'not declared'}" for r in by_offset]
+        self.assertIn("E3 as_of declared", declared)
         with tempfile.TemporaryDirectory() as tmp:
             runs = []
             for name, routes in (("whole", table), ("part", part), ("declares", declares)):
