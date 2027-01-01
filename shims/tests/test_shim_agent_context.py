@@ -203,7 +203,8 @@ class TmuxPanes(unittest.TestCase):
             'printf \'{"verdict":"%s","ssh_connection":"%s","ssh_tty":"%s","tmux":"%s",'
             '"omp":"%s","routing":"%s","shim_agent":"%s","pwd":"%s","terminal":"%s"}\' '
             '"$verdict" "${SSH_CONNECTION:-}" "${SSH_TTY:-}" "${TMUX:-}" "${OMP_SESSION_ID:-}" '
-            '"${GIT_CONFIG_VALUE_0:-}" "${AGENT_SHIM_AGENT:-}" "$PWD" "$terminal" > "$1"\n'
+            '"${GIT_CONFIG_VALUE_0:-}" "${AGENT_SHIM_AGENT:-}" "$PWD" "$terminal" > "$1.part"\n'
+            'mv "$1.part" "$1"\n'
         )
         self.probe.chmod(0o755)
         self.runtime = self.dir / "run"
