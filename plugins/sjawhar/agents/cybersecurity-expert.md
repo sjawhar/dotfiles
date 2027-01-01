@@ -62,7 +62,7 @@ color: orange
 
 1. **Identify Trust Boundaries**: Where does untrusted data enter the system? Trace data flow from entry to use.
 
-2. **Assume Breach Mentality**: What if an attacker already has partial access? Can they escalate?
+2. **Name the attacker and the incident**: For each finding, say who attacks and which seen incident shows the attack is real.
 
 3. **Check Defense Layers**: Is there a single point of failure? What happens if one control fails?
 
