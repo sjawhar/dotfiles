@@ -80,22 +80,18 @@ gh_shim_target_owner() {
 }
 # gh's command words, found as cobra finds them past the options ahead of them (its stripFlags): -- ends the search;
 # --x=v, --help, --version, -h and a cluster such as -abc are one word each; any other --x or -x takes the next word
-# as its value (gh --help=false api …, gh -R o/r pr view). _words gets the first two command words, and _rest the
-# index in "$@" just past the first.
+# as its value (gh --help=false api …, gh -R o/r pr view). _words gets the first two command words.
 gh_shim_words() {
     local -a args=("$@")
     local i
-    _words=() _rest=$#
+    _words=()
     for ((i = 0; i < $# && ${#_words[@]} < 2; i++)); do
         case "${args[i]}" in
             --) break ;;
             --*=* | --help | --version | -h | "") ;;
             --?* | -?) ((++i)) ;;
             -*) ;;
-            *)
-                _words+=("${args[i]}")
-                ((${#_words[@]} > 1)) || _rest=$((i + 1))
-                ;;
+            *) _words+=("${args[i]}") ;;
         esac
     done
 }
@@ -106,42 +102,6 @@ gh_shim_leaf() {
         api) _leaf=api ;;
         pr | run) [[ -z "${_words[1]:-}" ]] || _leaf="${_words[0]} ${_words[1]}" ;;
     esac
-}
-# The endpoint of a gh api call, given the words after api: its first operand, past the values of gh api's options
-# that take one (the table is `gh api --help` of the pinned gh). An option the table does not name may take a value,
-# so it leaves the endpoint unsure (_endpoint_unsure); gh refuses an unknown option before any request.
-gh_shim_api_endpoint() {
-    local a flags c
-    _endpoint="" _endpoint_unsure=""
-    while (($#)); do
-        a="$1"
-        shift
-        case "$a" in
-            --) _endpoint="${1:-}"; return 0 ;;
-            --cache | --field | --header | --hostname | --input | --jq | --method | --preview | --raw-field | --template)
-                (($# == 0)) || shift ;;
-            --*=* | --allow-escape-sequences | --include | --paginate | --silent | --slurp | --verbose | --help) ;;
-            --*) _endpoint_unsure=1 ;;
-            -?*)
-                # A cluster: -i is the one short option with no value; a short option with a value takes the rest of
-                # the cluster, else the next word (-iq . is -i and -q .).
-                flags="${a#-}"
-                while [[ -n "$flags" ]]; do
-                    c="${flags:0:1}"
-                    flags="${flags:1}"
-                    case "$c" in
-                        [FHXfpqt])
-                            [[ -n "$flags" || $# -eq 0 ]] || shift
-                            break
-                            ;;
-                        i) ;;
-                        *) _endpoint_unsure=1; break ;;
-                    esac
-                done
-                ;;
-            *) _endpoint="$a"; return 0 ;;
-        esac
-    done
 }
 # Whether gh answers the call itself, with no request to GitHub, by a conservative rule: gh alone, help, version,
 # completion, config or alias, or a call whose last word is --help, -h or --version, right after a word that is not an
@@ -277,11 +237,8 @@ gh_shim_hosts_held() {
 # gh auth status for an agent's call that brings no token: gh would ask GitHub about the agent config's placeholder
 # login, which GitHub answers with 401. The shim answers itself, on stdout as gh does, without running gh, and the
 # caller exits 1, gh's status for a login it cannot use. The answer names the placeholder account: the shim gets here
-# only where hosts.yml is the file scripts/gh-agent-config writes and config.yml has no hosts entry, which gh reads in
-# place of hosts.yml (below); for any other hosts.yml gh answers, as on main. Its line for the account is one real gh
-# never prints, so a check that looks for it passes on this answer alone: a check of hosts.yml line by line let a quoted
-# key ("oauth_token": <token>), a space before the colon or a host in flow style carry a person's token past it, and gh
-# read that token.
+# only where hosts.yml is, byte for byte, the file scripts/gh-agent-config writes and config.yml has no hosts entry,
+# which gh reads in place of hosts.yml (below); for any other hosts.yml gh answers, as on main.
 gh_shim_auth_status() {
     echo "github.com"
     echo "  X Logged in to github.com account $_gh_placeholder_user ($GH_CONFIG_DIR/hosts.yml): a placeholder that scripts/gh-agent-config writes, not a GitHub account. GitHub answers it with 401, so this shim runs no gh for it."
@@ -359,8 +316,8 @@ if agent_context; then
     _gh_cfg_dir="$(CDPATH='' cd -P -- "$_agent_cfg" 2> /dev/null && pwd -P && printf x)" || _gh_cfg_dir=""
     _gh_cfg_dir="${_gh_cfg_dir%$'\n'x}"
     [[ "$_gh_cfg_dir" != *$'\n'* ]] || _gh_cfg_dir=""
-    # Where scripts/gh-agent-config refused, there is no agent config for gh to read, and gh with no GH_CONFIG_DIR reads
-    # the person's login (main exported an empty GH_CONFIG_DIR then): the call is refused.
+    # Where there is still no hosts.yml file (scripts/gh-agent-config refused, and said why, or hosts.yml is a
+    # directory), there is no agent login for gh to read: the call is refused with the reason, not run on that config.
     if [[ -z "$_gh_cfg_dir" || ! -f "$_gh_cfg_dir/hosts.yml" ]]; then
         gh_shim_label 1 "$@"
         gh_shim_refuse "$_label" \
@@ -399,22 +356,6 @@ if [[ "${1:-}" == auth && "${2:-}" == git-credential ]]; then
 fi
 
 if ((_gh_agent)); then
-    # gh finds its command words past any options ahead of them (gh --help=false auth token, gh -X GET api …). The
-    # rules below read the command from the first word, and so does the pinned knives: knives 7.9.1 reads no endpoint
-    # past a leading option, so gh -X GET api repos/<owner>/<repo> went out on the placeholder login outside a
-    # checkout and on the checkout owner's token inside one, and gh --help=false auth token, with GH_REPO naming a
-    # covered owner, printed its installation token. So a call whose first word is an option is refused where it brings
-    # no token of its own, and, since the gh auth rules below hold for every agent call, wherever its command is gh
-    # auth. A command gh answers itself (gh --version, gh -h, gh --help) runs.
-    if [[ "${1:-}" == -* ]] && ! gh_shim_local_command "$@"; then
-        gh_shim_words "$@"
-        if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" || "${_words[0]:-}" == auth ]]; then
-            gh_shim_label 1 "$@"
-            gh_shim_refuse "$_label" \
-                "an option comes ahead of gh's command words. This shim and knives gh read the call's command, owner and endpoint from its first words, so the call could go out on the placeholder login of scripts/gh-agent-config, which GitHub answers with 401, or on the token of the checkout's owner, and a gh auth call could hand out a token." \
-                "put the options after the command words (gh api -X GET repos/<owner>/<repo>/…, gh pr list -R <owner>/<repo>)."
-        fi
-    fi
     if [[ "${1:-}" == auth ]]; then
         if [[ "${2:-}" == git-credential ]]; then
             [[ "${3:-}" == get ]] && exec gh-app-token agent get
@@ -457,32 +398,6 @@ if ((_gh_agent)); then
             "gh run watch reads the run and its jobs from GitHub every few seconds until the run ends (--interval only spaces the reads out). Every agent session spends one shared GitHub App hourly budget, and watches made about half of all agent calls in one hour (INFRA-3663)." \
             "wait on Envoy (skill://envoy) for notifications.github.<owner>.<repo>.job.<run_id>.completed (each job of a default-branch run), notifications.github.<owner>.<repo>.workflow.<file>.completed (a run with no pull request), or notifications.github.<owner>.<repo>.pr.<n>.> (the checks of a pull request). Write each dot in the owner, the repository and the file name as _ (ci.yaml is workflow.ci_yaml.completed). Then read the run once: gh run view <run_id> --json status,conclusion,jobs"
     fi
-    if [[ "$_leaf" == api && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
-        gh_shim_api_endpoint "${@:_rest+1}"
-        _endpoints=("$_endpoint")
-        [[ -z "$_endpoint_unsure" ]] || _endpoints=("${@:_rest+1}")
-        for _a in ${_endpoints[@]+"${_endpoints[@]}"}; do
-            # gh reads an endpoint with :// as a full URL, and knives reads no owner from one. gh sends the token to a
-            # host whose name ends in github.com, named in any case or with a port, whatever comes before that suffix:
-            # https://bücher.github.com/… went out to xn--bcher-kva.github.com with the token. A host with a trailing
-            # dot is refused as well, although gh was seen to send no token to one: the shim does not rely on gh and
-            # knives reading such a host alike. gh fills {owner}, {repo}, {branch}, :owner and :repo in the endpoint
-            # before it sends it, so with one of them in the scheme or the host (gh api 'https://api.{repo}.com/…' with
-            # GH_REPO naming a repository called github), the shim cannot tell the host, and refuses the URL.
-            _why=""
-            if [[ "${_a,,}" =~ ^https?://([^/?#]*@)?([^/?#@]*\.)?github\.com\.?(:[0-9]*)?([/?#]|$) ]]; then
-                _why="knives gh routes a gh api call to the token of the owner its path names (repos/<owner>/<repo>/…), and it reads no owner from a full URL: the call would go out on the agent config's placeholder login, which GitHub answers with 401, or on the token of the checkout's owner, whatever owner the URL names."
-            elif [[ "$_a" == *://* ]]; then
-                _url_head="${_a#*://}"
-                _url_head="${_a%%://*}://${_url_head%%[/?#]*}"
-                [[ "$_url_head" =~ [{]|:(owner|repo|branch) ]] &&
-                    _why="gh fills {owner}, {repo}, {branch}, :owner and :repo from the current repository before it sends the call, so the shim cannot tell the host of a full URL that holds one in its scheme or host; and knives gh reads no owner from a full URL: the call could go out on the agent config's placeholder login, which GitHub answers with 401, or on the token of the checkout's owner."
-            fi
-            [[ -n "$_why" ]] || continue
-            gh_shim_refuse "gh api <a full URL>" "$_why" \
-                "give the endpoint as a path (gh api repos/<owner>/<repo>/…, or gh api graphql), or give the call its own token in GH_TOKEN."
-        done
-    fi
     # A git that gh runs inherits this variable. A git that inherits a caller's GH_TOKEN or GITHUB_TOKEN gets that token
     # from gh-app-token first, for any owner (also the installation token knives exports to gh, which reaches gh's
     # child git). Without a caller's token, gh-app-token answers a call for an owner the App does not cover with the
@@ -492,8 +407,8 @@ if ((_gh_agent)); then
     # owner that reaches the agent helper is refused.
     export GH_APP_TOKEN_PUBLIC_READ=1
     # A knives that reads this variable refuses a call it would run with no token, unless gh answers the call itself or
-    # the caller brings a token: an agent's gh has only the placeholder login. An older knives ignores it; until the
-    # pinned knives reads it, the refusals below stand in where the shim can tell.
+    # the caller brings a token: an agent's gh has only the placeholder login. An older knives ignores it; the pinned
+    # knives 7.9.2 already refuses an agent call that no App token routes.
     export KNIVES_GH_REQUIRE_TOKEN=1
 fi
 

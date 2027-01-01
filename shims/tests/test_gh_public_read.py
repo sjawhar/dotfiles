@@ -13,15 +13,16 @@ its own sends git on to the next helper.
 No agent call reaches GitHub on the placeholder login of its gh (scripts/gh-agent-config), which GitHub answers with
 401, where shims/gh can tell: a call knives does not route to a token is refused before gh runs; so is a call that
 runs through knives, a help or version call too, whose credential helper list does not resolve to profile agent or is
-not UTF-8 text; so is a call with an option ahead of its command words, and a gh api call of a full URL whose host ends
-in github.com, from which knives reads no owner, or of a full URL whose scheme or host holds a placeholder gh fills.
-An agent call runs gh only on the hosts.yml that scripts/gh-agent-config writes, which writes any other file again
-first, but none over the person's gh config or into a directory; every agent call is refused where hosts.yml is still
-another, or where the agent config's config.yml has a hosts entry, whose logins gh reads in place of those of hosts.yml,
-or, in a file that names hosts or holds a backslash or a NUL byte, a YAML anchor, alias or complex key. gh gets the
-agent config by its physical path, which it reads as the shim does. The shim answers gh auth status itself, naming the
-placeholder account; with a caller's token it runs gh with a new private gh config directory, which holds no login
-and which it removes on each exit, so that gh checks the caller's token alone.
+not UTF-8 text. A call with an option ahead of its command words, and a gh api call of a full URL, go to knives as on
+main. As on main, the shim has scripts/gh-agent-config write the agent config only where hosts.yml is not a file or
+config.yml is missing, and leaves any hosts.yml it finds as it is; the generator writes none over the person's gh config
+or into a directory. Every agent call is refused where there is still no hosts.yml file, or where the agent config's
+config.yml has a hosts entry, whose logins gh reads in place of those of hosts.yml, or, in a file that names hosts or
+holds a backslash or a NUL byte, a YAML anchor, alias or complex key. gh gets the agent config by its physical path,
+which it reads as the shim does. The shim answers gh auth status itself, naming the placeholder account, where hosts.yml
+is the file scripts/gh-agent-config writes, and gh answers for any other; with a caller's token the shim runs gh with a
+new private gh config directory, which holds no login and which it removes on each exit, so that gh checks the
+caller's token alone.
 An exported empty GH_TOKEN, which gh reads as unset and knives as the caller's own, is dropped so that knives routes
 the call, and so is the placeholder token in GH_TOKEN or GITHUB_TOKEN, also with white space around it; and an agent's
 call tells knives (KNIVES_GH_REQUIRE_TOKEN=1) to refuse a call it would run with no token. No refusal replays an
@@ -433,8 +434,7 @@ class GhPublicRead(BoundedTestCase):
         value (-h is --homepage in gh repo edit and gh repo create) and an operand are no help request, and a call
         such as gh pr list --draft --help is refused with the advice to run gh help <command>. gh auth status --help
         runs gh, which prints the help. The refusal names the call by gh and its first word only where that word is a
-        plain command name, and replays no argument value. (A call with an option ahead of its command words is refused
-        by its own rule: see test_an_agents_call_with_an_option_ahead_of_its_command_words_is_refused.)"""
+        plain command name, and replays no argument value."""
         no_knives = {**self.agent, "PATH": os.pathsep.join(
             str(entry) for entry in (self.root / "bin", self.root / "real", "/usr/bin", "/bin"))}
         refused = (
@@ -480,67 +480,27 @@ class GhPublicRead(BoundedTestCase):
                     token = "token=caller-token" if "GH_TOKEN" in own else "token=none github_token=caller-token"
                     self.assertEqual(self.calls(self.gh_log), [f"{token} public_read=1 args={' '.join(READ)}"])
 
-    def test_a_full_url_gh_api_call_is_refused(self) -> None:
-        """knives routes a gh api call by the owner its path names and reads none from a full URL: outside a checkout
-        the call went out on the placeholder login, inside one on the token of the checkout's owner, whatever owner
-        the URL named. gh sends the token to a host of github.com named in any case or with a port, so each such form
-        is refused, without replaying the URL; so is a host with a trailing dot, to which gh was seen to send no
-        token, since the shim does not rely on gh and knives reading such a host alike. gh fills {owner}, {repo},
-        {branch}, :owner and :repo in the endpoint before it sends it: with GH_REPO=sjawhar/github,
-        https://api.{repo}.com/… reached api.github.com on the checkout owner's token, so a full URL with one of them in
-        its scheme or host is refused too. The endpoint is the first operand of gh api: a full URL that is an option's
-        value is not refused. A host that only starts with api.github.com is not GitHub's, also with placeholders in
-        its path: the shim hands it to knives, which refuses an agent's call that names no owner and has no token of
-        the caller's. A caller's own token still goes through. A host whose name ends in .github.com is refused whatever
-        comes before that suffix: gh sent https://bücher.github.com/… to xn--bcher-kva.github.com with the token, and
-        the shim's check took only ASCII letters, digits and hyphens there. (An option ahead of api is refused by its
-        own rule: see test_an_agents_call_with_an_option_ahead_of_its_command_words_is_refused.)"""
+    def test_a_full_url_gh_api_call_goes_to_knives_as_on_main(self) -> None:
+        """main's shim hands a gh api call of a full URL to knives, which routes it by GH_REPO or the checkout and, at
+        7.9.2, reads no owner from the URL: a read of a covered owner's repository by full URL runs on that owner's App
+        token. A later shim refused each full github.com URL before gh ran, and a review saw it refuse gh api
+        https://api.github.com/repos/sjawhar/dotfiles in a sjawhar checkout, a read main runs on the right token. That
+        refusal is removed: hardening that refuses a call main runs goes (the architect's rule for this change). knives
+        refuses a full URL with no owner to route by and no token of the caller's before gh runs (knives 7.9.2): gh
+        would send the placeholder login. A caller's own token still goes through."""
         url = "https://api.github.com/repos/colbymchenry/codegraph/pulls/4020"
         filled = {**self.agent, "GH_REPO": "sjawhar/github"}
-        for argv, env in (
-            (["api", url, "--jq", ".state"], self.agent),
-            (["api", "-X", "GET", url], self.agent),
-            (["api", "-iX", "GET", url], self.agent),
-            (["api", "--method=GET", "--", url], self.agent),
-            (["api", "https://api.github.com/graphql"], self.agent),
-            (["api", "HTTPS://API.GITHUB.COM/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://api.github.com:443/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://api.github.com.:443/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://API.GITHUB.COM./repos/colbymchenry/codegraph"], self.agent),
-            (["api", "http://api.github.com?per_page=1&token-in-query=caller-secret-value"], self.agent),
-            (["api", "http://api.github.com/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://uploads.github.com/repos/colbymchenry/codegraph/releases/1/assets"], self.agent),
-            (["api", "https://user@api.github.com/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://github.com/colbymchenry/codegraph"], self.agent),
-            (["api", "https://api.github.com"], self.agent),
-            (["api", "https://b\u00fccher.github.com/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://B\u00dcCHER.GITHUB.COM/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://\uff41pi.github.com/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "https://x_y.api.github.com/repos/colbymchenry/codegraph"], self.agent),
-            (["api", "--no-such-option", "value", url], self.agent),
-            (["api", "https://api.{repo}.com/repos/colbymchenry/codegraph"], filled),
-            (["api", "https://api.:repo.com/repos/colbymchenry/codegraph"], filled),
-            (["api", "https://x@{owner}.example?x=caller-secret-value"], filled),
-            (["api", "{owner}://api.github.com/repos/colbymchenry/codegraph"], filled),
-            (["api", "-X", "GET", "https://api.{repo}.com:443#colbymchenry"], filled),
-        ):
-            with self.subTest(argv=argv):
-                self.forget_the_calls()
-                result = self.gh(argv, env)
-                self.refused_before_gh(result, "reads no owner from a full URL")
-                self.assertIn("gh api repos/<owner>/<repo>/", result.stderr)
-                self.assertNotIn("colbymchenry", result.stderr)
-                self.assertNotIn("caller-secret-value", result.stderr)
-                self.assertEqual(self.calls(self.client_log), [])
+        covered = {**self.agent, "GH_REPO": "sjawhar/dotfiles"}
         for argv in (
-            ["api", "repos/colbymchenry/codegraph", "--template", "https://github.com/x/y"],
-            ["api", "-t", "https://github.com/x/y", "repos/colbymchenry/codegraph"],
+            ["api", "https://api.github.com/repos/sjawhar/dotfiles"],
+            ["api", "-X", "GET", "https://api.github.com/repos/sjawhar/dotfiles", "--jq", ".full_name"],
         ):
-            with self.subTest(argv=argv):
+            with self.subTest(argv=argv, route="GH_REPO names a covered owner"):
                 self.forget_the_calls()
-                result = self.gh(argv, self.agent)
+                result = self.gh(argv, covered)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(argv)}"])
+                self.assertNotIn("gh shim: REFUSED", result.stderr)
+                self.assertEqual(self.calls(self.gh_log), [f"token=broker-token-sjawhar public_read=1 args={through_knives(argv)}"])
         lookalike = "https://api.github.com.example.test/repos/colbymchenry/codegraph"
         for env, token, target in (
             ({**self.agent, "GH_TOKEN": "caller-token"}, "token=caller-token", url),
@@ -552,15 +512,16 @@ class GhPublicRead(BoundedTestCase):
                 result = self.gh(["api", target], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(self.gh_log), [f"{token} public_read=1 args={through_knives(['api', target])}"])
-        # The shim hands the lookalike host to knives, which names no owner in it and, with no token of the caller's,
+        # With no GH_REPO and no checkout, knives names no owner in a full URL and, with no token of the caller's,
         # refuses an agent's call before gh runs (knives 7.9.2): gh would send the placeholder login.
-        with self.subTest(target=lookalike, token="none"):
-            self.forget_the_calls()
-            result = self.gh(["api", lookalike], self.agent)
-            self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-            self.assertNotIn("gh shim: REFUSED", result.stderr)
-            self.assertIn("knives gh: no target repository", result.stderr)
-            self.assertEqual(self.calls(self.gh_log), [])
+        for target in (url, lookalike):
+            with self.subTest(target=target, token="none"):
+                self.forget_the_calls()
+                result = self.gh(["api", target], self.agent)
+                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                self.assertNotIn("gh shim: REFUSED", result.stderr)
+                self.assertIn("knives gh: no target repository", result.stderr)
+                self.assertEqual(self.calls(self.gh_log), [])
 
     def test_an_agents_call_is_refused_where_the_agent_route_does_not_resolve(self) -> None:
         """knives gh mints a call's token from the first `!gh-app-token <profile>` helper that git config names for
@@ -752,8 +713,8 @@ class GhPublicRead(BoundedTestCase):
         file (or config.yml is missing), and leaves any hosts.yml it finds as it is: a launcher may export a
         GH_CONFIG_DIR of its own and link gh-agent to it, and a later shim that wrote any other file again replaced that
         login (astra review 9, finding 6). The read still goes out on the read token that knives hands gh. Where
-        scripts/gh-agent-config refuses (a directory at hosts.yml), there is no agent config, and the call is refused:
-        main exported an empty GH_CONFIG_DIR then, and gh read the person's login."""
+        scripts/gh-agent-config refuses (a directory at hosts.yml), there is no agent hosts.yml for gh to read, and the
+        call is refused with the reason."""
         _ = self.gh(["auth", "status"], self.agent)
         hosts = self.xdg / "gh-agent" / "hosts.yml"
         want = hosts.read_bytes()
@@ -1014,18 +975,15 @@ class GhPublicRead(BoundedTestCase):
         return result.stdout
 
     def test_gh_auth_status_names_the_placeholder_only_where_the_agent_config_holds_it_alone(self) -> None:
-        """The agentbox doctor passes its gh auth check on the shim's answer that names the placeholder account. That
-        answer once named it for any login: its line for a config that did not hold the placeholder named the
-        placeholder too, and it took the placeholder's name with another token as the placeholder. Then it read
-        hosts.yml line by line, and a quoted key ("oauth_token": <token>), a space before the colon, or a host in flow
-        style with a person's token got past it, while gh read that token. Then it named no account for a hosts.yml that
-        was not, byte for byte, the file scripts/gh-agent-config writes, but the shim's other calls ran gh on such a
-        file. shims/gh now answers gh auth status itself only where hosts.yml is that file; for any other file (another
-        login, the placeholder's name with another token) gh answers, as on main, the shim leaves the file as it is,
-        and the doctor's check fails; where there is no hosts.yml file (a directory) the call is refused. The doctor's pattern is the line of the
-        shim's answer, which real gh never prints, so real gh's own lines that name the placeholder (a stub gh prints
-        them here), as a login that works or beside another login, fail the check too; real gh's "not logged" answer
-        passes it."""
+        """shims/gh answers gh auth status itself only where hosts.yml is, byte for byte, the file scripts/gh-agent-config
+        writes, and its answer names the placeholder account, so the agentbox doctor's check, main's, passes. For any
+        other hosts.yml (another login, the placeholder's name with another token, the placeholder with an entry gh
+        config set adds) gh answers, as on main, and the shim leaves the file as it is; where there is no hosts.yml
+        file (a directory) the call is refused, and the doctor's check fails. A later doctor passed only on the shim's
+        own line, and a review saw it fail after gh config set git_protocol https --host github.com, where real gh
+        names the placeholder's failed login, which main's check passes: the doctor's check is main's again (the
+        architect's rule for this change: hardening that regresses main goes). A stub gh prints real gh's answers here:
+        the placeholder's login refused, and no login, pass; a person's login alone fails."""
         check = self.doctor_gh_auth_check()
         result = self.gh(["auth", "status"], self.agent)
         self.assertIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
@@ -1059,14 +1017,18 @@ class GhPublicRead(BoundedTestCase):
              + f"    git_protocol: https\n    user: {PLACEHOLDER_ACCOUNT}\n    oauth_token: {PLACEHOLDER_TOKEN}\n"
              + f"ghe.example.test: {{user: {person}, oauth_token: {person_token}}}\n"),
             ("no login", "github.com:\n    git_protocol: https\n"),
+            ("the placeholder with the entry gh config set git_protocol https --host github.com adds (gh 2.106.1)",
+             users + f"        {PLACEHOLDER_ACCOUNT}:\n            oauth_token: {PLACEHOLDER_TOKEN}\n            git_protocol: https\n"
+             + f"    git_protocol: https\n    user: {PLACEHOLDER_ACCOUNT}\n    oauth_token: {PLACEHOLDER_TOKEN}\n"),
         ):
             with self.subTest(hosts=name):
                 self.forget_the_calls()
                 _ = hosts.write_text(text, encoding="utf-8")
                 result = self.gh(["auth", "status"], self.agent)
                 self.assertNotIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
+                self.assertNotIn("gh shim: REFUSED", result.stderr)
+                self.assertEqual([line.partition(" args=")[2] for line in self.calls(self.gh_log)], ["auth status"])
                 self.assertEqual(hosts.read_text(encoding="utf-8"), text)
-                self.assertIn("FAIL gh auth status shows a login", self.run_doctor_check(check, self.agent))
         _ = hosts.write_bytes(written)
         with self.subTest(hosts="the file scripts/gh-agent-config writes, again"):
             self.assertIn("ok gh auth: no user login", self.run_doctor_check(check, self.agent))
@@ -1078,20 +1040,15 @@ class GhPublicRead(BoundedTestCase):
             self.assertIn("FAIL gh auth status shows a login", self.run_doctor_check(check, self.agent))
         stub = self.root / "stub-gh"
         for name, printed, want in (
-            ("real gh: another login beside the placeholder",
-             f"github.com\n  \u2713 Logged in to github.com account {person} (keyring)\n  - Active account: true\n\n"
-             + f"  X Failed to log in to github.com account {PLACEHOLDER_ACCOUNT} ({hosts})\n  - Active account: false\n",
-             "FAIL gh auth status shows a login"),
-            ("real gh: the placeholder's name logged in",
-             f"github.com\n  \u2713 Logged in to github.com account {PLACEHOLDER_ACCOUNT} ({hosts})\n"
-             + "  - Active account: true\n  - Git operations protocol: https\n",
-             "FAIL gh auth status shows a login"),
             ("real gh: the placeholder's login refused alone",
              f"github.com\n  X Failed to log in to github.com account {PLACEHOLDER_ACCOUNT} ({hosts})\n"
              + "  - Active account: true\n",
-             "FAIL gh auth status shows a login"),
+             "ok gh auth: no user login"),
             ("real gh: no login", "You are not logged into any GitHub hosts. To log in, run: gh auth login\n",
              "ok gh auth: no user login"),
+            ("real gh: a person's login alone",
+             f"github.com\n  \u2713 Logged in to github.com account {person} (keyring)\n  - Active account: true\n",
+             "FAIL gh auth status shows a login"),
         ):
             with self.subTest(gh=name):
                 _ = write_executable(stub / "gh", f"#!/bin/sh\nprintf '%s' '{printed}' >&2\nexit 1\n")
@@ -1224,40 +1181,23 @@ class GhPublicRead(BoundedTestCase):
                 self.assertNotIn(canary, result.stdout + result.stderr)
                 self.refused_before_gh(result, "the user's own GitHub login (gh's hosts.yml and keyring)")
 
-    def test_an_agents_call_with_an_option_ahead_of_its_command_words_is_refused(self) -> None:
-        """gh finds its command words past the options ahead of them, but shims/gh's rules and the pinned knives read
-        the first word: gh --help=false auth status went out on the placeholder login, gh --help=false auth token and
-        gh --help=false auth git-credential get, with GH_REPO naming a covered owner, printed or returned that owner's
-        installation token (for a request of an uncovered owner, too), and knives 7.9.1 read no endpoint in gh -X GET
-        api repos/<owner>/<repo>. Such a call is refused where it brings no token of its own, and, for gh auth, with
-        a caller's token too; the refusal says to put the options after the command words, and replays no argument
-        value. A command gh answers itself runs, and so does the same read with its options after api, on the read
-        token, and a caller's own call with an option first that is not gh auth."""
-        url = "https://api.github.com/repos/colbymchenry/codegraph/pulls/4020"
-        covered = {**self.agent, "GH_REPO": "sjawhar/dotfiles"}
-        request = "protocol=https\nhost=github.com\npath=colbymchenry/codegraph.git\n\n"
-        for argv, env, stdin in (
-            (["--help=false", "auth", "status"], self.agent, ""),
-            (["--help=false", "auth", "token"], covered, ""),
-            (["--help=false", "auth", "git-credential", "get"], covered, request),
-            (["-X", "GET", "api", "repos/colbymchenry/codegraph"], self.agent, ""),
-            (["--help=false", "api", url], self.agent, ""),
-            (["-X", "GET", "api", url], self.agent, ""),
-            (["-f", "a=1", "api", url], self.agent, ""),
-            (["--repo=https://user:caller-secret-value@github.com/a/b", "pr", "list"], self.agent, ""),
-            (["--", "api", "repos/colbymchenry/codegraph"], self.agent, ""),
-            (["--help=false", "auth", "token"], {**covered, "GH_TOKEN": "caller-token"}, ""),
-            (["-R", "colbymchenry/codegraph", "auth", "setup-git"], {**self.agent, "GITHUB_TOKEN": "caller-token"}, ""),
+    def test_an_agents_call_with_an_option_ahead_of_its_command_words_goes_to_knives_as_on_main(self) -> None:
+        """gh finds its command words past the options ahead of them, and main's shim hands such a call to knives,
+        which routes gh -R sjawhar/dotfiles pr view 1 to the covered owner's App token. A later shim refused every
+        agent call whose first word is an option, and a review saw it refuse that read and its --repo= spelling, which
+        main runs on the right token. That refusal is removed: hardening that refuses a call main runs goes (the
+        architect's rule for this change). The same read with its options after api runs on the read token, commands
+        gh answers itself run, and so does a caller's own call with an option first."""
+        for argv in (
+            ["-R", "sjawhar/dotfiles", "pr", "view", "1", "--json", "title"],
+            ["--repo=sjawhar/dotfiles", "pr", "view", "1", "--json", "title"],
         ):
-            with self.subTest(argv=argv, token="GH_TOKEN" in env or "GITHUB_TOKEN" in env):
+            with self.subTest(argv=argv):
                 self.forget_the_calls()
-                result = self.gh(argv, env, stdin)
-                self.refused_before_gh(result, "an option comes ahead of gh's command words")
-                self.assertIn("REFUSED: `gh …`", result.stderr)
-                self.assertIn("put the options after the command words", result.stderr)
-                self.assertNotIn("colbymchenry", result.stderr)
-                self.assertNotIn("caller-secret-value", result.stderr)
-                self.assertEqual(self.calls(self.client_log), [])
+                result = self.gh(argv, self.agent)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("gh shim: REFUSED", result.stderr)
+                self.assertEqual(self.calls(self.gh_log), [f"token=broker-token-sjawhar public_read=1 args={' '.join(argv)}"])
         after = ["api", "-X", "GET", "repos/colbymchenry/codegraph"]
         self.forget_the_calls()
         result = self.gh(after, self.agent)

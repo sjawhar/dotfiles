@@ -243,7 +243,8 @@ class UserLogin(unittest.TestCase):
         ~/.config/gh-agent a link to it. main's shim ran scripts/gh-agent-config only where hosts.yml or config.yml
         was missing, and left that directory's login as it was. A review saw a later shim have scripts/gh-agent-config
         replace it with the placeholder on gh --version and gh auth status, through each spelling of the directory.
-        The shim again runs scripts/gh-agent-config only where one of the two files is missing."""
+        The shim again runs scripts/gh-agent-config only where one of the two files is missing, and gh answers gh auth
+        status, as on main."""
         other = self.home / "other"
         launcher_cfg = other / "gh"
         launcher_cfg.mkdir(parents=True)
@@ -256,9 +257,13 @@ class UserLogin(unittest.TestCase):
         for spelling in (str(launcher_cfg), f"{other / 'link'}/../gh"):
             for argv in (["--version"], ["auth", "status"]):
                 with self.subTest(spelling=spelling, argv=argv):
-                    result, _ = self.run_gh(argv, self.shim_path, GH_CONFIG_DIR=spelling, **self.agent)
+                    result, sent = self.run_gh(argv, self.shim_path, GH_CONFIG_DIR=spelling, **self.agent)
                     if argv == ["--version"]:
                         self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        # gh answers, as on main: the shim neither answers nor refuses, and gh asks the stand-in.
+                        self.assertNotIn("gh shim: REFUSED", result.stderr)
+                        self.assertNotEqual(sent, [], result.stderr)
                     self.assertEqual((launcher_cfg / "hosts.yml").read_text(), login)
                     self.assertEqual((launcher_cfg / "hosts.yml").stat().st_ino, inode)
 
