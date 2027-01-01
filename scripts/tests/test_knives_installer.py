@@ -229,6 +229,28 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertEqual(self.statements_left(), 0, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [f"refs/knives/{MACHINE}"], result.stdout + result.stderr)
 
+    def test_a_mac_with_no_knives_that_runs_joins_no_ledger_and_installs(self) -> None:
+        """knives releases only a Linux binary, and mise.toml pins it to Linux alone: on a Mac without a knives of its
+        own, `knives` is shims/knives, which exits 127. The installer says so and skips the ledger steps. On Linux the
+        same failure still stops the install, and a Mac with a knives that runs joins the ledger as Linux does."""
+        runs = dict(self.env)
+        self.env = {**runs, "KNIVES_BIN": str(self.root / "no-knives-here"), "OSTYPE": "darwin23"}
+        with self.subTest(case="macOS with no knives that runs"):
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("does not join the knives ledger", result.stderr)
+            self.assertFalse((self.config / "ledger-repositories").exists(), result.stdout + result.stderr)
+            self.assertEqual(self.refs_on_remote(), [], result.stdout + result.stderr)
+        del self.env["OSTYPE"]
+        with self.subTest(case="Linux with no knives that runs"):
+            result = self.install()
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("does not join the knives ledger", result.stderr)
+            self.assertEqual(self.refs_on_remote(), [], result.stdout + result.stderr)
+        self.env = {**runs, "OSTYPE": "darwin23"}
+        with self.subTest(case="macOS with a knives that runs"):
+            self.assert_install_succeeded(self.install())
+
     def test_a_migrate_that_cannot_pull_the_ledger_keeps_the_statements_and_says_what_to_run(self) -> None:
         (self.home / ".gitconfig").write_text(
             f'[url "{self.root / "unreachable.git"}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8"

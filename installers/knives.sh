@@ -12,6 +12,13 @@ if [[ -n "${AGENTBOX_BOX:-}" ]]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# knives releases only a Linux binary, and mise.toml pins it to Linux alone: a Mac has knives only when someone built
+# it and put it on PATH. Without one, the ledger steps below have no knives to run, so they do not start.
+if [[ "${OSTYPE:-}" == darwin* ]] && ! knives --version > /dev/null 2>&1; then
+    echo "knives: no knives runs on this Mac (knives releases only a Linux binary), so this machine does not join the knives ledger" >&2
+    return 0 2>/dev/null || exit 0
+fi
+
 ledger_root="$HOME/.config/knives/ledger"
 repositories="$HOME/.config/knives/ledger-repositories"
 if [[ -r /etc/machine-id ]]; then

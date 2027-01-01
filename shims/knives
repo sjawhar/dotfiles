@@ -34,11 +34,19 @@ pin_checkout_path() {
 read_knives_pin() {
     local config="$1" line
     local pin_re='^[[:space:]]*"github:sjawhar/knives"[[:space:]]*=[[:space:]]*"([0-9][0-9A-Za-z.+-]*)"'
+    # The dotfiles pin knives to Linux alone (knives releases only a Linux binary). Two shapes of a table are read
+    # here, { version = "<pin>" } and { version = "<pin>", os = ["linux"] }, spaces aside; any other table goes to
+    # mise, as every table did on main. Like pin_re, the pattern reads lines, not TOML: it takes such a line in a
+    # multi-line string too.
+    local table_re='^[[:space:]]*"github:sjawhar/knives"[[:space:]]*=[[:space:]]*\{[[:space:]]*version[[:space:]]*=[[:space:]]*"([0-9][0-9A-Za-z.+-]*)"[[:space:]]*(,[[:space:]]*os[[:space:]]*=[[:space:]]*\[[[:space:]]*"linux"[[:space:]]*,?[[:space:]]*][[:space:]]*)?\}[[:space:]]*(#.*)?$'
     local key_re='["'\'']github:sjawhar/knives["'\'']'
     local declaration_re="${key_re}[[:space:]]*[.=]|^[[:space:]]*\\[[[:space:]]*[\"']?tools[\"']?[[:space:]]*\\.[[:space:]]*${key_re}[[:space:]]*(\\.|\\])"
     [[ -r "$config" ]] || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" =~ $pin_re ]]; then
+        # Every pattern below names the key, and each =~ costs bash 5.2 about 30 µs (it compiles the pattern each
+        # time): a line without the key skips them all.
+        [[ "$line" == *github:sjawhar/knives* ]] || continue
+        if [[ "$line" =~ $pin_re || "$line" =~ $table_re ]]; then
             _pin="${BASH_REMATCH[1]}"
             _pin_config="$config"
             return 0
@@ -149,6 +157,13 @@ for _d in "${_dirs[@]}"; do
     _knives="$_d/knives"
     break
 done
+# knives releases only a Linux binary, and the dotfiles pin it to Linux alone (mise.toml, os = ["linux"]): on macOS
+# no install dir or mise holds a knives that runs there, so a call that found no knives on PATH ends here, at once,
+# instead of in a `mise install` that fails after seconds. A knives you built yourself on PATH still runs (above).
+if [[ -z "$_knives" && "${OSTYPE:-}" == darwin* ]]; then
+    echo "knives: no knives on PATH, and knives releases only a Linux binary (the dotfiles pin it to Linux alone); on macOS only a knives you build yourself and put on PATH runs" >&2
+    exit 127
+fi
 if [[ -z "$_knives" ]]; then
     _config="$_mise_config"
     _pin="" _pin_config="" _pin_status=0

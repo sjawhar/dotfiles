@@ -17,8 +17,10 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 import unittest
 from pathlib import Path
+from typing import cast
 
 from bounded_launch import BoundedTestCase, write_executable
 
@@ -78,6 +80,12 @@ minimum_release_age_excludes = [
 
 [tools]
 "github:sjawhar/knives" = "{version}"  # keep equal to the plugin tag
+"""
+
+# mise.toml's own form since knives 7.9.5: knives releases only a Linux binary, so the pin is for Linux alone.
+LINUX_PIN_CONFIG = """\
+[tools]
+"github:sjawhar/knives" = {{ version = "{version}", os = ["linux"] }}  # keep equal to the plugin tag
 """
 
 KNIVES = r"""
@@ -257,6 +265,23 @@ class KnivesShim(ShimFixture):
         self.assertIn("is not installed", result.stderr)
         self.assertIn("mise did not resolve the pinned github:sjawhar/knives", result.stderr)
 
+    def test_on_macos_a_call_with_no_knives_on_path_ends_without_mise(self) -> None:
+        """knives releases only a Linux binary, and mise.toml pins it to Linux alone: on macOS mise has no knives
+        to find or install, so the shim says so at once and exits 127, as where mise resolves no pin."""
+        log = self.root / "mise-calls"
+        result = self.run_shim(SHIM.parent, self.stale_dir, extra_env={"OSTYPE": "darwin23", "STUB_MISE_LOG": str(log)})
+        self.assertEqual(result.returncode, 127, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("knives releases only a Linux binary", result.stderr)
+        self.assertFalse(log.exists(), "the shim asked mise")
+
+    def test_on_macos_a_local_build_on_path_runs(self) -> None:
+        local = self.root / "local-build"
+        write_stub(local, "knives", KNIVES.format(label="LOCAL"))
+        result = self.run_shim(SHIM.parent, local, extra_env={"OSTYPE": "darwin23"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "LOCAL knives --version\nstdin: \n")
+
 
 class KnivesShimPinPrecedence(BoundedTestCase):
     def setUp(self) -> None:
@@ -407,6 +432,61 @@ class KnivesShimWithoutMise(ShimFixture):
         result = self.run_pinned(STUB_PIN_MISSING="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+        self.assertEqual(self.mise_calls(), 0)
+
+    def test_the_linux_only_pin_runs_without_mise(self) -> None:
+        """Linux, knives installed: mise.toml's own form of the pin, { version = "<pin>", os = ["linux"] }
+        (knives releases only a Linux binary), is read as a plain version string is."""
+        config = self.root / ".config" / "mise" / "config.toml"
+        config.write_text(LINUX_PIN_CONFIG.format(version="2.0.0"), encoding="utf-8")
+        result = self.run_pinned(STUB_PIN_MISSING="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+        self.assertEqual(self.mise_calls(), 0)
+
+    def test_the_two_table_shapes_of_mise_toml_run_without_mise_and_any_other_table_asks_mise(self) -> None:
+        """{ version = "<pin>" } and { version = "<pin>", os = ["linux"] } are read as the pin; any other table (more
+        than one os, another os, a single-quoted os, a field past os) goes to mise, as every table did on main."""
+        config = self.root / ".config" / "mise" / "config.toml"
+        for pin, read in (
+            ('{ version = "2.0.0" }', True),
+            ('{version="2.0.0",os=["linux",]}', True),
+            ('{ version = "2.0.0", os = ["macos", "linux"] }', False),
+            ('{ version = "2.0.0", os = ["macos"] }', False),
+            ('{ version = "2.0.0", os = [\'"linux"\'] }', False),
+            ("{ version = \"2.0.0\", os = ['linux'] }", False),
+            ('{ version = "2.0.0", os = ["linux"], bump = false }', False),
+        ):
+            with self.subTest(pin=pin):
+                self.mise_log.unlink(missing_ok=True)
+                config.write_text(f'[tools]\n"github:sjawhar/knives" = {pin}\n', encoding="utf-8")
+                result = self.run_pinned()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0 if read else 1)
+
+    def test_on_macos_an_installed_pin_does_not_run(self) -> None:
+        """On macOS only a knives on PATH runs: an install dir there could hold only a Linux binary."""
+        result = self.run_pinned(OSTYPE="darwin23")
+        self.assertEqual(result.returncode, 127, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("knives releases only a Linux binary", result.stderr)
+        self.assertEqual(self.mise_calls(), 0)
+
+    def test_the_pin_of_this_repository_s_mise_toml_runs_without_mise(self) -> None:
+        """The line mise.toml holds now, in whatever form it has: a form the shim cannot read sends every knives
+        and gh call to mise."""
+        with (DOTFILES / "mise.toml").open("rb") as config:
+            tools = cast(dict[str, object], tomllib.load(config)["tools"])
+        pin = tools["github:sjawhar/knives"]
+        version = str(cast(dict[str, object], pin)["version"]) if isinstance(pin, dict) else str(pin)
+        write_stub(self.mise_data / "installs" / "github-sjawhar-knives" / version / "bin", "knives",
+                   KNIVES.format(label="REPOSITORY-PIN"))
+        config = self.root / ".config" / "mise" / "config.toml"
+        shutil.copy2(DOTFILES / "mise.toml", config)
+        result = self.run_pinned(STUB_PIN_MISSING="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "REPOSITORY-PIN knives --version\nstdin: \n")
         self.assertEqual(self.mise_calls(), 0)
 
     def test_the_pin_installed_only_in_mises_default_data_dir_runs(self) -> None:
@@ -632,6 +712,27 @@ class KnivesShimInstallsANewPin(ShimFixture):
         self.assertEqual(again.returncode, 127, again.stdout)
         self.assertIn("not trying again for 60 s", again.stderr)
         self.assertEqual(self.installs(), 1)
+
+    def test_the_linux_only_pin_of_mise_toml_is_installed_and_run(self) -> None:
+        """Linux, no knives installed yet: mise.toml's own form of the pin,
+        { version = "<pin>", os = ["linux"] }, is installed and run as a plain version string is."""
+        config = self.root / ".config" / "mise" / "config.toml"
+        config.write_text(LINUX_PIN_CONFIG.format(version=self.PIN), encoding="utf-8")
+        result = self.run_new_pin(stdin="payload")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "INSTALLED knives gh pr view\nstdin: payload\n")
+        self.assertEqual(self.installs(), 1)
+
+    def test_on_macos_the_shim_installs_nothing(self) -> None:
+        """macOS: mise.toml pins knives to Linux alone, and knives releases no macOS binary, so the shim does
+        not start a `mise install`; it exits 127 at once and says why."""
+        config = self.root / ".config" / "mise" / "config.toml"
+        config.write_text(LINUX_PIN_CONFIG.format(version=self.PIN), encoding="utf-8")
+        result = self.run_new_pin(OSTYPE="darwin23")
+        self.assertEqual(result.returncode, 127, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("knives releases only a Linux binary", result.stderr)
+        self.assertEqual(self.installs(), 0)
 
     def test_a_knives_call_under_the_install_does_not_install(self) -> None:
         """A knives call under a `mise install` that runs under the lock (DOTFILES_INSTALL_LOCK_HELD

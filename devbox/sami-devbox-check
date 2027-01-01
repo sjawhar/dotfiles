@@ -349,7 +349,8 @@ n6_disk_host_check() {
 
 knives_check() {
     local pin got
-    pin="$(sed -n 's/^"github:sjawhar\/knives" = "\([^"]*\)".*/\1/p' "$DOTFILES_DIR/mise.toml")"
+    pin="$(sed -n -e 's/^"github:sjawhar\/knives" = "\([^"]*\)".*/\1/p' \
+        -e 's/^"github:sjawhar\/knives" = { *version = "\([^"]*\)".*/\1/p' "$DOTFILES_DIR/mise.toml")"
     got="$(knives --version 2>&1 | tail -1)"
     [[ -n "$pin" && "$got" == "knives $pin" ]] && ok "knives: $got (the mise.toml pin)" || fail "knives: want 'knives $pin', got: $got"
 }
