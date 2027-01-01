@@ -51,10 +51,11 @@ class FleetAlert(unittest.TestCase):
         tmpdir = self.root / "tmp"
         tmpdir.mkdir()
         in_memory = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
-        for status in (0, 1):
+        for posts, status in enumerate((0, 1), 1):
             with self.subTest(publish_exit=status):
                 r = self.post(TMPDIR=str(tmpdir), STUB_GCLOUD_PUBLISH_EXIT=str(status))
                 self.assertEqual(r.returncode, status, r.stderr)
+                self.assertEqual(len(published(self.root)), posts)
                 directory = Path(published(self.root)[-1]["token_file"]).parent
                 self.assertEqual(directory.parent, Path("/dev/shm") if in_memory else tmpdir)
                 self.assertFalse(directory.exists())

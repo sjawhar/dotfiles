@@ -52,8 +52,11 @@ token=${!secret:-}
 # /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.
 base=/dev/shm
 [[ -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
+lists=''
 dir=$(mktemp -d "$base/gcloud-reader.XXXXXX")
-trap 'rm -rf "$dir"' EXIT
+trap 'rm -rf "$dir" "$lists"' EXIT
+# The lists of objects that `gcloud storage rsync` writes hold no credential and can be larger than /dev/shm.
+lists=$(mktemp -d "${TMPDIR:-/tmp}/gcloud-reader.XXXXXX")
 umask 077
 printf '%s' "$token" >"$dir/token"
 printf 'oauth_access_token = %s\n' "$token" >"$dir/bigqueryrc"
@@ -99,4 +102,4 @@ mkdir "$dir/config"
 command -v -- "$1" >/dev/null 2>&1 || set -- gcloud "$@"
 CLOUDSDK_CONFIG="$dir/config" CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$dir/token" CLOUDSDK_CORE_CHECK_GCE_METADATA=false \
   CLOUDSDK_CORE_DISABLE_PROMPTS=1 CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true BIGQUERYRC="$dir/bigqueryrc" \
-  BOTO_CONFIG="$dir/boto" "$@"
+  BOTO_CONFIG="$dir/boto" CLOUDSDK_STORAGE_RSYNC_FILES_DIRECTORY="$lists" "$@"

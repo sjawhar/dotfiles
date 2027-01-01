@@ -73,6 +73,7 @@ TOOL = r"""#!/bin/bash
   printf 'token_file_mode %s\n' "$(stat -c %a "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'token %s\n' "$(cat "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'config %s\n' "${CLOUDSDK_CONFIG:-}"
+  printf 'rsync_lists %s\n' "$(cd "${CLOUDSDK_STORAGE_RSYNC_FILES_DIRECTORY:-/nonexistent}" 2>/dev/null && pwd)"
   printf 'prompts %s\n' "${CLOUDSDK_CORE_DISABLE_PROMPTS:-}"
   printf 'impersonate %s\n' "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
   printf 'env_metadata %s\n' "${METADATA_READ:-}"
@@ -101,6 +102,7 @@ TOOL = r"""#!/bin/bash
 """
 
 MKTEMP = r"""#!/bin/bash
+set -o pipefail
 PATH=/usr/bin:/bin mktemp "$@" | tee -a "$LOG/mktemp.made"
 """
 
@@ -434,6 +436,8 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(Path(log["bigqueryrc"]).parent, directory, "the bigqueryrc is not in the removed directory")
             self.assertEqual(log["bigqueryrc_mode"], "600")
             self.assertEqual(Path(log["config"]).parent, directory)
+            self.assertEqual(Path(log["rsync_lists"]).parent, f.tmpdir.resolve(), "rsync's lists can fill /dev/shm")
+            self.assertEqual(f.leftovers(), [])
             self.assertEqual(log["prompts"], "1")
             self.assertEqual(log["impersonate"], "")
             self.assertEqual(log["env_metadata"], "", "the command still holds METADATA_READ")
