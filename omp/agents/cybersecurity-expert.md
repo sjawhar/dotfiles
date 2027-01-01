@@ -62,7 +62,7 @@ color: orange
 
 1. **Identify Trust Boundaries**: Where does untrusted data enter the system? Trace data flow from entry to use.
 
-2. **Name the attacker and the incident**: For each finding, say who attacks and which seen incident shows the attack is real.
+2. **Name the attacker and the incident.**
 
 3. **Check Defense Layers**: Is there a single point of failure? What happens if one control fails?
 
