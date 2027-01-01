@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-self="$(readlink -f "${BASH_SOURCE[0]}")"
-run_from="$(dirname "${BASH_SOURCE[0]}")"
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+run_from="$(command -p dirname -- "${BASH_SOURCE[0]}")"
 
 real=""
 own=-1
@@ -94,7 +94,7 @@ if [ -z "$real" ] || { is_mise_shim "$real" && [ "$_mise_config" != "${XDG_CONFI
     mise_paths
     found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which pulumi 2>/dev/null)" \
         || found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / pulumi 2>/dev/null)" || found=""
-    if [ -n "$found" ] && [ -x "$found" ] && [ "$(readlink -f "$found")" != "$self" ]; then
+    if [ -n "$found" ] && [ -x "$found" ] && [ "$(command -p readlink -f -- "$found")" != "$self" ]; then
         real="$found"
     fi
 fi
@@ -123,7 +123,8 @@ project_names_backend() {
     while :; do
         for file in "$dir/Pulumi.yaml" "$dir/Pulumi.yml"; do
             [ -f "$file" ] || continue
-            awk '
+            # shellcheck disable=SC2016
+            command -p awk '
                 /^[^[:space:]#]/ { in_backend = ($0 ~ /^backend:[[:space:]]*$/) ; next }
                 in_backend && /^[[:space:]]+url:[[:space:]]*[^[:space:]]/ { found = 1 }
                 END { exit found ? 0 : 1 }
@@ -131,15 +132,17 @@ project_names_backend() {
             return 1
         done
         [ "$dir" != "/" ] || return 1
-        dir="$(dirname "$dir")"
+        dir="$(command -p dirname -- "$dir")" || return 1
     done
 }
 
 login_names_backend() {
-    local creds
+    local creds current
     creds="${PULUMI_HOME:-$HOME/.pulumi}/credentials.json"
     [ -f "$creds" ] || return 1
-    [ -n "$(jq -r '.current // empty' "$creds" 2>/dev/null)" ]
+    current="$(jq -r '.current // empty' "$creds" 2>/dev/null)" \
+        || current="$(command -p jq -r '.current // empty' "$creds" 2>/dev/null)" || current=""
+    [ -n "$current" ]
 }
 
 if [ -z "${PULUMI_BACKEND_URL:-}" ] && [ -z "${PULUMI_ACCESS_TOKEN:-}" ] \
