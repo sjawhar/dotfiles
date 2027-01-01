@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: gh-agent-config [DIR]. Writes the agent gh config, the placeholder login alone and a link to the person's
-# config.yml, into DIR, else ${XDG_CONFIG_HOME:-$HOME/.config}/gh-agent, and prints that directory's physical path.
-# scripts/agent-session and omp/extensions/session-env.ts name a new private DIR where it refuses the agent directory.
 user_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh"
-dir="${1:-${user_cfg}-agent}"
+# The person's gh config directory as gh reads it: gh cleans XDG_CONFIG_HOME/gh as text, so other/link/.. is other. A
+# failed realpath ends the script here (set -e), before it writes anything.
+user_text="$(realpath -ms -- "$user_cfg")"
+[[ -n "$user_text" ]] || { echo "gh-agent-config: realpath gave no path for $user_cfg: it writes nothing." >&2; exit 1; }
+dir="${user_cfg}-agent"
 account="no-user-login-in-agent-sessions"
 token="agent-session-placeholder-not-a-token.gh-must-run-through-dotfiles-shims-gh"
 
@@ -21,8 +22,8 @@ if [[ "$dir" == *$'\n'* ]]; then
     exit 1
 fi
 # mv -f below would replace the person's own hosts.yml, login and all, where the agent's directory is the person's gh
-# config directory: as a file read finds it, and as gh does, which cleans XDG_CONFIG_HOME/gh as text.
-if [[ "$dir" -ef "$user_cfg" || "$dir" -ef "$(realpath -ms -- "$user_cfg")" ]]; then
+# config directory, as a file read finds it or as gh does, or where its hosts.yml is the person's file.
+if [[ "$dir" -ef "$user_cfg" || "$dir" -ef "$user_text" ]]; then
     echo "gh-agent-config: $named is the person's gh config directory $user_cfg (one is a link to the other, also as gh reads that path, with each .. taken as text): it writes no placeholder login there, which would replace the person's. Make $named a directory of its own." >&2
     exit 1
 fi
@@ -30,6 +31,10 @@ hosts="$dir/hosts.yml"
 # mv -f moves a file into a directory of that name, a link to one too, and leaves the directory as it is.
 if [[ -d "$hosts" ]]; then
     echo "gh-agent-config: $hosts is a directory, or a link to one, not the file it writes: it writes nothing in $dir. Move it out of $dir." >&2
+    exit 1
+fi
+if [[ "$hosts" -ef "$user_cfg/hosts.yml" || "$hosts" -ef "$user_text/hosts.yml" ]]; then
+    echo "gh-agent-config: $hosts is the person's own hosts.yml (a link, or the same file): it writes no placeholder login there, which would replace the person's. Give the person's gh config a hosts.yml of its own." >&2
     exit 1
 fi
 cfg="$dir/config.yml"

@@ -108,18 +108,27 @@ if [[ -z "${ENVOY_MACHINE_ID:-}" ]]; then
 fi
 
 user_gh_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh"
-if [[ -z "${GH_CONFIG_DIR:-}" || "${GH_CONFIG_DIR%/}" == "$user_gh_cfg" ]]; then
+# A GH_CONFIG_DIR other than the person's gh config directory is a launcher's choice for the agent, and stays. gh reads
+# GH_CONFIG_DIR cleaned as text (gh/., gh//, x/../gh), and a link leads to the same directory: each such spelling of the
+# person's directory is the person's.
+gh_cfg_given="${GH_CONFIG_DIR:-}"
+if [[ -n "$gh_cfg_given" ]]; then
+    gh_cfg_text="$(realpath -ms -- "$gh_cfg_given")"
+    user_gh_text="$(realpath -ms -- "$user_gh_cfg")"
+    if [[ "$gh_cfg_text" == "$user_gh_text" || "$gh_cfg_text" -ef "$user_gh_text" || "$gh_cfg_text" -ef "$user_gh_cfg" ]]; then
+        gh_cfg_given=""
+    fi
+fi
+if [[ -z "$gh_cfg_given" ]]; then
     if gh_cfg="$("$DOTFILES_DIR/scripts/gh-agent-config")"; then
         export GH_CONFIG_DIR="$gh_cfg"
     else
-        # scripts/gh-agent-config refuses an agent gh config directory that is the person's, or that holds a directory
-        # named hosts.yml (it says why above). A gh run past shims/gh, by its absolute path, reads GH_CONFIG_DIR: unset,
-        # or the person's, it read the person's login. The session gets a new private directory with the placeholder
-        # login, or, where even that is not written, with no login at all.
-        gh_tmp="$(mktemp -d)"
-        gh_cfg="$("$DOTFILES_DIR/scripts/gh-agent-config" "$gh_tmp")" || gh_cfg="$gh_tmp"
-        export GH_CONFIG_DIR="$gh_cfg"
-        echo "agent-session: scripts/gh-agent-config refused the agent gh config directory, so GH_CONFIG_DIR is $gh_cfg, a new private directory that holds no login of the person's; shims/gh refuses each agent call until the agent gh config directory is fixed" >&2
+        # scripts/gh-agent-config refuses an agent gh config directory that is the person's, or whose hosts.yml is a
+        # directory or the person's file (it says why above). A gh run past shims/gh, by its absolute path, reads
+        # GH_CONFIG_DIR: unset, or the person's, it read the person's login. /dev/null is no directory: gh reads no
+        # config, login or keyring there, and stops with "failed to read configuration".
+        export GH_CONFIG_DIR=/dev/null
+        echo "agent-session: scripts/gh-agent-config refused the agent gh config directory, so GH_CONFIG_DIR is /dev/null, where gh reads no login and runs no command; shims/gh refuses each agent call until the agent gh config directory is fixed" >&2
     fi
 fi
 

@@ -6,7 +6,6 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
-	realpathSync,
 	rmSync,
 	symlinkSync,
 	watch,
@@ -78,22 +77,9 @@ describe("agentGhConfigDir", () => {
 		).toBe("/home/u/.config/gh ");
 	});
 
-	// A gh run past shims/gh reads GH_CONFIG_DIR: unset, or the person's, it reads the person's login.
-	test("gives a new private directory where the script refuses the agent directory", () => {
-		const made = agentGhConfigDir(
-			{ HOME: "/home/u", PATH: process.env.PATH },
-			script('[ "$#" -eq 1 ] || exit 1\nprintf "%s/written\\n" "$1"'),
-		);
-		expect(made).toStartWith(path.join(os.tmpdir(), "gh-agent-"));
-		expect(made).toEndWith("/written");
-		dirs.push(path.dirname(made ?? "/nonexistent"));
-	});
-
-	test("gives that directory, empty, where the script writes nothing there either", () => {
-		const made = agentGhConfigDir({ HOME: "/home/u", PATH: process.env.PATH }, script("exit 1"));
-		expect(made).toStartWith(path.join(os.tmpdir(), "gh-agent-"));
-		dirs.push(made ?? "/nonexistent");
-		expect(readdirSync(made ?? "/nonexistent")).toEqual([]);
+	// A gh run past shims/gh reads GH_CONFIG_DIR: unset, or the person's, it read the person's login.
+	test("gives /dev/null, where gh reads no login and runs no command, where the script refuses", () => {
+		expect(agentGhConfigDir({ HOME: "/home/u", PATH: process.env.PATH }, script("exit 1"))).toBe("/dev/null");
 	});
 
 	test("with scripts/gh-agent-config, the person's login stays out where the agent directory links to it", () => {
@@ -104,14 +90,25 @@ describe("agentGhConfigDir", () => {
 		const login = "github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n";
 		writeFileSync(path.join(person, "hosts.yml"), login);
 		symlinkSync("gh", path.join(home, ".config", "gh-agent"));
-		const made = agentGhConfigDir({ HOME: home, PATH: process.env.PATH });
-		dirs.push(made ?? "/nonexistent");
-		expect(made).toBeDefined();
-		expect(realpathSync(made ?? "/nonexistent")).not.toBe(realpathSync(person));
-		expect(readFileSync(path.join(made ?? "/nonexistent", "hosts.yml"), "utf8")).toContain(
-			"oauth_token: agent-session-placeholder-not-a-token",
-		);
+		expect(agentGhConfigDir({ HOME: home, PATH: process.env.PATH })).toBe("/dev/null");
 		expect(readFileSync(path.join(person, "hosts.yml"), "utf8")).toBe(login);
+	});
+
+	test("takes any spelling of the person's directory in GH_CONFIG_DIR for the person's, and keeps another", () => {
+		const home = mkdtempSync(path.join(os.tmpdir(), "session-env-gh-home-"));
+		dirs.push(home);
+		const person = path.join(home, ".config", "gh");
+		mkdirSync(person, { recursive: true });
+		mkdirSync(path.join(home, "own"));
+		symlinkSync(person, path.join(home, "link"));
+		const agent = script("echo /the/agent/directory");
+		for (const given of [`${person}/.`, `${person}//`, `${person}/../gh`, path.join(home, "link")]) {
+			expect(agentGhConfigDir({ HOME: home, GH_CONFIG_DIR: given, PATH: process.env.PATH }, agent)).toBe(
+				"/the/agent/directory",
+			);
+		}
+		const own = path.join(home, "own");
+		expect(agentGhConfigDir({ HOME: home, GH_CONFIG_DIR: own, PATH: process.env.PATH }, agent)).toBe(own);
 	});
 });
 

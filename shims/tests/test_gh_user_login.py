@@ -366,6 +366,10 @@ class UserLogin(unittest.TestCase):
         self.assertIn("Instead: ", result.stderr)
 
     def test_agent_session_exports_the_agent_config_and_keeps_a_chosen_one(self):
+        """A GH_CONFIG_DIR that names the person's gh config directory is replaced by the agent config, in any spelling
+        gh reads as that directory (gh cleans the path as text, and a link leads to the same directory): a review's
+        gh/., gh//, gh/../gh and a link to gh were kept as a launcher's choice, and gh past the shim acted as the person.
+        A directory of its own stays."""
         dotfiles = self.tmp / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         shutil.copy(AGENT_CONFIG, dotfiles / "scripts" / "gh-agent-config")
@@ -374,8 +378,10 @@ class UserLogin(unittest.TestCase):
         executable(self.bin / "print-env", 'printf "%s\\n" "$GH_CONFIG_DIR"')
         env = {**self.env, "DOTFILES_DIR": str(dotfiles), "PATH": f"{self.bin}:/usr/bin:/bin",
                "XDG_CONFIG_HOME": str(self.home / ".config")}
-        for given, want in ((None, str(self.home / ".config" / "gh-agent")),
-                            (str(self.home / ".config" / "gh"), str(self.home / ".config" / "gh-agent")),
+        user_cfg, agent = self.home / ".config" / "gh", os.path.realpath(self.home / ".config" / "gh-agent")
+        (self.tmp / "link-to-gh").symlink_to(user_cfg)
+        for given, want in ((None, agent), (str(user_cfg), agent), (f"{user_cfg}/", agent), (f"{user_cfg}/.", agent),
+                            (f"{user_cfg}//", agent), (f"{user_cfg}/../gh", agent), (str(self.tmp / "link-to-gh"), agent),
                             ("/legion/state/gh", "/legion/state/gh")):
             run_env = dict(env) if given is None else {**env, "GH_CONFIG_DIR": given}
             out = subprocess.run([str(AGENT_SESSION), str(self.bin / "print-env")], env=run_env,
@@ -384,10 +390,13 @@ class UserLogin(unittest.TestCase):
 
     def test_agent_session_gives_a_gh_past_the_shim_no_login_where_scripts_gh_agent_config_refuses(self):
         """scripts/gh-agent-config writes nothing where the agent config directory is the person's gh config directory,
-        one a link to the other, or where its hosts.yml is a directory or a link to one. scripts/agent-session then
-        left GH_CONFIG_DIR unset, or the person's, and a review's gh run by its absolute path, past shims/gh, sent the
-        person's login for gh api user and gh pr comment. The session now gets a new private directory that holds the
-        placeholder login and a link to the person's config.yml, and says why. (gh past the shim with no GH_CONFIG_DIR
+        one a link to the other, or where its hosts.yml is a directory, a link to one, or the person's own file.
+        scripts/agent-session then left GH_CONFIG_DIR unset, or the person's, and a review's gh run by its absolute path,
+        past shims/gh, sent the person's login for gh api user and gh pr comment. A first fix gave the session a private
+        directory with the placeholder login and a link to the person's config.yml: gh sent a login that config.yml
+        held in a hosts entry, and, where the placeholder could not be written, read the keyring. The session now gets
+        GH_CONFIG_DIR=/dev/null, which is no directory: gh reads no config, login or keyring there and stops before any
+        request, and gh auth token and gh auth git-credential print no token. (gh past the shim with no GH_CONFIG_DIR
         sends the person's login: test_control_the_kernel_path_without_the_agent_config_acts_as_the_user.)"""
         dotfiles = self.tmp / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
@@ -413,6 +422,11 @@ class UserLogin(unittest.TestCase):
             agent_cfg.mkdir()
             (agent_cfg / "hosts.yml").symlink_to(elsewhere)
 
+        def persons_hosts_yml_a_link_to_the_agents():
+            agent_cfg.mkdir()
+            (user_cfg / "hosts.yml").rename(agent_cfg / "hosts.yml")
+            (user_cfg / "hosts.yml").symlink_to(agent_cfg / "hosts.yml")
+
         def undo():
             if user_cfg.is_symlink():
                 user_cfg.unlink()
@@ -420,24 +434,40 @@ class UserLogin(unittest.TestCase):
             elif agent_cfg.is_symlink():
                 agent_cfg.unlink()
             else:
+                if (user_cfg / "hosts.yml").is_symlink():
+                    (user_cfg / "hosts.yml").unlink()
+                    (agent_cfg / "hosts.yml").rename(user_cfg / "hosts.yml")
                 shutil.rmtree(agent_cfg)
 
+        settings = (user_cfg / "config.yml").read_text()
+        login = f"{{github.com: {{user: fake-user, oauth_token: {USER_TOKEN}}}}}"
+        config_entries = (
+            ("no login", ""),
+            ("a hosts entry", f"hosts:\n    github.com:\n        user: fake-user\n        oauth_token: {USER_TOKEN}\n"),
+            ("an alias as the key", f"foo: &hosts benign\n*hosts : {login}\n"),
+        )
+        calls = (["api", "user"], COMMENT, ["auth", "token"], ["auth", "git-credential", "get"])
         env = {**self.env, "DOTFILES_DIR": str(dotfiles), "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": str(config)}
         for layout in (agent_is_a_link_to_the_persons, persons_is_a_link_to_the_agents, hosts_yml_a_directory,
-                       hosts_yml_a_link_to_a_directory):
+                       hosts_yml_a_link_to_a_directory, persons_hosts_yml_a_link_to_the_agents):
             layout()
-            for given in ({}, {"GH_CONFIG_DIR": str(user_cfg)}):
-                for argv in (["api", "user"], COMMENT):
-                    with self.subTest(layout=layout.__name__, given=given, argv=argv):
-                        before = len(self.log.read_text().splitlines())
-                        result = subprocess.run([str(AGENT_SESSION), str(self.gh), *argv], env={**env, **given},
-                                                capture_output=True, text=True, cwd=self.tmp, timeout=60, check=False)
-                        sent = [json.loads(line) for line in self.log.read_text().splitlines()[before:]]
-                        self.assertNotEqual(result.returncode, 0, result.stderr)
-                        self.assert_never_the_user(sent)
-                        self.assertFalse(any(r["mutation"] for r in sent))
-                        self.assertIn("agent-session: scripts/gh-agent-config refused", result.stderr)
-                        self.assertEqual((user_cfg / "hosts.yml").read_bytes(), user_hosts)
+            for entry_name, entry in config_entries:
+                (user_cfg / "config.yml").write_text(settings + entry)
+                for given in ({}, {"GH_CONFIG_DIR": str(user_cfg)}):
+                    for argv in calls:
+                        with self.subTest(layout=layout.__name__, config=entry_name, given=given, argv=argv):
+                            before = len(self.log.read_text().splitlines())
+                            result = subprocess.run([str(AGENT_SESSION), str(self.gh), *argv], env={**env, **given},
+                                                    input="protocol=https\nhost=github.com\n\n", capture_output=True,
+                                                    text=True, cwd=self.tmp, timeout=60, check=False)
+                            sent = [json.loads(line) for line in self.log.read_text().splitlines()[before:]]
+                            self.assertEqual(sent, [], result.stderr)
+                            self.assertNotEqual(result.returncode, 0, result.stderr)
+                            self.assertNotIn(USER_TOKEN, result.stdout + result.stderr)
+                            self.assertIn("/dev/null/config.yml", result.stderr)
+                            self.assertIn("agent-session: scripts/gh-agent-config refused", result.stderr)
+                            self.assertEqual((user_cfg / "hosts.yml").read_bytes(), user_hosts)
+            (user_cfg / "config.yml").write_text(settings)
             undo()
 
 

@@ -857,7 +857,9 @@ class GhPublicRead(BoundedTestCase):
         replaced the login in gh beside it. scripts/gh-agent-config now writes nothing where the agent config is the
         person's gh config directory by either reading, or where its path holds a newline, which no caller that reads
         the printed path as a line keeps; shims/gh refuses the call, also where the gh beside it holds the placeholder
-        login alone, as it gives gh no other directory than the one it checked. The control: the agent config a
+        login alone, as it gives gh no other directory than the one it checked. It also writes nothing where a realpath
+        that fails gives it no text reading (the comparison took an empty path, and the login went), or where the
+        person's hosts.yml is a link to the agent's, which then holds the login. The control: the agent config a
         directory of its own under the same XDG_CONFIG_HOME, which gets the placeholder, and the person's login stays."""
         login = b"github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n"
         layout = self.root / "layout"
@@ -865,9 +867,10 @@ class GhPublicRead(BoundedTestCase):
         made = self.root / "made"
         made.mkdir()
 
-        def generate(xdg: str) -> subprocess.CompletedProcess[str]:
+        def generate(xdg: str, first: Path | None = None) -> subprocess.CompletedProcess[str]:
+            path = f"{first}:/usr/bin:/bin" if first else "/usr/bin:/bin"
             return self.launch([str(DOTFILES / "scripts" / "gh-agent-config")], cwd=self.root, timeout=60,
-                               env={"PATH": "/usr/bin:/bin", "HOME": str(self.home), "XDG_CONFIG_HOME": xdg})
+                               env={"PATH": path, "HOME": str(self.home), "XDG_CONFIG_HOME": xdg})
 
         self.assertEqual(generate(str(made)).returncode, 0)
         placeholder = (made / "gh-agent" / "hosts.yml").read_bytes()
@@ -878,17 +881,20 @@ class GhPublicRead(BoundedTestCase):
             _ = (path / "hosts.yml").write_bytes(hosts)
             return path / "hosts.yml"
 
-        def refused(xdg: str, hosts: Path, written: bytes, why: str) -> None:
+        def refused(xdg: str, hosts: Path, written: bytes, why: str, first: Path | None = None) -> None:
             inode = hosts.stat().st_ino
-            with self.subTest(xdg=xdg, run="scripts/gh-agent-config"):
-                result = generate(xdg)
+            with self.subTest(xdg=xdg, run="scripts/gh-agent-config", first=first):
+                result = generate(xdg, first)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertIn(why, result.stderr)
                 self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (written, inode))
+            env = {**self.agent, "XDG_CONFIG_HOME": xdg}
+            if first:
+                env["PATH"] = f"{first}{os.pathsep}{env['PATH']}"
             for argv in (READ, ["auth", "status"]):
-                with self.subTest(xdg=xdg, argv=argv):
+                with self.subTest(xdg=xdg, argv=argv, first=first):
                     self.forget_the_calls()
-                    result = self.gh(argv, {**self.agent, "XDG_CONFIG_HOME": xdg})
+                    result = self.gh(argv, env)
                     self.refused_before_gh(result, "is not the file scripts/gh-agent-config writes")
                     self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (written, inode))
 
@@ -897,6 +903,10 @@ class GhPublicRead(BoundedTestCase):
         (other / "link").symlink_to(config / "gh")
         (config / "gh-agent").symlink_to(other / "gh")
         refused(f"{other / 'link'}/..", hosts, login, "is the person's gh config directory")
+        failing = self.root / "realpath-fails"
+        _ = write_executable(failing / "realpath",
+                             '#!/bin/sh\n[ "$1" = -ms ] && exit 42\nexec /usr/bin/env PATH=/usr/bin:/bin realpath "$@"\n')
+        refused(f"{other / 'link'}/..", hosts, login, "", failing)
         (config / "gh-agent").unlink()
         _ = hosts.write_bytes(login)
         with self.subTest(control="the agent config a directory of its own"):
@@ -914,6 +924,15 @@ class GhPublicRead(BoundedTestCase):
                 refused(str(config), hosts, written, "holds a newline")
                 self.assertEqual((config / "gh\n" / "hosts.yml").read_bytes(), placeholder)
             shutil.rmtree(layout)
+        agent_hosts = config / "gh-agent" / "hosts.yml"
+        agent_hosts.parent.mkdir(parents=True)
+        _ = agent_hosts.write_bytes(login)
+        (config / "gh").mkdir()
+        _ = (config / "gh" / "config.yml").write_bytes(b'version: "1"\n')
+        (config / "gh" / "hosts.yml").symlink_to(agent_hosts)
+        with self.subTest(beside="the person's hosts.yml a link to the agent's"):
+            refused(str(config), agent_hosts, login, "is the person's own hosts.yml")
+        shutil.rmtree(layout)
 
     def test_scripts_gh_agent_config_moves_its_file_into_no_directory_made_after_its_check(self) -> None:
         """scripts/gh-agent-config writes nothing where hosts.yml is a directory, and checks that before it writes its

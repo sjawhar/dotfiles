@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -92,33 +92,40 @@ const SCRIPTS = path.join(path.dirname(realpathSync(import.meta.path)), "..", ".
 const GH_AGENT_CONFIG = path.join(SCRIPTS, "gh-agent-config");
 const ON_GOOGLE_VM = path.join(SCRIPTS, "on-google-vm");
 
-// scripts/gh-agent-config prints the directory it wrote and a newline. Only that newline goes: a directory's name may
-// end in white space, and trim() had a link to "gh " give the person's gh.
-function writtenGhConfig(script: string, args: string[], env: NodeJS.ProcessEnv): string | undefined {
+// Where scripts/gh-agent-config refuses the agent gh config directory (the person's, or one whose hosts.yml is a
+// directory or the person's file), a gh run past shims/gh read GH_CONFIG_DIR unset, or the person's, and with it the
+// person's login. /dev/null is no directory: gh reads no config, login or keyring there, and stops.
+export const NO_GH_CONFIG = "/dev/null";
+
+function sameDirectory(a: string, b: string): boolean {
 	try {
-		const printed = execFileSync(script, args, { env, encoding: "utf8", timeout: 10_000 });
-		return printed.length > 1 && printed.endsWith("\n") ? printed.slice(0, -1) : undefined;
+		const [x, y] = [statSync(a), statSync(b)];
+		return x.dev === y.dev && x.ino === y.ino;
 	} catch {
-		return undefined;
+		return false;
 	}
 }
 
-export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = GH_AGENT_CONFIG): string | undefined {
+export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = GH_AGENT_CONFIG): string {
 	const userDir = path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || homedir(), ".config"), "gh");
 	const current = env.GH_CONFIG_DIR;
-	if (current && path.resolve(current) !== path.resolve(userDir)) return current;
-	const agentDir = writtenGhConfig(script, [], env);
-	if (agentDir !== undefined) return agentDir;
-	// The script refuses an agent directory that is the person's, or that holds a directory named hosts.yml. A gh run
-	// past shims/gh reads GH_CONFIG_DIR: unset, or the person's, it read the person's login. A new private directory gets
-	// the placeholder login, or, where even that is not written, holds no login at all.
-	let own: string;
+	// A GH_CONFIG_DIR other than the person's gh config directory is a launcher's choice for the agent, and stays. gh
+	// reads it cleaned as text, as path.resolve does, and a link leads to the same directory: each such spelling of the
+	// person's directory is the person's.
+	const given = current ? path.resolve(current) : undefined;
+	const persons =
+		given === undefined ||
+		given === path.resolve(userDir) ||
+		sameDirectory(given, path.resolve(userDir)) ||
+		sameDirectory(given, userDir);
+	if (current && !persons) return current;
 	try {
-		own = mkdtempSync(path.join(tmpdir(), "gh-agent-"));
-	} catch {
-		return undefined;
-	}
-	return writtenGhConfig(script, [own], env) ?? own;
+		// The script prints the directory and a newline. Only that newline goes: trim() had a link to "gh " (a name
+		// that ends in a space) give the person's gh.
+		const printed = execFileSync(script, { env, encoding: "utf8", timeout: 10_000 });
+		if (printed.length > 1 && printed.endsWith("\n")) return printed.slice(0, -1);
+	} catch {}
+	return NO_GH_CONFIG;
 }
 
 export function agentGoogleCredentials(env: NodeJS.ProcessEnv = process.env, onGoogleVm = ON_GOOGLE_VM): string | undefined {
