@@ -6,8 +6,8 @@ import type { Interceptor, Rule } from "../experiments/bash-gate-core";
 mock.module("@oh-my-pi/pi-utils", () => ({ logger: { debug() {}, warn() {}, error() {} }, parseFlag: (value: string) => ["1", "y", "yes", "true"].includes(value.toLowerCase()) }));
 
 const MISE_TOML = join(import.meta.dir, "../../../mise.toml");
-const pin = /^"github:sjawhar\/oh-my-pi" = "(\d+\.\d+\.\d+)(?:-[^"]*)?"/m.exec(readFileSync(MISE_TOML, "utf8"));
-if (!pin) throw new Error(`omp-interceptor: ${MISE_TOML} has no "github:sjawhar/oh-my-pi" pin`);
+const pin = /^"github:sjawhar\/oh-my-pi" = \[\{ version = "(\d+\.\d+\.\d+)(?:-[^"]*)?", os = \["linux"\]/m.exec(readFileSync(MISE_TOML, "utf8"));
+if (!pin) throw new Error(`omp-interceptor: ${MISE_TOML} has no Linux "github:sjawhar/oh-my-pi" row`);
 export const OMP_VERSION = pin[1];
 
 function locate(subpath: string): string {

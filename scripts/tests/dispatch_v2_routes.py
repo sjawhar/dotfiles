@@ -44,7 +44,7 @@ As a program it has two commands. No test runs either against a network.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
       operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
-      declared` or `<id> <key> not declared` (on the three reads by offset, SS1, E2 and E3, `<id> as_of ...`).
+      declared` or `<id> <key> not declared` (on the two reads by offset, E2 and E3, `<id> as_of ...`).
       These lines record what the document serves and do not change the exit status: 1 when a row is not served,
       else 0.
 
@@ -77,7 +77,6 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
   release that does not declare the key answers it during a rolling release (read with -sS on 2026-12-01,
   production /healthz 36267ca7):
   "$U/api/v2/issues?project=<project>&limit=2&offset=2&as_of=<RFC 3339 time>".
-- sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2", "$U/api/v2/issues/<key>/events?sort=-seq&limit=1".
 """
 
 from __future__ import annotations
