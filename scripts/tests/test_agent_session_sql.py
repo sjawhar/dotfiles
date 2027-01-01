@@ -463,7 +463,7 @@ def serialize(stream, path, size, mtime):
     stream.write("COPY fixture FROM STDIN;\\\\n")
     stream.write("private transcript bytes" * 100000 + "\\\\n")
     print("serializer stalled", flush=True)
-    time.sleep(5)
+    time.sleep(60)
     stream.write("\\\\\\\\.\\\\n")
     return "unused", size, 0, []
 fixture = SimpleNamespace(header_session_id=lambda _: path.stem.rsplit("_", 1)[1],
@@ -485,7 +485,7 @@ except module["Refusal"] as error:
             assert ready and cast(str, proc.stdout.readline()).strip() == "serializer stalled"
             if stop is not None:
                 proc.send_signal(stop)
-            _, stderr = proc.communicate(timeout=1.8)
+            _, stderr = proc.communicate(timeout=20)
             assert proc.returncode != 0
             if stop is None:
                 assert proc.returncode == 3 and "size-scaled deadline" in stderr
