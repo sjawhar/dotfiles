@@ -190,19 +190,25 @@ if not (isinstance(document, dict) and "hosts" in document):
     ((status != 3))
 }
 
-# Whether knives gh mints the call's token from profile agent of gh-app-token. knives takes the first
-# `!gh-app-token <profile>` among the values of credential.https://github.com/.helper, read by `git config --get-all`
-# in this shim's directory and environment, and git runs the helpers after the last empty value: both must be profile
-# agent. A route that is missing (an inherited include of a gh-app-routes.gitconfig that is not there, or GIT_CONFIG
-# naming another file) leaves gh on the placeholder login, and an earlier profile hands the call that profile's token.
-# The pinned knives reads that list as UTF-8 text, and on a list it cannot read (a byte 0xff in any value) it finds no
-# helper and runs gh on the placeholder login, so a list that is not strict UTF-8 does not resolve either. The system
-# python3 decodes it strictly, as knives does: iconv took a code point past U+10FFFF (f4 90 80 80) and a five-byte
-# sequence (f8 88 80 80 80), which knives rejects. Where python3 cannot run, the check fails, and the route counts as
-# not resolved. The values are never printed: a helper can hold a credential.
+# Whether knives gh mints the call's token from profile agent of gh-app-token. This shim reads the values of
+# credential.https://github.com/.helper by `git config --get-all` in its directory and environment, without GIT_CONFIG,
+# as knives 7.9.3 and later reads them: GIT_CONFIG steers the git config command alone, not the helpers git runs. The
+# first `!gh-app-token <profile>` among them, and the first after the last empty value (git runs the helpers after it),
+# must both be profile agent. An earlier profile hands the call that profile's token. A route that is missing (an
+# inherited include of a gh-app-routes.gitconfig that is not there) or a list that is not strict UTF-8 text (a byte
+# 0xff in any value) does not resolve: knives mints nothing there, and refuses an agent's call that would reach GitHub.
+# The system python3 decodes the list strictly, as knives does: iconv took a code point past U+10FFFF (f4 90 80 80)
+# and a five-byte sequence (f8 88 80 80 80), which knives rejects. Where python3 cannot run, the check fails, and the
+# route counts as not resolved. The values are never printed: a helper can hold a credential. The check is this
+# shim's own and stricter than how knives 7.9.5 picks the helper: knives takes the first helper git runs after the last
+# empty value, reads credential.helper and the other credential keys too, and refuses where one of them could reset or
+# replace that list. So the shim declines a call whose check fails even where knives would route it to profile agent
+# (an earlier profile that the empty value of gh-app-routes.gitconfig clears), and knives refuses some calls the check
+# passes; where the check passes, knives mints from no profile but agent.
 gh_shim_agent_route() {
     local helpers line first="" effective=""
-    helpers="$(git config --get-all credential.https://github.com/.helper 2> /dev/null && echo .)" || return 1
+    helpers="$(unset GIT_CONFIG; git config --get-all credential.https://github.com/.helper 2> /dev/null && echo .)" ||
+        return 1
     helpers="${helpers%.}"
     printf '%s' "$helpers" | /usr/bin/python3 -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8", "strict")' \
         > /dev/null 2>&1 || return 1
@@ -247,7 +253,7 @@ gh_shim_auth_status() {
     elif ! command -v knives > /dev/null 2>&1; then
         echo "  - No knives is on PATH to route a call to a GitHub App token, so this shim refuses each call that brings no token of its own."
     elif ! gh_shim_agent_route; then
-        echo "  - git config's credential.https://github.com/.helper does not resolve to !gh-app-token agent (git config --show-origin --get-all credential.https://github.com/.helper lists each helper and its file), so knives gh would mint no App token, and this shim refuses each call that brings no token of its own."
+        echo "  - git config's credential.https://github.com/.helper does not resolve to !gh-app-token agent (env -u GIT_CONFIG git config --show-origin --get-all credential.https://github.com/.helper lists each helper and its file), so knives gh would mint no App token, and this shim refuses each call that brings no token of its own."
     else
         echo "  - An agent's gh call runs through knives gh, which gives it the GitHub App token of the owner the call names (gh pr … -R <owner>/<repo>, gh api repos/<owner>/<repo>/…); for an owner the App does not cover, a token that reads public repositories and writes nothing."
     fi
@@ -406,10 +412,18 @@ if ((_gh_agent)); then
     # runs without it, and so does any other git whose own environment holds neither: a request of theirs for such an
     # owner that reaches the agent helper is refused.
     export GH_APP_TOKEN_PUBLIC_READ=1
-    # A knives that reads this variable refuses a call it would run with no token, unless gh answers the call itself or
-    # the caller brings a token: an agent's gh has only the placeholder login. An older knives ignores it; the pinned
-    # knives 7.9.2 already refuses an agent call that no App token routes.
-    export KNIVES_GH_REQUIRE_TOKEN=1
+    # knives 7.9.3 and later, as mise.toml pins it, reads this variable: it refuses a call it would run with no token,
+    # unless gh answers the call itself or the caller brings a token (an agent's gh has only the placeholder login), and
+    # it mints no App token for a call gh sends to a host other than github.com. An older knives ignores the variable.
+    # gh auth status goes without it, also where a caller exported it: knives would refuse it before gh checks any
+    # login, and where hosts.yml is not the file this shim answers for above, gh's own answer is what the agentbox
+    # doctor reads to tell a person's login from none. Only a call whose first two words are auth status counts: knives
+    # refuses gh --help=false auth status, which gh also reads as auth status, under the variable.
+    if [[ "${1:-}" == auth && "${2:-}" == status ]]; then
+        unset KNIVES_GH_REQUIRE_TOKEN
+    else
+        export KNIVES_GH_REQUIRE_TOKEN=1
+    fi
 fi
 
 if [[ "${1:-}" == auth && "${2:-}" == git-credential ]] &&
@@ -613,8 +627,10 @@ fi
 # gh-app-token; gh itself has only the placeholder login of scripts/gh-agent-config, which GitHub answers with 401.
 # Where the shim can tell that the call would get no such token, it refuses the call before gh runs. With no knives to
 # run, a command gh answers itself runs on gh alone. Through knives, every such call needs the route to profile agent,
-# a command gh answers itself too: knives mints a token before gh runs, and an earlier profile's helper would hand gh
-# that profile's token, whatever gh does with it.
+# a command gh answers itself too: a knives before 7.9.3 minted a token before gh ran, and an earlier profile's helper
+# hands gh that profile's token, whatever gh does with it. Such a call runs without GIT_CONFIG: knives reads the helper
+# list without it, as this shim's check does, and gh-app-token, the helper knives runs, reads its profile with git
+# config, so GIT_CONFIG naming another file would hide the profile (missing git config: gh-app.agent.app-id).
 if ((_gh_agent)) && [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
     gh_shim_label 1 "$@"
     if [[ "${_launch[0]}" != knives ]]; then
@@ -632,8 +648,10 @@ if ((_gh_agent)) && [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
         fi
     elif ! gh_shim_agent_route; then
         gh_shim_refuse "$_label" \
-            "knives gh mints this call's token from the first !gh-app-token helper that git config names for https://github.com/ (credential.https://github.com/.helper), and here that list, read first to last and after its last empty value, does not resolve to !gh-app-token agent: the route of gh-app-routes.gitconfig is missing (an inherited include of a file that is not there, or GIT_CONFIG naming another file), an earlier !gh-app-token helper comes first, or a value is not UTF-8 text, which the pinned knives cannot read. The call would go out on the placeholder login of scripts/gh-agent-config, which GitHub answers with 401, or on another profile's token; this holds for a help or version call too, since knives mints before gh runs." \
-            "unset GIT_CONFIG, drop the inherited GIT_CONFIG_* include of a missing gh-app-routes.gitconfig, and remove any earlier !gh-app-token helper or a value that is not UTF-8 (git config --show-origin --get-all credential.https://github.com/.helper lists each helper and its file); or give the call its own token in GH_TOKEN."
+            "knives gh mints this call's token from the !gh-app-token helper that git config names for https://github.com/ (credential.https://github.com/.helper), and here that list, read first to last and after its last empty value, does not resolve to !gh-app-token agent: the route of gh-app-routes.gitconfig is missing (an inherited include of a file that is not there), an earlier !gh-app-token helper comes first, or a value is not UTF-8 text, which knives cannot read. This shim's check is stricter than how knives picks the helper, and it declines the call whenever the check fails: the call could go out on another profile's token, or knives would mint nothing and refuse it. It declines a help or version call too, since a knives before 7.9.3 minted a token for it before gh ran." \
+            "drop the inherited GIT_CONFIG_* include of a missing gh-app-routes.gitconfig, and remove any earlier !gh-app-token helper or a value that is not UTF-8 (env -u GIT_CONFIG git config --show-origin --get-all credential.https://github.com/.helper lists each helper and its file); or give the call its own token in GH_TOKEN."
+    else
+        unset GIT_CONFIG
     fi
 fi
 
