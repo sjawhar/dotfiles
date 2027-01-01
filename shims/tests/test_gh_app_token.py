@@ -1232,9 +1232,8 @@ class GhAppTokenTests(unittest.TestCase):
         self.shipped_config.update(shipped)
 
     def test_no_shipped_profile_names_a_fallback_secret(self):
-        """Sami decided on 2026-12-30 that the personal-token fallback goes (dispatch://INFRA-6812, comment
-        5c5e0f6e under ask 6fe4941d): a fallback-secret in the .gitconfig every machine includes makes an agent's
-        request for an owner the App does not cover act as that token's person."""
+        """Sami decided on 2026-12-30 that the personal-token fallback goes: a fallback-secret in the .gitconfig every
+        machine includes makes an agent's request for an owner the App does not cover act as that token's person."""
         shipped = shipped_gh_app_config()
         self.assertIn("gh-app.agent.broker-secret", shipped, "the shipped .gitconfig was not read")
         self.assertEqual([key for key in shipped if key.endswith(".fallback-secret")], [])

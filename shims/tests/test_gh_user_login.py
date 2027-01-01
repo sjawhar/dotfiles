@@ -414,7 +414,6 @@ class UserLogin(unittest.TestCase):
         dotfiles = self.tmp / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         shutil.copy(AGENT_CONFIG, dotfiles / "scripts" / "gh-agent-config")
-        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         config = self.home / ".config"
         user_cfg, agent_cfg, elsewhere = config / "gh", config / "gh-agent", self.tmp / "elsewhere"

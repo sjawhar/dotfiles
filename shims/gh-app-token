@@ -166,7 +166,7 @@ alone, never from a failed request:
 A profile of the repository's own .gitconfig (SHIPPED_GITCONFIG), and the agent profile
 (AGENT_PROFILE, which gh-app-routes.gitconfig and shims/gh name) whatever that file says, never
 answers with a personal token, whatever any git config says, and takes its public-read-repo from
-that file alone (Sami's decision of 2026-12-30, dispatch://INFRA-6812). On 2026-12-31 a review
+that file alone (Sami's decision of 2026-12-30). On 2026-12-31 a review
 showed what reading them from any git config allowed: a fallback-secret added with `git config
 --local` answered git's request for an owner the App does not cover with the personal token, an
 empty public-read-repo did so for a gh read, and a public-read-repo of a private repository moved
@@ -978,8 +978,7 @@ def public_read_asked() -> bool:
     password, not the refusal: an exception to that refusal (module docstring), kept on purpose.
     The password is the read profile's token (contents:read, metadata:read) narrowed to the public
     public-read-repo, which reads nothing a call with no token cannot, and GitHub answered a write
-    with it with 403 "Resource not accessible by integration" (2026-12-30,
-    dispatch://INFRA-6812/artifact/dotfiles-gh-app-live-verification-md)."""
+    with it with 403 "Resource not accessible by integration" (2026-12-30)."""
     return os.environ.get(PUBLIC_READ_ENV) == "1"
 
 
@@ -1025,7 +1024,7 @@ def fallback_token(profile: str, owner: str, public_read: bool) -> str:
 
     Read on every request, from secretsd, or from the broker where this machine has no secretsd
     config: a pod of Sami's image has none, and there `secrets get` failed every upstream call
-    (INFRA-9191). The token is static, so no cache file is written for it. Never silent: the
+    (2026-12). The token is static, so no cache file is written for it. Never silent: the
     identity about to act is the human's, and the caller has no other way to tell. A profile of
     the repository's own .gitconfig reads no fallback-secret from any git config: it never answers
     with a personal token (module docstring). With no fallback-secret, the refusal of a caller that

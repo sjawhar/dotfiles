@@ -176,9 +176,8 @@ class RoutedPushCredential(BoundedTestCase):
         """The control for the case above: with nothing exported, or each variable exported empty (gh reads an empty
         one as unset), the App answers for an owner it covers, and stderr is what it was: a line naming the profile and
         owner when the App's token is minted, nothing when it comes from the cache. None of them names the identity
-        GitHub will record. An owner the App does not cover is refused: the shipped profile names no fallback secret
-        (dispatch://INFRA-6812, comment 5c5e0f6e under ask 6fe4941d), so no personal token is read, from secretsd or
-        the broker, and git gets no password."""
+        GitHub will record. An owner the App does not cover is refused: the shipped profile names no fallback secret,
+        so no personal token is read, from secretsd or the broker, and git gets no password."""
         broker = ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token sjawhar", "--", "printenv", "GITHUB_APP_SJAWHAR"]
         for route in ROUTED:
             for exported in ({}, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}):
