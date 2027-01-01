@@ -43,8 +43,8 @@ else's, does not make your issue done.
   unclaimed for its owner, and do not start it.
 - When your issue's spec, a file or a command's output does not settle a choice of scope or of owner (whether a
   piece of work is part of your outcome, or whose it is), ask your issue's architect. Its
-  answer is advice; you decide. Decide an approach or a trade-off yourself. Ask Sami only for an approval, for what a
-  request means, for a preference only they have, or to accept a risk.
+  answer is advice; you decide. Decide the details of a design yourself. Ask Sami only for an approval, for the shape
+  of a system they have not decided, for what a request means, for a preference only they have, or to accept a risk.
 
 ## Waiting on another issue
 
