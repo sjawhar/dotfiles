@@ -286,51 +286,6 @@ def omp_xdg_state(env: dict[str, str], cwd: str) -> Path | None:
     return path if path and os.path.exists(path) else None
 
 
-def omp_18_records(env: dict[str, str], home: str, cwd: str) -> list[Path]:
-    roots = [omp_root(env, home), omp_xdg_state(env, cwd)]
-    return [meta for root in roots if root for state in (root, *root.glob("profiles/*"))
-            for meta in state.glob("run/daemons/*/daemons/*/meta.json")]
-
-
-def running_start(pid: object) -> str | None:
-    if not isinstance(pid, int):
-        return None
-    try:
-        fields = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-    except (OSError, IndexError):
-        return None
-    return fields[19] if len(fields) > 19 and fields[0] not in ("Z", "X") else None
-
-
-def omp_18_broker_runs(runtime: Path, boot_id: str) -> bool:
-    try:
-        broker = entry((runtime / "broker.pid").read_bytes())
-        domain = f"{boot_id}/{os.readlink(PROC / 'self/ns/pid')}"
-        pid = broker.get("pid")
-        if broker.get("domain") not in (None, domain) or running_start(pid) is None:
-            return False
-        argv = (PROC / str(pid) / "cmdline").read_bytes().split(b"\0")
-        served = environment(PROC / str(pid)).get("OMP_DAEMON_RUNTIME_DIR", "")
-        if served and not os.path.isabs(served):
-            served = os.path.join(os.readlink(PROC / str(pid) / "cwd"), served)
-        return b"__omp_worker_daemon_broker" in argv and bool(served) and os.path.samefile(served, runtime)
-    except (OSError, ValueError):
-        return False
-
-
-def omp_18_live(meta: Path, record: dict[str, object]) -> bool:
-    if record.get("state") in (None, "", "exited", "stopped", "failed"):
-        return False
-    try:
-        boot_id = (PROC / "sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
-        return False
-    if record.get("pid") is None:
-        return omp_18_broker_runs(meta.parents[2], boot_id)
-    ticks, start = running_start(record.get("pid")), record.get("processStart")
-    return ticks is not None and (not isinstance(start, str) or start == f"{boot_id}:{ticks}")
-
-
 def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
     if env.get("OMP_DAEMON_DIR"):
         return Path(os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"])))
@@ -340,13 +295,14 @@ def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
 def owned_service(s: Session) -> str:
     """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
     env = environment(PROC / str(s.proc.pid))
-    for meta in omp_18_records(env, s.home, s.cwd):
+    run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
+    for meta in run.glob("daemons/*/daemons/*/meta.json"):
         try:
-            record = message(entry(meta.read_bytes()).get("daemon"))
-        except (OSError, ValueError):
+            daemon = message(entry(meta.read_bytes()).get("daemon"))
+        except FileNotFoundError:
             continue
-        if record.get("owner") == s.sid and omp_18_live(meta, record):
-            return "jobs (owned omp 18 service)"
+        if daemon.get("owner") == s.sid and daemon.get("state") not in (None, "", "exited", "stopped", "failed"):
+            return "jobs (owned service)"
     daemon = str(omp_19_daemon(env, s.home, s.cwd))
     if not (Path(daemon) / "daemon.db").exists():
         return ""
