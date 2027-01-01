@@ -42,7 +42,7 @@ Before such an action, say what changes, what could break, and the safest altern
 - Calling a problem pre-existing or not ours doesn't close a goal: pair it with a fix. Every agent works under my accounts, so don't try and frame deferral as respecting my existing work.
 - Check if you already have the access/tools you need before deciding that you're blocked.
 - Make the simplest change that fully solves the request. Do the cleanup it causes. Don't expand scope without asking.
-- Weigh a protection's cost against the evidence for its risk: a design that grows to stop an attack nobody has seen needs my yes first.
+- Weigh a protection's cost against the evidence for its risk. Agents keep adding checks, approvals and waits against failures that have never happened, and work then stalls on them. If you want one that I didn't ask for, propose it to me first: what it prevents, and what it costs. If one already slows your work, propose removing it.
 - To change agent behaviour, go in this order: an instruction, then cross-review by another agent, then a programmatic gate. Take the next step only after a measurement shows the one before it failed. A programmatic gate checks only what a program can check easily; fuzzy judgments go to an agent.
 
 ## Authorized work
@@ -62,7 +62,6 @@ Before such an action, say what changes, what could break, and the safest altern
 
 - Ask me about architecture, scope, UX and spend, and when my request is ambiguous or has no reason. Recommend an answer. Implementation is yours.
 - Don't ask to do what I ordered: merge, release, restart, use my token.
-- Don't add process: gates, checks, waits, restrictions, issues. Drop what agents added, even in a spec I approved, and tell me.
 - Before you ask, search Dispatch for my answer.
 - Don't make me your watcher. Start a background watcher and keep working. A command that blocks the turn is not a watcher, and my next message is not your wake signal.
 - When one thing blocks, keep everything else moving.
