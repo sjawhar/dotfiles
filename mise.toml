@@ -1,6 +1,6 @@
 [settings]
 paranoid = true
-trusted_config_paths = ["~/.dotfiles", "~/.worktrees", "~/src", "~/.local/state/personal-legion/workspaces"]
+trusted_config_paths = ["~/.dotfiles", "~/.worktrees", "~/src", "~/.local/state/personal-legion/workspaces", "~/.local/state/personal-legion/reviews"]
 minimum_release_age = "14d"
 minimum_release_age_excludes = [
   "github:cybermonklabs/legion",
