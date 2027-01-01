@@ -408,11 +408,13 @@ origin = "https://github.com/sjawhar/substrate.git"
 upstream = "https://github.com/meta/buck2"
 origin = "https://github.com/sjawhar/buck2"
 release = "https://github.com/theorem-labs/buck2.git"
+ledger = "sjawhar/.knives-ledger"
 
 [repos.reclient]
 upstream = "https://github.com/bazelbuild/reclient"
 origin = "https://github.com/sjawhar/reclient"
 release = "https://github.com/theorem-labs/reclient.git"
+ledger = "sjawhar/.knives-ledger"
 
 [repos.kata-containers]
 upstream = "https://github.com/kata-containers/kata-containers.git"
