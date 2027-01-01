@@ -11,7 +11,7 @@ case "$name" in
         ;;
 esac
 
-resolved="$(readlink -f "${BASH_SOURCE[0]}")"
+resolved="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
 wrapper="${resolved%/*}/../omp/plugins/node_modules/gws-accounts/bin/$name"
 if [[ ! -x "$wrapper" ]]; then
     echo "gws-accounts: wrapper missing at $wrapper; run bun install in omp/plugins" >&2
