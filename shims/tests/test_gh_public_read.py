@@ -490,7 +490,8 @@ class GhPublicRead(BoundedTestCase):
         https://api.{repo}.com/… reached api.github.com on the checkout owner's token, so a full URL with one of them in
         its scheme or host is refused too. The endpoint is the first operand of gh api: a full URL that is an option's
         value is not refused. A host that only starts with api.github.com is not GitHub's, also with placeholders in
-        its path, and a caller's own token still goes through. A host whose name ends in .github.com is refused whatever
+        its path: the shim hands it to knives, which refuses an agent's call that names no owner and has no token of
+        the caller's. A caller's own token still goes through. A host whose name ends in .github.com is refused whatever
         comes before that suffix: gh sent https://bücher.github.com/… to xn--bcher-kva.github.com with the token, and
         the shim's check took only ASCII letters, digits and hyphens there. (An option ahead of api is refused by its
         own rule: see test_an_agents_call_with_an_option_ahead_of_its_command_words_is_refused.)"""
@@ -544,7 +545,6 @@ class GhPublicRead(BoundedTestCase):
         for env, token, target in (
             ({**self.agent, "GH_TOKEN": "caller-token"}, "token=caller-token", url),
             ({**self.agent, "GITHUB_TOKEN": "caller-token"}, "token=none github_token=caller-token", url),
-            (self.agent, "token=none", lookalike),
             (filled, "token=broker-token-sjawhar", "https://api.github.com.example.test/repos/{owner}/{repo}"),
         ):
             with self.subTest(target=target, token=token):
@@ -552,6 +552,15 @@ class GhPublicRead(BoundedTestCase):
                 result = self.gh(["api", target], env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(self.gh_log), [f"{token} public_read=1 args={through_knives(['api', target])}"])
+        # The shim hands the lookalike host to knives, which names no owner in it and, with no token of the caller's,
+        # refuses an agent's call before gh runs (knives 7.9.2): gh would send the placeholder login.
+        with self.subTest(target=lookalike, token="none"):
+            self.forget_the_calls()
+            result = self.gh(["api", lookalike], self.agent)
+            self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+            self.assertNotIn("gh shim: REFUSED", result.stderr)
+            self.assertIn("knives gh: no target repository", result.stderr)
+            self.assertEqual(self.calls(self.gh_log), [])
 
     def test_an_agents_call_is_refused_where_the_agent_route_does_not_resolve(self) -> None:
         """knives gh mints a call's token from the first `!gh-app-token <profile>` helper that git config names for
