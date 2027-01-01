@@ -336,6 +336,12 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("knives", machine_install("github:sjawhar/knives", "knives"), "--version")
 
     def test_az(self) -> None:
+        """az starts a telemetry upload that it does not wait for, and the upload writes under
+        HOME/.azure after az exits. The removal of the case's temporary HOME then raced it and failed
+        with "Directory not empty: '.azure'" (shims-tests jobs 157495703070, 163992213989 and
+        164316137666). HOME's az config turns telemetry off for both runs, so no upload starts."""
+        (self.home / ".azure").mkdir()
+        (self.home / ".azure" / "config").write_text("[core]\ncollect_telemetry = no\n")
         self.assert_runs_the_real("az", mise_which("az"), "--version")
 
     def test_ctx(self) -> None:
