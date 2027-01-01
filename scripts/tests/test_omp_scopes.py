@@ -581,8 +581,8 @@ class OmpScopes(BoundedTestCase):
     def test_a_copy_moved_aside_stays_in_its_profile(self) -> None:
         """A copy a launch moved aside, a rules file whatever it held or a copy with the default's
         bytes, is the profile's own: the next launch neither moves it into the default configuration
-        nor links it into another shared profile. A copy an older launch moved into the default
-        configuration is linked into no profile either."""
+        nor links it into another shared profile. A launch creates no new link to a copy an older
+        launch already moved into the default configuration."""
         agent = links.shared_profile(self.scratch, "shared")
         _ = (agent / "SAMI-RULES.md").write_text("# Profile rules\n", encoding="utf-8")
         _ = (agent / "notes.md").write_text("# Notes\n", encoding="utf-8")
