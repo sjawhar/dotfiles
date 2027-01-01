@@ -8993,9 +8993,9 @@ if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ ! -e "$top/.jj" ]; th
 out="$(gh api user 2>&1)"; case "$out" in *"Resource not accessible by integration"*) ok "gh runs as an App (never the user)";; *) fail "gh api user: $(echo "$out" | head -1) (cwd-dependent: the shim routes by repository, so run doctor from your workspace)";; esac
 # `gh auth status` in a box reads the agent config directory (scripts/gh-agent-config), whose only
 # login is a placeholder GitHub refuses. shims/gh answers it itself, with the line "X Logged in to
-# github.com account <placeholder> (", after it has had gh-agent-config write any hosts.yml that is
-# not that file again, and refuses it, as every agent call, where hosts.yml is still another, or
-# where config.yml has a hosts entry, which gh reads in place of hosts.yml, or, in a file that names
+# github.com account <placeholder> (", where hosts.yml is the file gh-agent-config writes (for any
+# other hosts.yml real gh answers), and refuses it, as every agent call, where there is no hosts.yml
+# file, or where config.yml has a hosts entry, which gh reads in place of hosts.yml, or, in a file that names
 # hosts or holds a backslash or a NUL byte, a YAML anchor, alias or complex key.
 # Real gh never prints that line: it prints a check mark and "Logged in to" for a login that
 # works, and "X Failed to log in to" for one that does not. A bare gh with no login says "You are

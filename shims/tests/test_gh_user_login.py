@@ -238,20 +238,29 @@ class UserLogin(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({r["token"] for r in sent}, {APP_TOKEN})
 
-    def test_a_login_put_in_the_agent_configs_hosts_yml_never_reaches_github(self):
-        """gh sends the login of the agent config's hosts.yml on a call that knives does not route, and the shim took
-        any hosts.yml it found: a review replaced the file with a person's login, and gh api user outside a checkout
-        sent that token. The shim now has scripts/gh-agent-config write any hosts.yml that is not its own again before
-        gh runs. knives here hands gh no token, as for a call it does not route; gh sends the placeholder, which this
-        GitHub stand-in answers with 401, as GitHub does."""
-        executable(self.bin / "knives", '[ "$1" = gh ] && shift; [ "$1" = -- ] && shift\nexec "$KNIVES_REAL_GH" "$@"')
-        hosts = Path(self.agent_config_dir()) / "hosts.yml"
-        placeholder = hosts.read_text()
-        hosts.write_text(f"github.com:\n    user: fake-user\n    oauth_token: {USER_TOKEN}\n")
-        result, sent = self.run_gh(["api", "user"], self.shim_path, **self.agent)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assert_never_the_user(sent)
-        self.assertEqual(hosts.read_text(), placeholder)
+    def test_the_shim_keeps_a_login_in_a_launchers_gh_config_dir_that_the_agent_config_links_to(self):
+        """A launcher may export a GH_CONFIG_DIR of its own, which scripts/agent-session and session-env.ts keep, with
+        ~/.config/gh-agent a link to it. main's shim ran scripts/gh-agent-config only where hosts.yml or config.yml
+        was missing, and left that directory's login as it was. A review saw a later shim have scripts/gh-agent-config
+        replace it with the placeholder on gh --version and gh auth status, through each spelling of the directory.
+        The shim again runs scripts/gh-agent-config only where one of the two files is missing."""
+        other = self.home / "other"
+        launcher_cfg = other / "gh"
+        launcher_cfg.mkdir(parents=True)
+        (other / "link").symlink_to(launcher_cfg)
+        login = "github.com:\n    user: launcher-login\n    oauth_token: fake-launcher-token\n"
+        (launcher_cfg / "hosts.yml").write_text(login)
+        (launcher_cfg / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {self.sock}\n')
+        (self.home / ".config" / "gh-agent").symlink_to(launcher_cfg)
+        inode = (launcher_cfg / "hosts.yml").stat().st_ino
+        for spelling in (str(launcher_cfg), f"{other / 'link'}/../gh"):
+            for argv in (["--version"], ["auth", "status"]):
+                with self.subTest(spelling=spelling, argv=argv):
+                    result, _ = self.run_gh(argv, self.shim_path, GH_CONFIG_DIR=spelling, **self.agent)
+                    if argv == ["--version"]:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((launcher_cfg / "hosts.yml").read_text(), login)
+                    self.assertEqual((launcher_cfg / "hosts.yml").stat().st_ino, inode)
 
     def test_gh_reads_the_agent_config_the_shim_checked_where_the_config_home_holds_a_link_and_dotdot(self):
         """gh cleans GH_CONFIG_DIR as text, so other/link/.. is other to gh, while each file read, the shim's checks

@@ -747,52 +747,55 @@ class GhPublicRead(BoundedTestCase):
                 self.assertEqual(self.calls(self.gh_log), [])
                 self.assertEqual(list(self.tmpdir.iterdir()), [], "the shim left gh's private config directory behind")
 
-    def test_an_agents_call_runs_gh_only_on_the_hosts_yml_that_scripts_gh_agent_config_writes(self) -> None:
-        """gh sends the login of the agent config's hosts.yml on a call that knives does not route (a review saw gh api
-        user outside a checkout send a person's token put there), and shims/gh took any hosts.yml it found. The shim
-        now runs gh only where hosts.yml is, byte for byte, the file scripts/gh-agent-config writes: scripts/gh-agent-
-        config writes any other again first, a file with one more newline at its end or with a NUL byte in it too,
-        which it once took for its own, and a call is refused where hosts.yml is still another (a directory). The
-        read goes out on the read token as before; no file at all is the control, written before this change too."""
+    def test_the_shim_writes_the_agent_hosts_yml_only_where_it_is_missing_and_leaves_any_other_as_it_is(self) -> None:
+        """As on main, shims/gh has scripts/gh-agent-config write the agent config's hosts.yml only where it is not a
+        file (or config.yml is missing), and leaves any hosts.yml it finds as it is: a launcher may export a
+        GH_CONFIG_DIR of its own and link gh-agent to it, and a later shim that wrote any other file again replaced that
+        login (astra review 9, finding 6). The read still goes out on the read token that knives hands gh. Where
+        scripts/gh-agent-config refuses (a directory at hosts.yml), there is no agent config, and the call is refused:
+        main exported an empty GH_CONFIG_DIR then, and gh read the person's login."""
         _ = self.gh(["auth", "status"], self.agent)
         hosts = self.xdg / "gh-agent" / "hosts.yml"
         want = hosts.read_bytes()
-        person = self.root / "person-hosts.yml"
-        _ = person.write_text("github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n",
-                              encoding="utf-8")
-        for name, plant in (
-            ("a person's login", lambda: shutil.copy(person, hosts)),
-            ("a link to a person's hosts.yml", lambda: hosts.symlink_to(person)),
-            ("the placeholder file with one more newline", lambda: hosts.write_bytes(want + b"\n")),
-            ("the placeholder file with a NUL byte", lambda: hosts.write_bytes(want[:10] + b"\0" + want[10:])),
-            ("no file", lambda: None),
+        for name, text in (
+            ("a login of another account", b"github.com:\n    user: launcher-login\n    oauth_token: fake-launcher-token\n"),
+            ("the placeholder file with one more newline", want + b"\n"),
         ):
             with self.subTest(hosts=name):
                 self.forget_the_calls()
-                hosts.unlink()
-                _ = plant()
+                _ = hosts.write_bytes(text)
+                inode = hosts.stat().st_ino
                 result = self.gh(READ, self.agent)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(READ)}"])
-                self.assertFalse(hosts.is_symlink(), "hosts.yml is still a link")
-                self.assertEqual(hosts.read_bytes(), want)
+                self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (text, inode))
+        with self.subTest(hosts="no file"):
+            self.forget_the_calls()
+            hosts.unlink()
+            result = self.gh(READ, self.agent)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(READ)}"])
+            self.assertEqual(hosts.read_bytes(), want)
         hosts.unlink()
         hosts.mkdir()
         for argv in (READ, ["auth", "status"]):
             with self.subTest(hosts="a directory", argv=argv):
                 self.forget_the_calls()
                 result = self.gh(argv, self.agent)
-                self.refused_before_gh(result, f"{hosts} is not the file scripts/gh-agent-config writes")
+                self.refused_before_gh(result, f"{hosts.parent} has no hosts.yml")
+                self.assertIn(f"{hosts} is a directory", result.stderr)
                 self.assertEqual((self.calls(self.gh_log), self.calls(self.helper_log)), ([], []))
 
     def test_scripts_gh_agent_config_writes_over_no_persons_gh_config_and_into_no_directory(self) -> None:
-        """scripts/gh-agent-config writes the placeholder hosts.yml with mv -f, and shims/gh has it write any other file
-        again before an agent call. A review made the agent config a link to the person's gh config directory, or the
+        """scripts/gh-agent-config writes the placeholder hosts.yml with mv -f, and shims/gh has it write one where none
+        is there before an agent call (the shim leaves a hosts.yml it finds as it is, as main does). A review made the agent config a link to the person's gh config directory, or the
         person's a link to the agent's: mv replaced the person's own hosts.yml, login and all. Where hosts.yml was a
         directory, or a link to one, mv put a new file inside it on each call. scripts/gh-agent-config now writes
         nothing where the agent config is the person's gh config directory or where hosts.yml is a directory, and says
-        why; shims/gh refuses the call, and no longer says to remove a directory. The control: with two directories,
-        the agent's file is written again and the person's stays as it was."""
+        why; shims/gh refuses the call where that leaves no hosts.yml, and no longer says to remove a directory. Where
+        the agent config is a link to the person's (or the other way round), the shim leaves the login as it is; that a
+        call knives does not route then reads it is a known limit (a link planted in the agent's home). The control:
+        with two directories, the agent's missing file is written and the person's stays as it was."""
         agent, person, elsewhere = self.xdg / "gh-agent", self.xdg / "gh", self.root / "elsewhere"
         login = b"github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n"
         settings = b'version: "1"\n'
@@ -821,10 +824,7 @@ class GhPublicRead(BoundedTestCase):
             for argv in (READ, ["auth", "status"]):
                 with self.subTest(case=name, argv=argv):
                     self.forget_the_calls()
-                    result = self.gh(argv, self.agent)
-                    self.refused_before_gh(result, "is not the file scripts/gh-agent-config writes")
-                    self.assertIn(f"{agent} is the person's gh config directory {person}", result.stderr)
-                    self.assertNotIn("rm -r", result.stderr)
+                    _ = self.gh(argv, self.agent)
                     self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (login, inode))
             link.unlink()
             shutil.rmtree(target)
@@ -839,7 +839,7 @@ class GhPublicRead(BoundedTestCase):
                 with self.subTest(hosts=name, argv=argv):
                     self.forget_the_calls()
                     result = self.gh(argv, self.agent)
-                    self.refused_before_gh(result, f"{hosts} is not the file scripts/gh-agent-config writes")
+                    self.refused_before_gh(result, f"{agent} has no hosts.yml")
                     self.assertIn(f"{hosts} is a directory", result.stderr)
                     self.assertNotIn("rm -r", result.stderr)
                     self.assertEqual(sorted(path.name for path in agent.iterdir()), ["hosts.yml"])
@@ -850,10 +850,10 @@ class GhPublicRead(BoundedTestCase):
                 hosts.rmdir()
         with self.subTest(control="two directories"):
             self.forget_the_calls()
-            _ = (agent / "hosts.yml").write_bytes(login)
             result = self.gh(READ, self.agent)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(READ)}"])
+            self.assertTrue((agent / "hosts.yml").is_file())
             self.assertNotEqual((agent / "hosts.yml").read_bytes(), login)
             self.assertEqual((person / "hosts.yml").read_bytes(), login)
 
@@ -865,8 +865,9 @@ class GhPublicRead(BoundedTestCase):
         the agent config a link to a directory named gh and a newline: $(pwd -P) dropped the newline, and the generator
         replaced the login in gh beside it. scripts/gh-agent-config now writes nothing where the agent config is the
         person's gh config directory by either reading, or where its path holds a newline, which no caller that reads
-        the printed path as a line keeps; shims/gh refuses the call, also where the gh beside it holds the placeholder
-        login alone, as it gives gh no other directory than the one it checked. It also writes nothing where a realpath
+        the printed path as a line keeps; shims/gh, which runs it only where a file is missing, leaves the login as it
+        is too (that a call knives does not route then reads it is a known limit: it needs links planted in the agent's
+        config home). It also writes nothing where a realpath
         that fails gives it no text reading (the comparison took an empty path, and the login went), or where the
         person's hosts.yml is a link to the agent's, which then holds the login. The control: the agent config a
         directory of its own under the same XDG_CONFIG_HOME, which gets the placeholder, and the person's login stays."""
@@ -903,8 +904,7 @@ class GhPublicRead(BoundedTestCase):
             for argv in (READ, ["auth", "status"]):
                 with self.subTest(xdg=xdg, argv=argv, first=first):
                     self.forget_the_calls()
-                    result = self.gh(argv, env)
-                    self.refused_before_gh(result, "is not the file scripts/gh-agent-config writes")
+                    _ = self.gh(argv, env)
                     self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (written, inode))
 
         (config / "gh").mkdir(parents=True)
@@ -1020,9 +1020,9 @@ class GhPublicRead(BoundedTestCase):
         hosts.yml line by line, and a quoted key ("oauth_token": <token>), a space before the colon, or a host in flow
         style with a person's token got past it, while gh read that token. Then it named no account for a hosts.yml that
         was not, byte for byte, the file scripts/gh-agent-config writes, but the shim's other calls ran gh on such a
-        file. shims/gh now has scripts/gh-agent-config write any other file again before each agent call, gh auth
-        status too, so the answer names the placeholder of the file the shim checked, and refuses the call where the
-        file is still another (a directory): the doctor's check fails then. The doctor's pattern is the line of the
+        file. shims/gh now answers gh auth status itself only where hosts.yml is that file; for any other file (another
+        login, the placeholder's name with another token) gh answers, as on main, the shim leaves the file as it is,
+        and the doctor's check fails; where there is no hosts.yml file (a directory) the call is refused. The doctor's pattern is the line of the
         shim's answer, which real gh never prints, so real gh's own lines that name the placeholder (a stub gh prints
         them here), as a login that works or beside another login, fail the check too; real gh's "not logged" answer
         passes it."""
@@ -1064,17 +1064,17 @@ class GhPublicRead(BoundedTestCase):
                 self.forget_the_calls()
                 _ = hosts.write_text(text, encoding="utf-8")
                 result = self.gh(["auth", "status"], self.agent)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
-                self.assertNotIn(person_token, result.stdout + result.stderr)
-                self.assertEqual(self.calls(self.gh_log), [])
-                self.assertEqual(hosts.read_bytes(), written)
-                self.assertIn("ok gh auth: no user login", self.run_doctor_check(check, self.agent))
+                self.assertNotIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
+                self.assertEqual(hosts.read_text(encoding="utf-8"), text)
+                self.assertIn("FAIL gh auth status shows a login", self.run_doctor_check(check, self.agent))
+        _ = hosts.write_bytes(written)
+        with self.subTest(hosts="the file scripts/gh-agent-config writes, again"):
+            self.assertIn("ok gh auth: no user login", self.run_doctor_check(check, self.agent))
         hosts.unlink()
         hosts.mkdir()
         with self.subTest(hosts="a directory"):
-            self.refused_before_gh(self.gh(["auth", "status"], self.agent),
-                                   f"{hosts} is not the file scripts/gh-agent-config writes")
+            self.forget_the_calls()
+            self.refused_before_gh(self.gh(["auth", "status"], self.agent), f"{hosts.parent} has no hosts.yml")
             self.assertIn("FAIL gh auth status shows a login", self.run_doctor_check(check, self.agent))
         stub = self.root / "stub-gh"
         for name, printed, want in (

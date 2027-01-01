@@ -259,8 +259,7 @@ gh_shim_agent_route() {
 }
 
 # The agent config's hosts.yml as scripts/gh-agent-config writes it, the placeholder login alone (keep this the same as
-# its `want`). gh sends the login of hosts.yml on a call that knives does not route, so no agent call runs on any other
-# file (below). gh_shim_hosts_held: whether the file at $1 is, byte for byte, this one. read -d '' stops at a NUL byte
+# its `want`). gh_shim_hosts_held: whether the file at $1 is, byte for byte, this one. read -d '' stops at a NUL byte
 # with status 0, and reads to the end with status 1: only the second is the file.
 _gh_shim_hosts="github.com:
     users:
@@ -279,9 +278,10 @@ gh_shim_hosts_held() {
 # login, which GitHub answers with 401. The shim answers itself, on stdout as gh does, without running gh, and the
 # caller exits 1, gh's status for a login it cannot use. The answer names the placeholder account: the shim gets here
 # only where hosts.yml is the file scripts/gh-agent-config writes and config.yml has no hosts entry, which gh reads in
-# place of hosts.yml (below). Its line for the account is one real gh never prints, so a check that looks for it passes
-# on this answer alone: a check of hosts.yml line by line let a quoted key ("oauth_token": <token>), a space before the
-# colon or a host in flow style carry a person's token past it, and gh read that token.
+# place of hosts.yml (below); for any other hosts.yml gh answers, as on main. Its line for the account is one real gh
+# never prints, so a check that looks for it passes on this answer alone: a check of hosts.yml line by line let a quoted
+# key ("oauth_token": <token>), a space before the colon or a host in flow style carry a person's token past it, and gh
+# read that token.
 gh_shim_auth_status() {
     echo "github.com"
     echo "  X Logged in to github.com account $_gh_placeholder_user ($GH_CONFIG_DIR/hosts.yml): a placeholder that scripts/gh-agent-config writes, not a GitHub account. GitHub answers it with 401, so this shim runs no gh for it."
@@ -342,12 +342,13 @@ if agent_context; then
         exit 0
     fi
     _agent_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh-agent"
-    # gh sends the login of hosts.yml on a call that knives does not route: a review replaced the file with a person's
-    # login, and gh api user outside a checkout sent that person's token. scripts/gh-agent-config writes any other file
-    # again (and makes config.yml where there is none), and every agent call is refused where hosts.yml is still
-    # another; scripts/gh-agent-config writes no file into a directory, none where the agent config is the person's gh
-    # config directory, as a file read or as gh finds it, and none where its physical path holds a newline, and says why.
-    if ! gh_shim_hosts_held "$_agent_cfg/hosts.yml" || [[ ! -e "$_agent_cfg/config.yml" ]]; then
+    # scripts/gh-agent-config writes the agent config where hosts.yml or config.yml is missing, and only there, as on
+    # main: the shim leaves a hosts.yml it finds as it is, so a launcher that exports a GH_CONFIG_DIR of its own and links
+    # gh-agent to it keeps its login. scripts/agent-session and session-env.ts run it at each session start where no
+    # launcher chose a GH_CONFIG_DIR, and it writes any other hosts.yml again then. It writes no file into a directory,
+    # none where the agent config is the person's gh config directory, as a file read or as gh finds it, and none where
+    # its physical path holds a newline, and says why.
+    if [[ ! -f "$_agent_cfg/hosts.yml" || ! -e "$_agent_cfg/config.yml" ]]; then
         "$_dotfiles/scripts/gh-agent-config" > /dev/null || true
     fi
     # gh cleans GH_CONFIG_DIR as text, so other/link/../gh-agent is other/gh-agent to gh, while each file read, this
@@ -358,11 +359,13 @@ if agent_context; then
     _gh_cfg_dir="$(CDPATH='' cd -P -- "$_agent_cfg" 2> /dev/null && pwd -P && printf x)" || _gh_cfg_dir=""
     _gh_cfg_dir="${_gh_cfg_dir%$'\n'x}"
     [[ "$_gh_cfg_dir" != *$'\n'* ]] || _gh_cfg_dir=""
-    if [[ -z "$_gh_cfg_dir" ]] || ! gh_shim_hosts_held "$_gh_cfg_dir/hosts.yml"; then
+    # Where scripts/gh-agent-config refused, there is no agent config for gh to read, and gh with no GH_CONFIG_DIR reads
+    # the person's login (main exported an empty GH_CONFIG_DIR then): the call is refused.
+    if [[ -z "$_gh_cfg_dir" || ! -f "$_gh_cfg_dir/hosts.yml" ]]; then
         gh_shim_label 1 "$@"
         gh_shim_refuse "$_label" \
-            "$_agent_cfg/hosts.yml is not the file scripts/gh-agent-config writes, which holds the placeholder login alone, and scripts/gh-agent-config did not write it again (where it refused, it said why above). gh sends the login of that file on a call that knives does not route, so the call could go out on a person's GitHub login." \
-            "make $_agent_cfg a directory of the agent's own, neither a link to the person's gh config directory nor its target, whose path holds no newline, with no directory named hosts.yml in it, then run the call again: the call writes the placeholder file again."
+            "$_agent_cfg has no hosts.yml, and scripts/gh-agent-config did not write one (where it refused, it said why above). Without an agent config gh reads the person's gh config, so the call could go out on a person's GitHub login." \
+            "make $_agent_cfg a directory of the agent's own, neither a link to the person's gh config directory nor its target, whose path holds no newline, with no directory named hosts.yml in it, then run the call again: the call writes the placeholder file."
     fi
     _agent_cfg="$_gh_cfg_dir"
     export GH_CONFIG_DIR="$_agent_cfg"
@@ -433,7 +436,7 @@ if ((_gh_agent)); then
                     "set TMPDIR to a directory you can write, then run the call again."
                 trap 'rm -rf -- "$_gh_status_cfg"' EXIT
                 export GH_CONFIG_DIR="$_gh_status_cfg"
-            elif ! gh_shim_local_command "$@"; then
+            elif ! gh_shim_local_command "$@" && gh_shim_hosts_held "$GH_CONFIG_DIR/hosts.yml"; then
                 # gh auth status --help runs gh, which prints the help (through knives, only on the agent route: see
                 # below). gh auth status --json gets this answer and exit 1 too: an answer in gh's JSON would tie this
                 # shim to gh's format, and exit 1 is the true status of the placeholder login.
