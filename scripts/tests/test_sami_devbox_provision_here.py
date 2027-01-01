@@ -2,7 +2,7 @@
 """Tests for devbox/sami-devbox-provision on the machine it provisions (dispatch://INFRA-5140).
 
 On sami-devbox itself (`hostname -s` is exactly $VM) `remote` runs its command in a local login shell in
-$HOME, with no SSH; step secrets copies nothing, steps vm and host refuse, and step speed is skipped. From
+$HOME, with no SSH; step secrets copies nothing, and steps vm and host refuse. From
 any other machine, a longer or empty host name and a failing `hostname` included, every step makes the
 ssh, rsync and gcloud calls it made before.
 
@@ -133,17 +133,9 @@ class ProvisionHere(unittest.TestCase):
                 self.assertIn("run it from another machine", r.stderr)
                 self.assertEqual(self.calls(), [])
 
-    def test_speed_is_skipped_on_the_box_and_calls_nothing(self) -> None:
-        r = self.run_lib(ON_THE_BOX, "step_speed && echo after")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("skipped on sami-devbox", r.stdout)
-        self.assertEqual(r.stdout.splitlines()[-1], "after")
-        self.assertEqual(self.calls(), [])
-
-    def test_elsewhere_vm_host_and_speed_reach_the_machine(self) -> None:
+    def test_elsewhere_vm_and_host_reach_the_machine(self) -> None:
         want = {"step_vm": "gcloud compute instances describe sami-devbox --zone us-west4-a --project theorem-agent-infra",
-                "step_host": "gcloud compute ssh sami@sami-devbox --zone us-west4-a --project theorem-agent-infra",
-                "step_speed": "ssh " + " ".join(SSH_OPTS) + " cat >/dev/null"}
+                "step_host": "gcloud compute ssh sami@sami-devbox --zone us-west4-a --project theorem-agent-infra"}
         for step, first in want.items():
             with self.subTest(step=step):
                 r = self.run_lib(ELSEWHERE["laptop"], step)
