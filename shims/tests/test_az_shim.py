@@ -319,17 +319,24 @@ class AzShimNonInteractiveSsh(unittest.TestCase):
 class AzShimInAProjectMiseDoesNotTrust(BoundedTestCase):
     """On 2026-12-24 an agent's az on a Google VM stopped at the sign-in with `az login --service-principal
     --federated-token as agent-azure (...) failed: mise ERROR ... mise.toml are not trusted`: the az the shim took from
-    PATH was mise's own shim, which reads the mise.toml of the directory it runs in.
+    PATH was mise's own shim, which reads the mise.toml of the directory it runs in. This class holds the agent's
+    sign-in; test_shims_in_an_untrusted_project.py holds a person's call, the call with no pinned install and the mise
+    the shim asks, for shims/az, shims/secrets and shims/pulumi.
 
     Technique: this machine's mise, a mise data dir whose shims/az links to it and whose pipx:azure-cli install is
     FEDERATED_STUB, and a HOME whose ~/.config/mise/config.toml, mise's default global configuration, pins that install
     with paranoid on. MISE_SYSTEM_CONFIG_DIR names an empty dir, so the machine's own system configuration plays no
     part. The project's mise.toml sets AZURE_CONFIG_DIR, which the stub prints, so a shim that applied it would show it.
-    Each case sees mise refuse that mise.toml before and after the shim runs, so a fixture mise trusts, or a shim that
+    The case sees mise refuse that mise.toml before and after the shim runs, so a fixture mise trusts, or a shim that
     trusts the file, fails the case. AZURE_AGENT_TENANT_ID is set for a shim that takes the tenant from it."""
 
     AZ_PIN = "2.0.0"
     logins = AzShim.logins
+    mise_shim: Path = Path()
+    project: Path = Path()
+    box: Path = Path()
+    login_log: Path = Path()
+    env: dict[str, str] = {}
 
     def setUp(self) -> None:
         super().setUp()
@@ -345,8 +352,8 @@ class AzShimInAProjectMiseDoesNotTrust(BoundedTestCase):
         self.mise_shim = data / "shims" / "az"
         self.mise_shim.parent.mkdir(parents=True)
         self.mise_shim.symlink_to(mise)
-        self.install = data / "installs" / "pipx-azure-cli"
-        write_stub(self.install / self.AZ_PIN / "bin", "az", FEDERATED_STUB)
+        install = data / "installs" / "pipx-azure-cli"
+        write_stub(install / self.AZ_PIN / "bin", "az", FEDERATED_STUB)
         system = self.root / "mise-system"
         system.mkdir()
         self.project = self.root / "project"
@@ -388,21 +395,6 @@ class AzShimInAProjectMiseDoesNotTrust(BoundedTestCase):
                                  result.stderr)
         self.assertEqual(len(self.logins()), 1)
         self.assertEqual((self.box / "azureProfile.json").read_text(encoding="utf-8"), SP_PROFILE)
-
-    def test_a_persons_az_there_is_the_one_outside_it(self) -> None:
-        outside = self.az(self.root, self.env)
-        self.assertEqual((outside.returncode, outside.stdout), (0, "config=unset args=account show\n"), outside.stderr)
-        inside = self.az(self.project, self.env)
-        self.assertEqual((inside.returncode, inside.stdout), (0, "config=unset args=account show\n"), inside.stderr)
-        self.assertEqual(self.logins(), [])
-
-    def test_with_no_pinned_install_az_stops_the_same_way_there(self) -> None:
-        shutil.rmtree(self.install)
-        for cwd in (self.root, self.project):
-            with self.subTest(cwd=cwd.name):
-                result = self.az(cwd, self.env)
-                self.assertEqual((result.returncode, result.stdout), (127, ""), result.stderr)
-                self.assertTrue(result.stderr.startswith("shims/az: no real az on PATH"), result.stderr)
 
 
 def real_az_python() -> str | None:
