@@ -536,7 +536,7 @@ class GhAppTokenTests(unittest.TestCase):
         without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
         without.update(HOME=self.temp_dir.name, DOTFILES_DIR=str(bare))
         with patch.dict(os.environ, without, clear=True):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertFalse(self.client_log.exists(), "the client ran with no broker URL")
         self.assertNotEqual(stdout, "broker-token-sjawhar\n")
         self.assertIn("AGENT_SECRETS_URL", stderr)

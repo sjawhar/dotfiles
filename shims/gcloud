@@ -14,7 +14,7 @@ set -euo pipefail
 # when that file is missing.
 overlay_run() {
     local lib
-    lib="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../scripts/overlay-env.sh"
+    lib="$(command -p dirname -- "$(command -p readlink -f -- "${BASH_SOURCE[0]}")")/../scripts/overlay-env.sh"
     [[ -r "$lib" ]] || return 1
     # shellcheck source=scripts/overlay-env.sh
     (HOME="${HOME:-}" && . "$lib" && "$1" "$2")

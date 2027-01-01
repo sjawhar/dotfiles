@@ -26,6 +26,10 @@ def run_shim(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess[st
         _ = path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
     (dotfiles / "mise.toml").touch()
+    # shims/omp sources the checkout's overlay reader before it passes a call on to agent-session.
+    reader = dotfiles / "scripts" / "overlay-env.sh"
+    if not reader.is_symlink():
+        reader.symlink_to(SHIM.parents[1] / "scripts" / "overlay-env.sh")
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     log = tmp_path / "launched"

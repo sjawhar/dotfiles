@@ -42,6 +42,7 @@ CLOSED_PORT = "127.0.0.1:9"
 AZURE_ACCOUNT = "box@example.iam.gserviceaccount.com"
 AZURE_ENTRY = {"type": "external_account", "credential_source": {
     "url": "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01"}}
+AZURE_TENANT = "00000000-0000-4000-8000-000000000001"
 
 
 def stand_in(path: Path, label: str) -> Path:
@@ -134,8 +135,10 @@ class ShimsWithAnEmptyPath(BoundedTestCase):
         box = self.home / ".azure-box-identity"
         for path in ("", self.past_own_entry()):
             with self.subTest(path=path, agent=True, google_vm=True):
+                # The tenant comes from the private overlay, which a runner has not got: the caller's value wins.
                 self.assert_ran(self.run_shim(SHIMS / "az", "account", "show", path=path, OMP_SESSION_ID=SESSION,
-                                              GCE_METADATA_HOST=host), f"az account show config={box}\n")
+                                              GCE_METADATA_HOST=host, AZURE_AGENT_TENANT_ID=AZURE_TENANT),
+                                f"az account show config={box}\n")
 
     def test_bq_runs_the_real_bq(self) -> None:
         _ = stand_in(self.home / ".gcloud" / "google-cloud-sdk" / "bin" / "bq", "sdk bq")
@@ -170,8 +173,8 @@ class ShimsWithAnEmptyPath(BoundedTestCase):
                     self.assert_ran(self.run_shim(SHIMS / "gcloud", *args, path=path), f"{label} {' '.join(args)}\n")
         configurations = self.home / ".config" / "gcloud" / "configurations"
         configurations.mkdir(parents=True)
-        _ = (configurations.parent / "active_config").write_text("theorem", encoding="utf-8")
-        _ = (configurations / "config_theorem").write_text("[core]\naccount = person@example.com\n", encoding="utf-8")
+        _ = (configurations.parent / "active_config").write_text("work", encoding="utf-8")
+        _ = (configurations / "config_work").write_text("[core]\naccount = person@example.com\n", encoding="utf-8")
         _ = (configurations / "config_default").write_text("[core]\n", encoding="utf-8")
         for path in ("", self.past_own_entry()):
             with self.subTest(path=path, agent=True):
