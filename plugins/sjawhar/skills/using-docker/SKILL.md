@@ -16,10 +16,10 @@ Every agent on this machine shares one Docker daemon, its cache, and depot's rem
 - Never write `~/.docker/config.json`: every session pulls with it, and a bad write breaks them all. `docker login`, `crane auth login` and `docker-credential-*` helpers write it unless you send them elsewhere:
 
   ```bash
-  export DOCKER_CONFIG=$(mktemp -d)   # later docker calls in this shell use it
+  DOCKER_CONFIG=$(mktemp -d /dev/shm/docker-config.XXXXXX) && export DOCKER_CONFIG && echo "$DOCKER_CONFIG"
   ```
 
-  Then run `docker login <registry> -u x --password-stdin` under `secrets`, as `secrets --help` shows, with the registry token on its stdin, never on the command line.
+  Then run `docker login <registry> -u x --password-stdin` under `secrets`, as `secrets --help` shows, with the registry token on its stdin, never on the command line. A new shell does not have that `DOCKER_CONFIG`. If each of your commands is a new shell, start each docker command, the login too, with `export DOCKER_CONFIG=<printed path> &&`. The login stays in that directory, which is in memory: after your last docker call that needs it, run `rm -rf <printed path>`, also when a call failed. macOS has no `/dev/shm`: use `mktemp -d` there.
 
 - On `denied` or a scope error, repeat that login with a token whose scope covers the image. If the shared credentials themselves stopped working, send the user the command and its output; do not edit the file.
 

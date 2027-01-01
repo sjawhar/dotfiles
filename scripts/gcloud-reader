@@ -49,7 +49,10 @@ fi
 
 token=${!secret:-}
 [ -n "$token" ] || { echo "gcloud-reader: the broker released no $secret token" >&2; exit 1; }
-dir=$(mktemp -d "${TMPDIR:-/tmp}/gcloud-reader.XXXXXX")
+# /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.
+base=/dev/shm
+[[ -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
+dir=$(mktemp -d "$base/gcloud-reader.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
 umask 077
 printf '%s' "$token" >"$dir/token"
