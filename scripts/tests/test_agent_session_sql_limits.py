@@ -460,12 +460,15 @@ def test_batched_part_verification_rolls_back_the_tree(runtime: Runtime, fault: 
         _ = fixture.write("""
 _real_write_import_script = write_import_script_with_parts
 _trim = trim_incomplete
-def write_import_script_with_parts(stream, path, size, mtime_ms):
+def write_import_script_with_parts(fh, path, size, mtime_ms, stage, store=None, copy=None, limit=None,
+                                   ctime_ns=None, *, source=None, check_send=None, before_commit=None):
     import os
     global PART, trim_incomplete
     fault = os.environ["PART_FAULT"]
+    rest = (stage, store, copy, limit, ctime_ns)
+    keywords = dict(source=source, check_send=check_send, before_commit=before_commit)
     if not path.endswith("/child.jsonl"):
-        return _real_write_import_script(stream, path, size, mtime_ms)
+        return _real_write_import_script(fh, path, size, mtime_ms, *rest, **keywords)
 
     def split(buf):
         if fault == "lost-carry":
@@ -476,8 +479,8 @@ def write_import_script_with_parts(stream, path, size, mtime_ms):
     class ModifyCopy:
         def write(self, text):
             fields = text.split("\\t")
-            if len(fields) != 3 or fields[0] != path or fields[1] != "0":
-                return stream.write(text)
+            if len(fields) != 3 or fields[0] != stage or fields[1] != "0":
+                return fh.write(text)
             if fault == "changed-byte":
                 text = text.replace("alpha", "Alpha")
             elif fault == "shifted-offset":
@@ -485,13 +488,13 @@ def write_import_script_with_parts(stream, path, size, mtime_ms):
             elif fault == "missing-part":
                 return len(text)
             elif fault == "extra-part":
-                stream.write(f"{path}\\t{size}\\t\\n")
-            return stream.write(text)
+                fh.write(f"{stage}\\t{size}\\t\\n")
+            return fh.write(text)
 
     if fault in {"lost-carry", "duplicated-emission"}:
         PART = len(b'{"type":"message","content":"alpha') + 1
         trim_incomplete = split
-    return _real_write_import_script(ModifyCopy(), path, size, mtime_ms)
+    return _real_write_import_script(ModifyCopy(), path, size, mtime_ms, *rest, **keywords)
 """)
     child = transcript.with_suffix("") / "child.jsonl"
     child.parent.mkdir()
