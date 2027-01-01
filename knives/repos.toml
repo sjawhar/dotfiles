@@ -425,3 +425,15 @@ consumers = ["theorem-labs/verified-software-internal"]
 ledger = "sjawhar/.knives-ledger"
 workspaces = "~/.worktrees/control-tower"
 forbidden = ["SANDBOX-77", "sel4"]
+
+[repos.pulumi-kubernetes]
+upstream = "https://github.com/pulumi/pulumi-kubernetes.git"
+origin = "https://github.com/sjawhar/pulumi-kubernetes.git"
+release = "https://github.com/theorem-labs/pulumi-kubernetes.git"
+base = "master"
+ledger = "sjawhar/.knives-ledger"
+forbidden = ["INFRA-"]
+
+[repos.pulumi-kubernetes.series."v4.35"]
+base = "base/v4.35.0"
+base_remote = "origin"
