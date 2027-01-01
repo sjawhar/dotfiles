@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """shims/az, shims/secrets and shims/pulumi run the install that mise's global configuration pins when the tool after
-them on PATH is mise's own shim, whatever mise.toml the caller's directory holds.
+them on PATH is mise's own shim, whatever mise.toml the caller's directory holds. None of them, and neither shims/claude
+nor shims/codex, makes mise trust that mise.toml.
 
 On 2026-12-24 an agent's az on a Google VM stopped at its sign-in with `mise ERROR ... mise.toml are not trusted`: the az
 the shim took from PATH was mise's own shim, which reads the mise.toml of the directory it runs in and refuses one mise
@@ -91,10 +92,10 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
             (directory / tool).symlink_to(self.mise)
         return directory
 
-    def assert_mise_refuses(self, project: Path, links: Path, env: dict[str, str]) -> None:
-        """mise's own shim refuses PROJECT's mise.toml, with CI unset."""
+    def assert_mise_refuses(self, project: Path, links: Path, env: dict[str, str], tool: str = "az") -> None:
+        """mise's own shim for TOOL refuses PROJECT's mise.toml, with CI unset."""
         env = {name: value for name, value in env.items() if name != "CI"}
-        refused = self.launch([str(links / "az"), "version"], cwd=project, env=env)
+        refused = self.launch([str(links / tool), "version"], cwd=project, env=env)
         self.assertEqual((refused.returncode, refused.stdout), (1, ""), refused.stderr)
         self.assertIn("not trusted", refused.stderr)
 
@@ -206,3 +207,29 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
                                          env={**env, "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"})
                     self.assertEqual((result.returncode, result.stdout),
                                      (0, f"{tool} {TOOLS[tool][1]} args=version project_env=unset\n"), result.stderr)
+
+    def test_in_an_agent_shell_claude_and_codex_leave_the_project_untrusted(self) -> None:
+        """shims/claude, and shims/codex, a link to it, ask mise for a project's pin first when no real claude or codex
+        is on PATH, so that lookup runs with CI and MISE_YES off as well. Only a mise that trusts under CI, such as
+        2026.8.12, can fail this case."""
+        agents = ("claude", "codex")
+        _ = self.config.write_text(
+            f'{SETTINGS}\n[tool_alias]\nclaude = "github:anthropics/claude-code"\ncodex = "github:openai/codex"\n\n'
+            '[tools]\nclaude = "1.0.0"\ncodex = "1.0.0"\n', encoding="utf-8")
+        data = self.root / "mise-data"
+        links = data / "shims"
+        links.mkdir(parents=True)
+        for tool in agents:
+            _ = write_executable(data / "installs" / tool / "1.0.0" / "bin" / tool,
+                                 f'#!/bin/sh\necho "{tool} 1.0.0 args=$* project_env=${{PROJECT_ENV-unset}}"\n')
+            (links / tool).symlink_to(self.mise)
+        env = {**self.env, "MISE_DATA_DIR": str(data), "CI": "true",
+               "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"}
+        for tool in agents:
+            for where, cwd in (("outside", self.root), ("project", self.project)):
+                with self.subTest(shim=tool, where=where):
+                    self.assert_mise_refuses(self.project, links, env, tool)
+                    result = self.launch([str(SHIMS / tool), "--version"], cwd=cwd, env=env)
+                    self.assertEqual((result.returncode, result.stdout),
+                                     (0, f"{tool} 1.0.0 args=--version project_env=unset\n"), result.stderr)
+                    self.assert_mise_refuses(self.project, links, env, tool)

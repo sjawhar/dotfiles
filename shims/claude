@@ -90,7 +90,9 @@ for dir in ${dirs[@]+"${dirs[@]}"}; do
 done
 if [[ -z "$real" ]]; then
     mise_paths
-    real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which "$name" < /dev/null 2> /dev/null)" \
+    # A trusted project's pin first, then the global one. Under CI or MISE_YES, mise 2026.8.12 trusts and records the
+    # caller's mise.toml to answer, paranoid or not, so the project lookup runs with both off.
+    real="$(CI=false MISE_YES=0 MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which "$name" < /dev/null 2> /dev/null)" \
         || real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / "$name" < /dev/null 2> /dev/null)" || {
         echo "$name: ${BASH_SOURCE[0]}: no $name $where other than a wrapper, and $_mise_bin, given $_mise_config and the data dir $_mise_data, has none" >&2
         exit 127
