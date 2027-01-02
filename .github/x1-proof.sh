@@ -51,7 +51,7 @@ after="$(resolved_run)"
 cat /etc/systemd/resolved.conf.d/agentbox-dns.conf
 echo "systemd-resolved InvocationID: $before -> $after"
 [[ "$before" != "$after" ]] || { echo "FAIL: systemd-resolved was not restarted"; exit 1; }
-sudo ss -Hlnup 'sport = :53'
+sudo ss -Hlnutp 'sport = :53'
 journalctl -u systemd-resolved --no-pager -n 8 || true
 
 step "a box with those servers gets the host's answer, and a public name's"
@@ -75,31 +75,43 @@ echo "BOX_DNS_ARGS: ${out//$'\n'/ }"
 [[ "$out" == $'--dns\n100.100.100.100\n--dns\n1.1.1.1' ]] || { echo "FAIL: not today's servers"; exit 1; }
 
 gateway="$(docker network inspect agentbox -f '{{(index .IPAM.Config 0).Gateway}}')"
-step "another program holds $gateway:53 when resolved restarts: no box servers, and the launch fails"
-sudo rm -f /etc/systemd/resolved.conf.d/agentbox-dns.conf
-sudo systemctl restart systemd-resolved
-sudo python3 -c 'import socket, sys, time; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[1], 53)); time.sleep(900)' "$gateway" &
-squatter=$!
-sleep 1
-sudo ss -Hlnup 'sport = :53'
-before="$(resolved_run)"
-if out="$(ensure 2>&1)"; then printf '%s\n' "$out"; echo "FAIL: the launch chose servers while another program held $gateway:53"; exit 1; fi
-printf '%s\n' "$out"
-grep -qF "does not answer on $gateway:53" <<<"$out" || { echo "FAIL: not the listener refusal"; exit 1; }
-after="$(resolved_run)"
-echo "systemd-resolved InvocationID: $before -> $after"
-[[ "$before" != "$after" ]] || { echo "FAIL: systemd-resolved was not restarted"; exit 1; }
-journalctl -u systemd-resolved --no-pager -n 6 || true
+squat() {
+    sudo python3 -c 'import socket, sys, time
+kind = socket.SOCK_STREAM if sys.argv[2] == "tcp" else socket.SOCK_DGRAM
+s = socket.socket(socket.AF_INET, kind)
+s.bind((sys.argv[1], 53))
+if kind == socket.SOCK_STREAM:
+    s.listen()
+time.sleep(900)' "$gateway" "$1" &
+    squatter=$!
+    sleep 1
+}
+for proto in udp tcp; do
+    step "another program holds $gateway:53/$proto when resolved restarts: no box servers, and the launch fails"
+    sudo rm -f /etc/systemd/resolved.conf.d/agentbox-dns.conf
+    sudo systemctl restart systemd-resolved
+    squat "$proto"
+    sudo ss -Hlnutp 'sport = :53'
+    before="$(resolved_run)"
+    if out="$(ensure 2>&1)"; then printf '%s\n' "$out"; echo "FAIL: the launch chose servers while another program held $gateway:53/$proto"; exit 1; fi
+    printf '%s\n' "$out"
+    grep -qF "does not answer on $gateway:53" <<<"$out" || { echo "FAIL: not the listener refusal"; exit 1; }
+    after="$(resolved_run)"
+    echo "systemd-resolved InvocationID: $before -> $after"
+    [[ "$before" != "$after" ]] || { echo "FAIL: systemd-resolved was not restarted"; exit 1; }
+    sudo ss -Hlnutp 'sport = :53'
+    journalctl -u systemd-resolved --no-pager -n 3 || true
 
-step "the squatter stops; the next launch finds the drop-in current, restarts resolved anyway, and gets $gateway"
-sudo kill "$squatter"; wait "$squatter" 2>/dev/null || true
-sleep 1
-out="$(ensure)"
-echo "BOX_DNS_ARGS: ${out//$'\n'/ }"
-[[ "$out" == $'--dns\n'"$gateway" ]] || { echo "FAIL: not the gateway"; exit 1; }
-again="$(resolved_run)"
-echo "systemd-resolved InvocationID: $after -> $again"
-[[ "$again" != "$after" ]] || { echo "FAIL: systemd-resolved was not restarted for the listener"; exit 1; }
-sudo ss -Hlnup 'sport = :53'
+    step "the $proto squatter stops; the next launch finds the drop-in current, restarts resolved anyway, and gets $gateway"
+    sudo kill "$squatter"; wait "$squatter" 2>/dev/null || true
+    sleep 1
+    out="$(ensure)"
+    echo "BOX_DNS_ARGS: ${out//$'\n'/ }"
+    [[ "$out" == $'--dns\n'"$gateway" ]] || { echo "FAIL: not the gateway"; exit 1; }
+    again="$(resolved_run)"
+    echo "systemd-resolved InvocationID: $after -> $again"
+    [[ "$again" != "$after" ]] || { echo "FAIL: systemd-resolved was not restarted for the listener"; exit 1; }
+    sudo ss -Hlnutp 'sport = :53'
+done
 
 step "PASS"
