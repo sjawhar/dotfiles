@@ -79,6 +79,9 @@ READY_WORKFLOW = "plugin-pins-ready.yml"
 NOTICE_WORKFLOW = "plugin-pins-notice.yml"  # its run title tells the owner's proxy what went wrong
 REFUSED = {405, 422}  # GitHub refused the merge; 409 (the head moved) and any other answer leave the pull request
 CREATE_REFUSED = 403  # the repository does not let GitHub Actions open a pull request: the owner's proxy opens it
+EXISTS = 422  # a pull request from BRANCH is open already (the owner's proxy opened it during this pass)
+# This pass's own workflows; plugin-pins-wake.yml runs on a review, so its check lands on the pull request's head.
+HELPER_WORKFLOWS = ("plugin-pins-follow.yml", "plugin-pins-wake.yml", READY_WORKFLOW, NOTICE_WORKFLOW)
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -250,6 +253,13 @@ class GitHub:
             if len(batch) < 100:
                 return items
             page += 1
+
+    def helper_suites(self, head: str) -> set[int]:
+        """The check suites of this pass's own workflows at head: plugin-pins-wake runs on a review of the
+        pull request, so its check lands on the head, though it judges nothing of it."""
+        paths = {f".github/workflows/{name}" for name in HELPER_WORKFLOWS}
+        runs = self.pages(f"/actions/runs?head_sha={head}", "workflow_runs")
+        return {r["check_suite_id"] for r in runs if r.get("path") in paths and r.get("check_suite_id")}
 
     def open_pull(self) -> dict[str, Any] | None:
         """The open pull request from BRANCH into main. Any other open pull request from BRANCH raises:
@@ -440,7 +450,9 @@ def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
             return Verdict(State.FAILED, f"{url}: {name} is not mode 100644 at both commits")
     failed: list[str] = []
     pending: list[str] = []
-    superseded: set[int] = set()  # the check suites of earlier runs a later run of the same workflow replaced
+    # Check suites that judge nothing of the head: this pass's own workflows', earlier runs that a later
+    # run of the same workflow replaced, and runs that ended before they ran, which a pass starts again.
+    ignored = set(gh.helper_suites(head))
     for workflow in CI_WORKFLOWS:
         dispatched = sorted(gh.dispatched(workflow, head), key=lambda r: (r.get("run_number", 0), r.get("id", 0)))
         latest = dispatched[-1] if dispatched else {}
@@ -450,8 +462,9 @@ def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
             pending.append(f"the latest {workflow} run on {BRANCH} at {head} is {latest.get('status')}")
         elif latest.get("conclusion") != "success":
             failed.append(f"the latest {workflow} run on {BRANCH} at {head} ended {latest.get('conclusion')}")
-        superseded |= {r["check_suite_id"] for r in dispatched[:-1] if r.get("check_suite_id")}
-    runs = [r for r in gh.check_runs(head) if (r.get("check_suite") or {}).get("id") not in superseded]
+        replaced = dispatched if unstarted(dispatched) else dispatched[:-1]
+        ignored |= {r["check_suite_id"] for r in replaced if r.get("check_suite_id")}
+    runs = [r for r in gh.check_runs(head) if (r.get("check_suite") or {}).get("id") not in ignored]
     for run in runs:
         if run.get("status") != "completed":
             pending.append(f"check run `{run.get('name')}` is {run.get('status')} at {head}")
@@ -611,6 +624,13 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
     if dry_run:
         print(f"dry run: would push {BRANCH}: {title}")
         return 0
+    if not pr and not replaced and (opened := gh.open_pull()):
+        # The owner's proxy opened the pull request while this pass installed: the push lease sees the
+        # same branch head, so only this read keeps the pass from replacing the head the proxy opened.
+        head = opened["head"]["sha"]
+        started = start_checks(gh, head)
+        print(f"kept {BRANCH} at {head} for {opened['html_url']}, opened during this pass; started {started or 'no checks'}")
+        return 0
     head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced))
     if pr and pushed:
         gh.edit_pull(pr["number"], title, body)
@@ -618,9 +638,12 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
         try:
             pr = gh.create_pull(title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body)
         except urllib.error.HTTPError as error:
-            if error.code != CREATE_REFUSED:
+            if error.code == CREATE_REFUSED:
+                ask_to_open(gh, head, error)
+            elif error.code == EXISTS and (pr := gh.open_pull()):
+                print(f"{pr['html_url']} was opened during this pass")
+            else:
                 raise
-            ask_to_open(gh, head, error)
     started = start_checks(gh, head)
     where = pr["html_url"] if pr else "no pull request yet"
     print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {where}: {title}; started {started or 'no checks'}")

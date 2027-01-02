@@ -62,7 +62,7 @@ def moved_blob(path: str) -> str:
 class FakeGitHub(ppf.GitHub):
     def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
                  commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(),
-                 notices=(), create_error=None):
+                 notices=(), create_error=None, pulls=None, helpers=()):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
         self.blobs = blobs or {}
@@ -71,9 +71,14 @@ class FakeGitHub(ppf.GitHub):
         self.writes: list[tuple] = []
         self.merge_error, self.comments_, self.create_error = merge_error, list(comments), create_error
         self.notices = list(notices)  # the texts of the plugin-pins-notice runs of main, oldest first
+        self.pulls = list(pulls) if pulls is not None else [pr]  # open_pull's answers in order; the last one repeats
+        self.helpers = set(helpers)  # the check suites of this repository's plugin-pins-* runs at the head
 
     def open_pull(self):
-        return self.pr
+        return self.pulls.pop(0) if len(self.pulls) > 1 else self.pulls[0]
+
+    def helper_suites(self, head):
+        return self.helpers
 
     def compare(self, head):
         assert head == HEAD
@@ -298,6 +303,46 @@ class PassTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError):  # any other refusal still fails the run
             self.run_pass(FakeGitHub(create_error=urllib.error.HTTPError("create", 422, "Unprocessable Entity", {}, None)), self.newer())
 
+    def test_a_pull_request_opened_while_the_pass_prepares_keeps_its_head(self):
+        """The owner's proxy opens the pull request after the pass found none: the pass must not push over it."""
+        gh = FakeGitHub(pulls=[None, open_pr()], dispatched={})
+        self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
+        self.assertEqual([w[0] for w in gh.writes if w[0] in ("create", "edit")], [])
+        self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch"], list(ppf.CI_WORKFLOWS))
+
+    def test_a_create_that_finds_the_pull_request_open_starts_its_checks(self):
+        exists = urllib.error.HTTPError("create", 422, "Unprocessable Entity", {}, None)
+        gh = FakeGitHub(pulls=[None, None, open_pr()], dispatched={}, create_error=exists)
+        code, published = self.run_pass(gh, self.newer())
+        self.assertEqual((code, len(published)), (0, 1))
+        self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch"], list(ppf.CI_WORKFLOWS))
+
+    def test_the_checks_of_the_pass_own_workflows_do_not_judge_the_head(self):
+        """plugin-pins-wake runs on a review, so its check lands on the head it wakes a pass for."""
+        for status, conclusion in (("in_progress", None), ("completed", "failure")):
+            wake = {"name": "wake", "status": status, "conclusion": conclusion, "app": {"slug": "github-actions"}, "check_suite": {"id": 99}}
+            gh = FakeGitHub(pr=open_pr(), checks=CHECKS + [wake], reviews=[review("sjawhar", "APPROVED")], helpers={99})
+            self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
+            self.assertEqual(gh.writes, [("merge", 7, HEAD)])
+        gh = ppf.GitHub("sjawhar/dotfiles", "token")
+        asked = []
+        runs = [{"path": ".github/workflows/plugin-pins-wake.yml", "check_suite_id": 99},
+                {"path": ".github/workflows/omp-plugins-install.yml", "check_suite_id": 12}]
+        gh.call = lambda method, path, body=None: (asked.append(path), {"workflow_runs": runs})[1]
+        self.assertEqual(gh.helper_suites(HEAD), {99})
+        self.assertTrue(asked[0].startswith(f"/actions/runs?head_sha={HEAD}&"), asked)
+
+    def test_a_cancelled_check_that_starts_again_keeps_the_head(self):
+        """GitHub answers both: the cancelled run, and its cancelled check runs in the same check suite."""
+        others = {w: [{"conclusion": "success"}] for w in ppf.CI_WORKFLOWS[1:]}
+        cancelled = others | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "cancelled", "check_suite_id": 11}]}
+        checks = [CHECKS[1], {"name": "install", "status": "completed", "conclusion": "cancelled",
+                              "app": {"slug": "github-actions"}, "check_suite": {"id": 11}}]
+        self.assertEqual(ppf.judge(FakeGitHub(dispatched=cancelled, checks=checks), open_pr(), {"sjawhar"}).state, ppf.State.PENDING)
+        gh = FakeGitHub(pr=open_pr(), dispatched=cancelled, checks=checks)
+        self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
+        self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch"], [ppf.CI_WORKFLOWS[0]])
+
     def test_a_pull_request_that_changes_more_or_is_not_green_gets_neither(self):
         for gh in (FakeGitHub(pr=open_pr(), files=[str(ppf.PACKAGE), "scripts/x"], reviews=[review("sjawhar", "APPROVED")]),
                    FakeGitHub(pr=open_pr(), checks=[dict(CHECKS[0], conclusion="failure")], reviews=[review("sjawhar", "APPROVED")]),
@@ -403,6 +448,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(f"github.event.pull_request.head.ref == '{ppf.BRANCH}'", wake)
         self.assertIn("/actions/workflows/plugin-pins-follow.yml/dispatches", wake)
         self.assertIn("-f ref=main", wake)
+
+    def test_a_pass_builds_on_the_newest_main(self):
+        """A pass that waited behind another checks out main as it is when it starts, not the commit that queued it."""
+        follow = (ROOT / ".github" / "workflows" / "plugin-pins-follow.yml").read_text()
+        job = follow.split("\n  follow:\n", 1)[1]
+        self.assertRegex(job, r"uses: actions/checkout@\S+ # v5\n        with:\n          ref: main( #[^\n]*)?\n")
 
 
 class PublishTest(unittest.TestCase):
