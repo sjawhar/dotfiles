@@ -1,18 +1,12 @@
 name: skills-check
 
 on:
+  # No path filter: a skill links files anywhere in the repository (scripts/, .github/actions/), and
+  # the whole check takes seconds.
   push:
     branches: [main]
-    paths:
-      - "plugins/sjawhar/skills/**"
-      - "mise.toml"
-      - ".github/workflows/skills-check.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "plugins/sjawhar/skills/**"
-      - "mise.toml"
-      - ".github/workflows/skills-check.yml"
 
 permissions:
   contents: read
@@ -29,7 +23,7 @@ jobs:
         id: uv
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^uv = "\([0-9.]*\)"$/\1/p' mise.toml)"
+          version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("mise.toml", "rb"))["tools"]["uv"])')"
           [[ -n "$version" ]] || { echo "mise.toml pins no uv" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

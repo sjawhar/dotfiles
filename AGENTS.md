@@ -32,7 +32,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 
 - Python, installers included, from the repository root: `PYTHONPATH=. uvx pytest scripts/tests shims/tests` (some tests import `scripts.tests`). One file: `uvx pytest scripts/tests/test_ensure_link.py`. `.github/workflows/` says what CI runs and whether a result holds a merge.
 - Lint with the pinned `shellcheck <file>` and `basedpyright <file>`.
-- A skill in `plugins/sjawhar/skills/`: `uv run --script plugins/sjawhar/skills/writing-agent-skills/scripts/check_skill.py plugins/sjawhar/skills/<name>` after each edit; it takes under a second and exits 1 on a FAIL line. The skills-check workflow runs it on every skill there but the copied `skill-creator`, then `uvx pytest plugins/sjawhar/skills`.
+- A skill in `plugins/sjawhar/skills/`: `uv run --script plugins/sjawhar/skills/writing-agent-skills/scripts/check_skill.py plugins/sjawhar/skills/<name>` after each edit; it exits 1 on a FAIL line. The skills-check workflow runs it on each pull request, on every skill there but the copied `skill-creator`, then the skills' tests through `.github/actions/pytest-guarded`, which also fails on an unexpected skip.
 
 ## Environment Facts
 
