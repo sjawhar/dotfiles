@@ -314,7 +314,6 @@ agent_context() {
 }
 
 
-GCLOUD_SESSION_COPIED=.gcloud-session-copied
 persists_config_change() {
     ((GCLOUD_COMMAND_AMBIGUOUS)) && return 0
     local arg track_stripped=0
@@ -339,55 +338,6 @@ persists_config_change() {
             "config set" | "config unset" | "config configurations" | "init "*) return 0 ;;
     esac
     return 1
-}
-private_dir() {
-    if [[ -n "${2:-}" && ! -e "$1" && ! -L "$1" ]]; then
-        command -p mkdir -m 0700 -- "$1" 2> /dev/null || true
-    fi
-    [[ -d "$1" && ! -L "$1" && -O "$1" && "$(command -p stat -c %a -- "$1" 2> /dev/null)" == 700 ]]
-}
-use_session_config() {
-    agent_context || return 0
-    [[ -z "${CLOUDSDK_CONFIG:-}" ]] || return 0
-    local scratch="${AGENT_SESSION_SCRATCH:-}" target origin copied key runtime="${XDG_RUNTIME_DIR:-}"
-    if [[ -z "$scratch" && -n "${AGENTBOX_BOX:-}${AGENTBOX_SESSION:-}" ]]; then
-        key="${AGENTBOX_SESSION:-${AGENTBOX_BOX:-}}"
-        key="${key//[^A-Za-z0-9._-]/_}"
-        [[ -n "$runtime" && "$key" != . && "$key" != .. ]] || return 0
-        private_dir "$runtime" && private_dir "$runtime/gcloud-session" create || return 0
-        scratch="$runtime/gcloud-session/$key"
-        private_dir "$scratch" create || return 0
-    fi
-    [[ -n "$scratch" ]] && private_dir "$scratch" || return 0
-    target="$scratch/gcloud"
-    if persists_config_change "$@"; then
-        [[ -e "$target" ]] && { command -p mv -f -- "$target" "$target.replaced.$$" 2> /dev/null || true; }
-        return 0
-    fi
-    resolve_user_home 2> /dev/null || return 0
-    origin="${GCLOUD_USER_HOME}/.config/gcloud"
-    copied=""
-    IFS= read -r copied 2> /dev/null < "$target/$GCLOUD_SESSION_COPIED" || true
-    if [[ -n "$copied" && "$copied" == "$origin" ]]; then
-        local active="" file="" now="" was="" now_active="" was_active=""
-        IFS= read -r -d '' now_active 2> /dev/null < "$origin/active_config" || true
-        IFS= read -r -d '' was_active 2> /dev/null < "$target/active_config" || true
-        IFS= read -r active <<< "$now_active" || true
-        file="configurations/config_${active:-default}"
-        IFS= read -r -d '' now 2> /dev/null < "$origin/$file" || true
-        IFS= read -r -d '' was 2> /dev/null < "$target/$file" || true
-        if [[ "$now_active" != "$was_active" || "$now" != "$was" ]]; then
-            command -p mv -f -- "$target" "$target.replaced.$$" 2> /dev/null || true
-        fi
-    fi
-    if [[ ! -f "$target/$GCLOUD_SESSION_COPIED" ]]; then
-        "$(command -p dirname -- "$(command -p readlink -f -- "${BASH_SOURCE[0]}")")/../scripts/gcloud-session-config" "$origin" "$target" \
-            > /dev/null 2>&1 || return 0
-    fi
-    copied=""
-    IFS= read -r copied 2> /dev/null < "$target/$GCLOUD_SESSION_COPIED" || true
-    [[ "$copied" == "$origin" ]] || return 0
-    export CLOUDSDK_CONFIG="$target"
 }
 
 config_account() {
@@ -1178,7 +1128,6 @@ main() {
     real_gcloud="$(find_real_gcloud)"
 
     parse_gcloud_command_path "$@"
-    use_session_config "$@"
     if is_help_call "$@"; then
         exec_real_gcloud "$real_gcloud" "$@"
     fi
