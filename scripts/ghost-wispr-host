@@ -1,0 +1,15 @@
+#!/bin/bash
+# Print the https address of the Ghost Wispr unit that this machine's own Tailscale client knows: the
+# MagicDNS name of the peer called ghost-wispr on this machine's tailnet. agent-session and agentbox's
+# session_env export it as GHOST_WISPR_HOST. Print nothing, with no error, when the machine has no
+# tailscale or jq, tailscaled does not answer, MagicDNS is off, or the tailnet holds no such peer, so no
+# session gets a wrong address.
+command -v tailscale > /dev/null 2>&1 && command -v jq > /dev/null 2>&1 || exit 0
+status="$(timeout 5 tailscale status --json 2> /dev/null)" || exit 0
+# shellcheck disable=SC2016
+jq -r '
+    (.MagicDNSSuffix // "") as $suffix
+    | select($suffix | test("^[a-z0-9-]+(\\.[a-z0-9-]+)+$"))
+    | select(any(.Peer // {} | .[]; .DNSName == "ghost-wispr." + $suffix + "."))
+    | "https://ghost-wispr." + $suffix
+' <<< "$status" 2> /dev/null || true

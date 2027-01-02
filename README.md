@@ -10,6 +10,12 @@ repository. Use the endpoint from the private build service's client config.
 Both `scripts/agent-session` and `scripts/agentbox` read this file for new
 sessions. Keep it owned by the launcher user and not writable by other users.
 
+New sessions also get `GHOST_WISPR_HOST`, the https address of the Ghost Wispr
+unit, from `scripts/ghost-wispr-host`: the MagicDNS name of the peer called
+`ghost-wispr` on this machine's tailnet. A value from this file or from the
+launcher's own environment wins. Where the tailnet has no such peer, or the
+machine runs no Tailscale, the variable stays unset.
+
 ## omp session store
 
 On a dev box configured for PostgreSQL, a resume without a target imports idle
