@@ -55,19 +55,30 @@ beforeAll(async () => {
 type Host = { mode: string; hasUI: boolean };
 const INTERACTIVE: Host = { mode: "tui", hasUI: true };
 
-const context = (kind: Kind, notes: string[] = [], host: Host = INTERACTIVE) => ({
+type Input = (data: string) => undefined;
+const context = (kind: Kind, notes: string[] = [], host: Host = INTERACTIVE, inputs: Input[] = []) => ({
 	agent: kind === "main" ? { kind, id: "Main", name: "main", depth: 0 } : { kind, id: "0-Task", name: "task", depth: 1, parentId: "Main" },
 	cwd: "/work/repo",
 	...host,
 	hasPendingMessages: () => false,
 	sessionManager: { getSessionId: () => `${kind}-session`, getSessionName: () => undefined },
-	ui: { notify: (message: string) => void notes.push(message), onTerminalInput: () => () => undefined },
+	ui: {
+		notify: (message: string) => void notes.push(message),
+		onTerminalInput: (handler: Input) => {
+			inputs.push(handler);
+			return () => {
+				const at = inputs.indexOf(handler);
+				if (at >= 0) inputs.splice(at, 1);
+			};
+		},
+	},
 });
 
 function bind(run: Exec = async () => ({ code: 0, stdout: "", stderr: "" }), host: Host = INTERACTIVE) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const calls: string[][] = [];
 	const notes: string[] = [];
+	const inputs: Input[] = [];
 	const pi = {
 		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler),
 		exec: (command: string, args: string[]) => {
@@ -82,7 +93,12 @@ function bind(run: Exec = async () => ({ code: 0, stdout: "", stderr: "" }), hos
 		notes,
 		agentEnd: (kind: Kind) =>
 			handlers.get("agent_end")?.({ messages: [{ role: "assistant", stopReason: "stop" }] }, context(kind, notes, host)),
-		shutdown: (kind: Kind) => handlers.get("session_shutdown")?.({}, context(kind, notes, host)) as Promise<void>,
+		start: (kind: Kind) => handlers.get("session_start")?.({}, context(kind, notes, host, inputs)),
+		type: (data: string) => {
+			for (const handler of [...inputs]) handler(data);
+		},
+		shutdown: (kind: Kind, event: { reason?: string } = {}) =>
+			handlers.get("session_shutdown")?.(event, context(kind, notes, host)) as Promise<void>,
 		askStart: (kind: Kind) => handlers.get("tool_execution_start")?.({ toolName: "ask" }, context(kind, notes, host)),
 		askEnd: (kind: Kind) => handlers.get("tool_execution_end")?.({ toolName: "ask" }, context(kind, notes, host)),
 	};
@@ -123,6 +139,31 @@ describe("attention-queue", () => {
 		session.agentEnd("main");
 		await session.shutdown("main");
 		expect(session.calls.map(([verb]) => verb)).toEqual(["push", "drop"]);
+	});
+
+	test("omp 19's /reload keeps the pane queued, and the next instance drops it at the person's next keypress", async () => {
+		const before = bind();
+		before.start("main");
+		before.agentEnd("main");
+		await before.shutdown("main", { reason: "reload" });
+		before.type("x");
+		expect(before.calls.map(([verb]) => verb)).toEqual(["push"]);
+		const after = bind();
+		after.start("main");
+		after.type("\x1b[I");
+		expect(after.calls).toEqual([]);
+		after.type("x");
+		expect(after.calls.map(([verb]) => verb)).toEqual(["drop"]);
+	});
+
+	test("a /reload with nothing queued hands nothing to the next instance", async () => {
+		const before = bind();
+		before.start("main");
+		await before.shutdown("main", { reason: "reload" });
+		const after = bind();
+		after.start("main");
+		after.type("x");
+		expect([...before.calls, ...after.calls]).toEqual([]);
 	});
 
 	test("the top-level session's turn ending queues its pane", () => {
