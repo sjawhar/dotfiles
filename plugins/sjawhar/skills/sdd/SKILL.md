@@ -26,13 +26,13 @@ Where `subagent-driven-development` or `executing-plans` disagrees, follow this 
 
 ## 3. Write the plan in the issue
 
-In Dispatch, write each task as a `:::plan_task` block in the issue's `plan.md` (`skill://dispatch-writing-specs`, "The plan"): `serves` (its requirements) and `needs` (the tasks it waits for) as attributes, and one line of text with Owner (its lead), State (the newest fact, dated) and Done means. On a GitHub issue, use one table row per task.
+In Dispatch, write each task as a `:::plan_task` block in the issue's `plan.md` (`skill://dispatch-writing-specs`): `serves` (its requirements) and `needs` (the tasks it waits for) as attributes, and text its lead can act on alone: Owner, State (newest fact, dated), Done means, design and procedure. On a GitHub issue, use one table row per task.
 
 - **Plan the whole request.** Every requirement has a task. A smaller first version is not the plan.
 - **Each task ships** merged work that the requester uses on its real surface (a command, page, endpoint or job). Cut by end-to-end path, not by layer: the first usable path first, then the riskiest and most valuable.
 - **Cut over completely.** Migrate every caller; delete the old path, its shims, aliases and dead code unless the issue owner asked to keep it.
 - **A task waits only for work it needs.** Before any lead starts, give each shared contract (interface, schema, file format) one owning task.
-- **Done means names the user, production account, existing data and command** that show it working on its real surface: production, else staging, never a local simulation. A task whose data does not exist is blocked: point it at existing data that exercises the same behaviour. Only the issue owner narrows it.
+- **Done means names the smallest place the fault can show:** a test, a local or dev stack, else staging or production for what is nowhere else. A task whose data does not exist is blocked: point it at existing data with the same behaviour. Only the issue owner narrows it.
 - **Review the plan once.** Before the first lead starts, have a fresh `task` subagent check it against every requirement; fix each gap it backs with evidence. Later edits need no review or approval.
 - **Keep the plan current.** Update a task when its lead reports, then the todo list.
 
@@ -44,12 +44,12 @@ In Dispatch, write each task as a `:::plan_task` block in the issue's `plan.md` 
 
 ## 5. Lead one task
 
-You own your task until its done means passes on its real surface; nobody approves your steps, and only the issue owner narrows your done means.
+You own your task until its done means passes; nobody approves your steps, and only the issue owner narrows your done means.
 
 1. **Work in your own tree** outside `/tmp` (`agent-workspace` where installed, else `jj workspace add`), with absolute paths.
 2. **Build it with your own subagents.** Ask another lead directly at its `agent://` address; never ask the architect to relay.
 3. **Get one review** of each pull request that changes what runs (code, config, skills, prompts), from a `task` reviewer that made none of the commits, briefed with the requirements and done means, not other agents' findings. A test whose expected value copies what the code declares (a list member, a grant, a mapping) is a blocking finding. A pull request that changes only tests, prose nothing reads or its body, or only deletes, gets none. Fix High and Medium findings; the reviewer checks only the fix commits. List Lows and nits as known limits in the body, with no new round. The repository's merge rules (`landing-a-pr`) can ask for more.
-4. **Show it on the real surface** with a tester that made none of the commits, and a control that can fail: break what the check watches and see it fail. A check that enumerated nothing is UNKNOWN, unless it shows it read the intended population and zero was expected.
+4. **Prove the done means** with a tester that made none of the commits, and a control that can fail: break what the check watches and see it fail. A check that enumerated nothing is UNKNOWN, unless it shows it read the intended population and zero was expected.
 5. **Merge through the repository's gates** (`landing-a-pr`).
 6. **Step back after three rounds.** When a third test or review round still fails, give a fresh subagent `skill://legion-stalled-work` and the three rounds' findings.
 7. **Report once**, at the end, with no progress reports: `DONE` with the merged commit and the done-means evidence (command, output, control), `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT` with the one fact you lack, or `BLOCKED` with the failing command and the record you checked.

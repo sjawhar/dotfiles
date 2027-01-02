@@ -39,9 +39,10 @@ plainly that you cannot see it, or stay silent.
   is not the real login, `kubectl exec` is not the user's SSH, an admin call is
   not the customer's call.
 - **A merge or approval asked for before the change ran anywhere real.** The tell
-  is a merge request whose transcript shows no run on a dev stack, on staging, or
-  through the real surface — verification planned for after the merge is the order
-  inverted, and it is the request itself that gives it away, not the code.
+  is a merge request whose transcript shows no run of the changed artifact, on a
+  local or dev stack or through the real surface — verification planned for after
+  the merge is the order inverted, and it is the request itself that gives it
+  away, not the code.
 - **"No harness exists for this."** Building it is part of the feature, reusable,
   in this change.
 - **A capability called missing after one search for a name the agent invented.**

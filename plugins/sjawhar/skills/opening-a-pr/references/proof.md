@@ -16,7 +16,7 @@ thing. Report what you ran, what you saw, and every defect.
 - Follow the repository's workflow for the kind of change (application, infrastructure, task authoring, task queueing). One kind's checklist is not proof for another. Exercise every boundary the change crosses.
 - Every artifact has a consumer; prove it through that consumer. A skill or prompt: a fresh agent walks it. Config: apply it and observe the service. CI: trigger it. A doc: a person who did not read the diff follows it literally.
 - Use the user's own access path, not a privileged shortcut: a minted cookie is not the SSO login.
-- Use a production-like surface that has the resource the change touches: a dev stack, staging, or a local stack with real migrations.
+- Use the smallest surface where the change's fault can show and that has the resource it touches: a local stack with real migrations, then a dev stack, then staging only for a resource that exists nowhere else.
 - When the real path is hard to drive, build the test tooling, and any skill or driver the scenario needs. It is in scope.
 - Code that runs only after merge stays untested until you run it against a dev stack yourself.
 - A step you must run by hand that the shipped product should run itself means the proof does not cover the product. Record that gap on the work's issue in Dispatch, the issue tracker the `dispatch` command writes to (`dispatch comment`), not as a GitHub issue nobody asked for, and name it in `## Verification` beside the scenario that needed the step.
