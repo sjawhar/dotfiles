@@ -80,6 +80,8 @@ bash "${DOTFILES_DIR}/installers/go-env.sh"
 
 bash "${DOTFILES_DIR}/installers/cache-config.sh"
 
+bash "${DOTFILES_DIR}/installers/codegraph-base.sh"
+
 bash "${DOTFILES_DIR}/installers/ssh-known-hosts.sh"
 
 if "${DOTFILES_DIR}/scripts/on-google-vm"; then

@@ -6,6 +6,7 @@ description: "Use when creating or updating documentation, READMEs, AGENTS.md fi
 # Updating Docs
 
 A skill's own limits, structure and tests are in `writing-agent-skills`.
+Read `references/agent-guides.md` before you create or change an `AGENTS.md` or `CLAUDE.md`, and `references/cutovers.md` before a rename, a move or a migration.
 
 ## Write what is true now
 
@@ -29,13 +30,6 @@ Remove always:
 
 Move a fact to a README or `docs/` page only when that page is where an engineer would look and no page holds it yet; otherwise delete it.
 
-## An agent guide (AGENTS.md, CLAUDE.md)
-
-- Root guide: at most 150 lines and 10 KB (10,240 bytes). Package guide (`<dir>/AGENTS.md`): at most 80 lines and 6 KB (6,144 bytes). Check with `wc -l -c`. Shorter is better: a package with nothing non-obvious gets a five-line guide or none.
-- Shape: one to three lines on what the package is and who uses it; the exact commands to build, test (one test too), lint and run, each checked; the non-obvious conventions and traps; links to docs pages for depth. Plain lists and short lines; no table of every file, no API reference, no release history.
-- The root guide holds repository-wide facts and links each package guide; it does not restate a package's details.
-- Before you rename a heading or a guide, `git grep` for it: code comments cite guide headings and paths by name.
-
 ## Write a rule
 
 - State what the rule requires and what it does not cover, or agents apply it past its edge.
@@ -52,14 +46,6 @@ Move a fact to a README or `docs/` page only when that page is where an engineer
 - Mark each claim you did not observe as inferred: a correction's overreach spreads faster than the original error.
 - When a decision says what code may accept, make the code refuse the rest in the same change; a spec alone changes nothing it accepts.
 
-## On a cutover, sweep the changed directory
-
-A cutover replaces a name, path, command, tool or interface with a new one and removes the old one: a rename, a move, a migration.
-
-- List files with a tree walk (`git ls-files <dir>`), not a hand-written glob, which misses nested paths. Check every file type: scripts and configs record what runs.
-- Before you sweep, write down the questions each file must answer (stale claim? resolved?); without them you check only what you happen to notice.
-- When a decision rests on the sweep (a deletion, a merge, or a report that no stale copy is left), have a second agent sweep from the claim itself, not your search terms, and merge the hits. In omp (oh-my-pi, the agent harness), start it with the `task` tool and `agent: "scout"`, a read-only search agent; in another harness, start a read-only subagent.
-
 ## Read the whole artifact back
 
 - After an edit, read the whole document (every line, in one read or in ranges that cover it), not a grep for what you added, and check two things: every part of the edit landed where you meant it, since an insert can take the wrong anchor, and the untouched neighbors survived. For a file under version control, also read its diff (`git diff -- <file>` or `jj diff <file>`): it must change no line you did not mean to change.
@@ -72,7 +58,7 @@ A cutover replaces a name, path, command, tool or interface with a new one and r
 - Measured X only on A? Write "A: X; B: not checked", not "A and B: X".
 - Paraphrase a result from the run's own summary line, with every count it prints; a claim about one test needs that test's own record.
 - Before you describe a format, print one instance verbatim.
-- Prose owns only what its own diff makes true. When another PR, branch or system it describes changes, correct the text in place.
+- Prose owns only what its own diff makes true. When another PR, branch or system it describes changes, correct the text in place. A spec or verification says what the system must do: when the code differs from it, change the code or ask for a requirement change; never edit the spec to match the code.
 - Docstrings of tests and witnesses (code that demonstrates a claim) state only what their assertions check. When you sweep prose for stale claims, include the docstrings too.
 
 ## Integrate, don't accrete

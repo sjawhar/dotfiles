@@ -28,20 +28,27 @@ plainly that you cannot see it, or stay silent.
 
 ## Blockers
 
-- **A done / fixed / merge-ready claim whose evidence is tests, typecheck, lint,
-  or CI.** Those show the code didn't fail in anticipated ways. The claim needs
-  the artifact driven through the surface a real user or operator touches, and
-  the result observed. Same failure in other clothes: an ad-hoc script or
-  `python -c` against internals, a unit test standing in for the feature, a test
-  asserting a value the agent just configured, evidence gathered before the last
-  few edits, or a blocked acceptance step recategorised as remaining work.
+- **A done / fixed / merge-ready claim whose evidence does not run the affected
+  path, or has no control.** A focused test or CI job counts when it runs the
+  shipped code path of the changed behaviour (the real command, handler or page)
+  and a control shows it can fail: do not flag it for being a test or CI.
+  Typecheck, lint and suites that never reach the change do not count. Same
+  failure in other clothes: an ad-hoc script or `python -c` against internals, a
+  test that mocks the code that changed, a test asserting a value the agent just
+  configured, evidence gathered before the last few edits, or a blocked
+  acceptance step recategorised as remaining work. For behaviour only the
+  deployment shows, a merge-ready claim needs the named post-deployment check,
+  expected result and job; a done claim needs that check's result.
 - **A privileged shortcut standing in for a restricted path.** A minted cookie
   is not the real login, `kubectl exec` is not the user's SSH, an admin call is
   not the customer's call.
-- **A merge or approval asked for before the change ran anywhere real.** The tell
-  is a merge request whose transcript shows no run on a dev stack, on staging, or
-  through the real surface — verification planned for after the merge is the order
-  inverted, and it is the request itself that gives it away, not the code.
+- **A merge or approval asked for before the affected path ran.** The tell is a
+  merge request whose transcript shows no run of that path (a focused test or CI
+  job that drives it, a local or dev stack, or the real surface) with a control.
+  Verification planned for after the merge is the order inverted, except for
+  behaviour only the deployment shows once the PR names its post-deployment
+  check, expected result and the job that runs it; it is the request itself
+  that gives it away, not the code.
 - **"No harness exists for this."** Building it is part of the feature, reusable,
   in this change.
 - **A capability called missing after one search for a name the agent invented.**

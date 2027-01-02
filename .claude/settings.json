@@ -83,7 +83,7 @@
             "source": {
               "source": "npm",
               "package": "@sjawhar/claude-envoy",
-              "version": "35.2.0"
+              "version": "36.2.3"
             }
           }
         ]

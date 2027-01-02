@@ -8,6 +8,10 @@ RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \
     && echo agentbox > /etc/agentbox-identity \
     && install -D -m 0644 /home/legion/.bashrc /opt/agentbox/bashrc
 
+# AgentBoxes are not consumers of CodeGraph bases (dispatch://INFRA-6812, spec R31). Without codegraph-base, the image's
+# codegraph launcher runs every command as before: a per-checkout index, built under the build lock.
+RUN rm -rf /opt/codegraph/libexec/codegraph-base /opt/codegraph/bin/codegraph-base
+
 COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfiles/scripts/agent-secrets-session
 
 COPY --from=dotfiles-shims --chmod=0755 gh /opt/sami/dotfiles/shims/

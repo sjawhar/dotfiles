@@ -16,17 +16,17 @@
       "enabled": true
     },
     "@sjawhar/pi-dispatch": {
-      "version": "16.1.6",
+      "version": "17.0.10",
       "enabledFeatures": null,
       "enabled": true
     },
     "@sjawhar/pi-envoy": {
-      "version": "48.3.0",
+      "version": "49.2.5",
       "enabledFeatures": null,
       "enabled": true
     },
     "secretsd": {
-      "version": "3.8.15",
+      "version": "3.9.2",
       "enabledFeatures": null,
       "enabled": true
     },

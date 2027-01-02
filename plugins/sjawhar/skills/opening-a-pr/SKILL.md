@@ -5,7 +5,7 @@ description: "Use when about to open a pull request or change an open one's head
 
 # Opening a PR
 
-Do every step, in order, on every change. A skill named in a step (`analyze`, `updating-docs`, `pr-preflight`, `landing-a-pr`) supplies that step's mechanics and never replaces the step. The diff sets how much evidence a step needs, through the scenarios it affects (step 4); it never sets how many steps you do. "Later" means after the step 4 proof and before human review, never after the merge. Read each step's reference at that step, not from memory: the references change.
+Do every step, in order, on every change. A skill named in a step (`analyze`, `updating-docs`, `pr-preflight`, `landing-a-pr`) supplies that step's mechanics and never replaces the step. The diff sets how much evidence a step needs, through the scenarios it affects (step 4); it never sets how many steps you do. "Later" means after the step 4 proof and before human review, never after the merge; only a `POST-DEPLOY` scenario (step 4) is read after the deploy. Read each step's reference at that step, not from memory: the references change.
 
 Steps 2, 4 and 6 each use a fresh, strong agent: it did not write the change, it runs a strong model rather than a cheap one (`using-subagents`), and it is from a different model family than the author's where your stream's brief permits one. Your stream's brief is the standing instructions your stream's agents work from (the task this session started from names it). It maps each capability to an agent type, for example `oracle` for review and `deep` for proof; a Claude-only brief gets a fresh Claude.
 
@@ -21,7 +21,7 @@ Steps 2, 4 and 6 each use a fresh, strong agent: it did not write the change, it
 10. **Open or update the PR; default to updating.** Read [references/push-and-open.md](references/push-and-open.md) before the first push, after a red CI run, and before `gh pr create`.
     - One line of work gets one PR. A defect you hit while doing it is part of it: fix it in this PR without asking.
     - Push a comment-or-prose-only change ([definition](references/push-and-open.md)) at once; CI checks it. Push every other change only on a pass of the tests it reaches, run on your box; cite it.
-    - A PR without observed `## Verification` evidence is not merge-ready: observed means you ran it.
+    - A PR without observed `## Verification` evidence is not merge-ready: observed means you ran it. A scenario only the deployment shows needs its complete `POST-DEPLOY` row instead.
 
 ## The plan, spec and PR also carry
 
