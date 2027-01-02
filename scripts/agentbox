@@ -1251,7 +1251,7 @@ DNSStubListenerExtra=$NETWORK_GATEWAY"
 
 resolved_answers_on_gateway() {
     local sockets
-    sockets="$(sudo -n ss -Hlnutp 'sport = :53' 2>/dev/null | grep -F " $NETWORK_GATEWAY:53 ")" || return 1
+    sockets="$(sudo -n ss -Hlnutp 'sport = :53' 2>/dev/null | awk -v g="$NETWORK_GATEWAY" '$5 == g ":53" || (index($5, g "%") == 1 && $5 ~ /:53$/)')"
     grep -q '^udp ' <<<"$sockets" && grep -q '^tcp ' <<<"$sockets" && ! grep -vqF '(("systemd-resolve",' <<<"$sockets"
 }
 
