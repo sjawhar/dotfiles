@@ -5419,20 +5419,33 @@ move_to_running() {
     return 0
 }
 
-MOVE_OMP_RUN="${OMP_RUN_DIR:-$HOME/.omp/run}"
+# The omp 19 daemon directory of omp pid $1, as omp 19 finds it from that omp's environment and working directory
+# (omp_19_daemon in agentbox-relaunch.py), as a JSON string, which keeps every byte of the path. The move reads it
+# before the hang-up ends that omp: the mover's own environment can name another daemon. Prints "" when there is no
+# omp or it cannot be read.
+move_to_daemon_dir() {
+    [[ -n "$1" ]] && /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --omp-daemon "$PROC/$1" 2>/dev/null \
+        || echo '""'
+}
+# Each service of session $1 that has not ended in omp 19 daemon directory $2, as "<unit id> <name> <project dir>"
+# split by $SEP, with control characters in a field made spaces: a persisted or detached service outlives its
+# session's omp. Fails unless `omp ps` gives exactly one board whose reports and units are lists, or on a service with
+# no unit id. Fails with 3 when no daemon answered and either the store shows a service of the session as ended with
+# the daemon, which is what a daemon that did not answer looks like too, or daemon.db exists and the board is empty,
+# which is what omp ps prints for a store it cannot read.
 move_to_session_services() {
-    local sid="$1" meta dir name state owner
-    for meta in "$MOVE_OMP_RUN"/daemons/*/daemons/*/meta.json; do
-        [[ -r "$meta" ]] || continue
-        owner="$(jq -r '.daemon.owner // empty' "$meta" 2>/dev/null)" || continue
-        [[ "$owner" == "$sid" ]] || continue
-        state="$(jq -r '.daemon.state // empty' "$meta" 2>/dev/null)"
-        case "$state" in exited|stopped|failed|"") continue ;; esac
-        name="$(jq -r '.daemon.name // empty' "$meta" 2>/dev/null)"
-        [[ -n "$name" ]] || continue
-        dir="$(jq -r '.projectDir // empty' "${meta%/daemons/*/meta.json}/scope.json" 2>/dev/null)"
-        printf '%s\t%s\n' "$dir" "$name"
-    done
+    local board db=false
+    board="$(OMP_DAEMON_DIR="$2" omp ps --all --json)" || return
+    [[ ! -e "$2/daemon.db" ]] || db=true
+    jq -rs --arg sid "$1" --arg sep "$SEP" --argjson db "$db" '
+        if length == 1 and (.[0].reports | type) == "array" and all(.[0].reports[]; (.units | type) == "array")
+        then .[0] else error("no board") end
+        | [.reports[].units[]] as $all | [$all[] | select(.kind == "proc" and .owner == $sid)] as $mine
+        | ($mine[] | select(.state != "exited" and .state != "failed")
+            | if (.id | type) == "string" and .id != "" then . else error("a service with no unit id") end
+            | [.id, .key, .scope.dir] | map(. // "" | tostring | gsub("[[:cntrl:]]"; " ")) | join($sep)),
+          if (has("daemon") | not) and (any($mine[]; .exitReason == "daemon exited") or ($db and $all == []))
+          then "" | halt_error(3) else empty end' <<<"$board"
 }
 move_to_session_scopes() {
     systemctl --user list-units --type=scope --no-legend --plain 2>/dev/null \
@@ -5440,18 +5453,27 @@ move_to_session_scopes() {
 }
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
-    local sid="$1" dir name scope left=() found=0
+    local sid="$1" daemon="$2" box="${3:-}" services="" id name dir scope why="" rc=0 left=() found=0
     (( MOVE_TO_STOP_SERVICES )) || return 0
-    while IFS=$'\t' read -r dir name; do
-        [[ -n "$name" ]] || continue
+    if [[ -n "$box" ]]; then why="it ran in box $box, where the host did not look"
+    elif [[ -z "$daemon" ]]; then why="the environment of its omp could not be read"
+    else services="$(move_to_session_services "$sid" "$daemon")" || rc=$?; fi
+    while IFS="$SEP" read -r id name dir; do
+        [[ -n "$id" ]] || continue
         found=1
-        if omp ps ${dir:+--dir "$dir"} stop "$name" --timeout 10 >/dev/null 2>&1; then
+        if OMP_DAEMON_DIR="$daemon" omp ps stop "$id" --timeout 10 >/dev/null 2>&1; then
             say "$sid: service $name (${dir:-this machine}) stopped here; it moved with the session"
         else
             left+=("$name (${dir:-this machine})")
             say "$sid: service $name (${dir:-this machine}) would NOT stop here"
         fi
-    done < <(move_to_session_services "$sid")
+    done <<<"$services"
+    case "$rc" in 0) ;; 3) why="no omp daemon answered omp ps" ;; *) why="omp ps --all --json could not be read" ;; esac
+    if [[ -n "$why" ]]; then
+        found=1
+        left+=("services that could not be read${daemon:+ under $daemon} ($why)")
+        say "$sid: its services here are UNKNOWN: $why${daemon:+ ($daemon)}"
+    fi
     while IFS= read -r scope; do
         [[ -n "$scope" ]] || continue
         found=1
@@ -5464,7 +5486,7 @@ move_to_stop_services() {
     done < <(move_to_session_scopes "$sid")
     (( found )) || say "$sid: no service or scope of this session is left running here"
     if (( ${#left[@]} )); then
-        local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
+        local text="agentbox: session $sid moved to $target. On $me, these background services did not stop or could not be checked: ${left[*]}. Each one that still runs there may run twice, if the session starts it again on $target, until a person ends it. (An automated notice from agentbox.)"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
         tell_box_owner "services-left/$sid" "$text"
     fi
@@ -7432,12 +7454,12 @@ move_to_member() {
     window="$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{session_name}:#{window_name}' 2>/dev/null || true)"
     jq -cn --arg sid "$sid" --argjson pid "$pid" --arg pane "$pane" --arg at "$at" --arg cwd "$cwd" \
         --arg resume "$MOVE_RESUME" --arg tmux_bin "$MOVE_TMUX_BIN" --argjson reroot "$reroot" \
-        --arg window "$window" \
+        --arg window "$window" --argjson daemon "$(move_to_daemon_dir "$pid")" \
         --argjson spec "$(move_json_array "${MOVE_SPEC[@]}")" \
         --argjson flags "$(move_json_array ${MOVE_OMP_FLAGS[@]+"${MOVE_OMP_FLAGS[@]}"})" \
         --argjson tmux "$(move_json_array ${MOVE_TMUX[@]+"${MOVE_TMUX[@]}"})" \
         '{sid: $sid, pid: $pid, box: "", pane: $pane, at: $at, cwd: $cwd, resume: $resume, spec: $spec,
-          flags: $flags, tmux: $tmux, tmux_bin: $tmux_bin, reroot: $reroot, window: $window}'
+          flags: $flags, tmux: $tmux, tmux_bin: $tmux_bin, reroot: $reroot, window: $window, daemon: $daemon}'
 }
 
 move_to_job() {
@@ -7711,8 +7733,9 @@ move_to_in_box() {
     sock="$(tmux display-message -p '#{socket_path}' 2>/dev/null || true)"
     member="$(jq -cn --arg sid "$sid" --arg box "${AGENTBOX_BOX:-}" --arg pane "$pane" --arg cwd "$cwd" --arg resume "$resume" \
         --argjson spec "$(move_json_array "${spec[@]}")" --argjson tmux "$(move_json_array ${sock:+-S "$sock"})" \
-        --argjson flags "$(move_json_array ${flags[@]+"${flags[@]}"})" \
-        '{sid: $sid, pid: 0, box: $box, pane: $pane, at: "", cwd: $cwd, resume: $resume, spec: $spec, flags: $flags, tmux: $tmux, tmux_bin: ""}')"
+        --argjson flags "$(move_json_array ${flags[@]+"${flags[@]}"})" --argjson daemon "$(move_to_daemon_dir "${own:-}")" \
+        '{sid: $sid, pid: 0, box: $box, pane: $pane, at: "", cwd: $cwd, resume: $resume, spec: $spec, flags: $flags, tmux: $tmux, tmux_bin: "",
+          daemon: $daemon}')"
     echo "agentbox: session $sid, in box ${AGENTBOX_BOX:-?}, moves to $target as: $MOVE_TO_AGENTBOX new ${spec[*]} -- $(move_omp_line "$resume" ${flags[@]+"${flags[@]}"})"
     move_to_print_lists "$target" "$(move_to_not_carried <<<"$touches")"
     if [[ "$dry" == true ]]; then echo "agentbox: --dry-run: nothing was hung up, copied or sent"; return 0; fi
@@ -8253,14 +8276,17 @@ move_to_run() {
             log_all "both-machines" "${all[@]}"
             return 1
         fi
-        local both
+        local both daemon
         both="$(move_to_running "" "${sids[@]}")"
         if [[ -n "$both" ]]; then
             say "found running here too, after the move: $(tr '\t\n' ' ;' <<<"$both")moves are halted, and nothing more is done to the group"
             log_all "both-machines" "${all[@]}"
             return 1
         fi
-        for ((i = 0; i < n; i++)); do move_to_stop_services "${sids[i]}"; done
+        for ((i = 0; i < n; i++)); do
+            daemon="$(jq -j ".members[$i].daemon // \"\" | . + \"/\"" "$job")"
+            move_to_stop_services "${sids[i]}" "${daemon%/}" "${boxes[i]}"
+        done
         if ! move_to_git_native_complete "$target"; then
             say "$MOVE_TO_WHY; the sessions run on $target, and moves are halted"
             log_all "both-machines" "${all[@]}"

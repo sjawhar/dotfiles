@@ -237,6 +237,24 @@ def turn(path: Path) -> str:
     return "unknown turn state"
 
 
+def reported_ended(m: dict[str, object]) -> set[str] | None:
+    """The jobs an omp 19 `wait` or `write proc://<id>/kill` result reports ended: the report takes each one's result
+    (job-control.ts buildJobResult), so no async-result follows for it. None when M is no such report."""
+    details = message(m.get("details"))
+    report = details if m.get("toolName") == "wait" else message(details.get("proc"))
+    if report.get("op") not in ("wait", "cancel") or not isinstance(report.get("jobs"), list):
+        return None
+    rows = {key: message(row).get("status") for row in items(report["jobs"]) if isinstance(key := message(row).get("id"), str)}
+    ended = {key for key, status in rows.items() if status in ("completed", "failed", "cancelled")}
+    # A kill of a job whose row has expired reports no row for it and the job as already completed (proc-protocol.ts).
+    cancelled = report.get("cancelled") if report["op"] == "cancel" else None
+    for row in cast(list[object], cancelled) if isinstance(cancelled, list) else []:
+        key = message(row).get("id")
+        if isinstance(key, str) and key not in rows and message(row).get("status") == "already_completed":
+            ended.add(key)
+    return ended
+
+
 def ledger_pending(path: Path, start: int) -> bool:
     boot = next(int(line.split()[1]) for line in (PROC / "stat").read_text().splitlines() if line.startswith("btime "))
     since = boot + start / os.sysconf("SC_CLK_TCK") - 1
@@ -252,7 +270,8 @@ def ledger_pending(path: Path, start: int) -> bool:
                             key = message(job).get("jobId")
                             if isinstance(key, str):
                                 pending.discard(key)
-            elif b'"async"' in raw or JOBS.search(raw):
+                    continue
+            if b'"async"' in raw or b'"op"' in raw or JOBS.search(raw):
                 e = entry(raw)
                 m = message(e.get("message"))
                 if e.get("type") != "message" or m.get("role") != "toolResult":
@@ -260,10 +279,16 @@ def ledger_pending(path: Path, start: int) -> bool:
                 ts = e.get("timestamp")
                 if isinstance(ts, str) and datetime.fromisoformat(ts).timestamp() < since:
                     continue
+                if (ended := reported_ended(m)) is not None:
+                    # A report holds its jobs' output, which can quote any launch line: it starts no job.
+                    pending -= ended
+                    continue
                 job = message(message(m.get("details")).get("async"))
                 key = job.get("jobId")
                 if job.get("state") == "running" and isinstance(key, str):
-                    pending.add(key)
+                    # omp 19's task call names its first job in jobId and, when it starts more, every job in jobIds.
+                    more = job.get("jobIds")
+                    pending.update(k for k in [key, *(cast(list[object], more) if isinstance(more, list) else [])] if isinstance(k, str))
                 else:
                     pending.update(os.fsdecode(match[1] or match[2]) for match in JOBS.finditer(raw))
     return bool(pending)
@@ -295,14 +320,6 @@ def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
 def owned_service(s: Session) -> str:
     """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
     env = environment(PROC / str(s.proc.pid))
-    run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
-    for meta in run.glob("daemons/*/daemons/*/meta.json"):
-        try:
-            daemon = message(entry(meta.read_bytes()).get("daemon"))
-        except FileNotFoundError:
-            continue
-        if daemon.get("owner") == s.sid and daemon.get("state") not in (None, "", "exited", "stopped", "failed"):
-            return "jobs (owned service)"
     daemon = str(omp_19_daemon(env, s.home, s.cwd))
     if not (Path(daemon) / "daemon.db").exists():
         return ""
@@ -1073,6 +1090,10 @@ def main() -> int:
                 attention(sys.argv[2])
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"attention relaunch skipped: {exc}", file=sys.stderr)
+            return 0
+        if len(sys.argv) == 3 and sys.argv[1] == "--omp-daemon":
+            env = environment(Path(sys.argv[2]))
+            print(json.dumps(str(omp_19_daemon(env, env.get("HOME") or str(Path.home()), os.readlink(Path(sys.argv[2]) / "cwd")))))
             return 0
         if len(sys.argv) == 12 and sys.argv[1] == "--worker":
             pid, start, dev, ino, size, mtime, ctime, pane, hook, limit = map(int, sys.argv[2:])

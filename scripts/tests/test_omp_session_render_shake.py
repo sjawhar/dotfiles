@@ -40,8 +40,10 @@ def render(path):
     return out.stdout
 
 
-def write_transcript(path):
-    path.write_text(json.dumps(ENTRY) + "\n")
+def write_transcript(path, url="artifact://7"):
+    entry = json.loads(json.dumps(ENTRY))
+    entry["message"]["content"][0]["text"] = f"before [shaken ~9 tokens — recover: {url} (region 2)] after"
+    path.write_text(json.dumps(entry) + "\n")
 
 
 def test_recovers_through_a_moved_sessions_symlink(tmp_path):
@@ -90,3 +92,32 @@ def test_leaves_the_placeholder_when_no_log_exists(tmp_path):
     write_transcript(live / "sub.jsonl")
 
     assert "[shaken ~9 tokens" in render(live / "sub.jsonl")
+
+
+def test_recovers_an_omp_19_placeholder_from_its_spill_file(tmp_path):
+    """omp 19 spills local://N.log to <artifact dir>/local/N.log (internal-urls/local-root.ts): a 7.log beside it, or
+    an omp 18 7.shake.log, is not the spill."""
+    live = tmp_path / "sessions" / "proj"
+    (live / "sub" / "local").mkdir(parents=True)
+    write_transcript(live / "sub.jsonl", "local://7.log")
+    (live / "sub" / "7.shake.log").write_text("### region 2 (two)\nAN OMP 18 LOG\n")
+    (live / "sub" / "7.log").write_text("### region 2 (two)\nNOT THE SPILL\n")
+    (live / "sub" / "local" / "7.log").write_text(SHAKE_LOG)
+
+    body = render(live / "sub.jsonl")
+    assert "THE REAL TOOL OUTPUT" in body
+    assert "AN OMP 18 LOG" not in body
+    assert "NOT THE SPILL" not in body
+    assert "[shaken ~9 tokens" not in body
+
+
+def test_recovers_an_omp_19_subagent_placeholder_from_its_parent_s_spill_file(tmp_path):
+    """A subagent adopts its parent's artifact manager, so its spills are in the parent's local/."""
+    parent = tmp_path / "sessions" / "proj" / "2026-12-31T00-00-00-000Z_parent"
+    (parent / "local").mkdir(parents=True)
+    write_transcript(parent / "0-Scout.jsonl", "local://7.log")
+    (parent / "local" / "7.log").write_text(SHAKE_LOG)
+
+    body = render(parent / "0-Scout.jsonl")
+    assert "THE REAL TOOL OUTPUT" in body
+    assert "[shaken ~9 tokens" not in body
