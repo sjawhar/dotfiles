@@ -13,6 +13,7 @@ those: an explicit --branch or --base is honored on every path or refused, never
 removal cut short leaves nothing registered at the workspace's path and is finished by the next rm.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -1652,6 +1653,145 @@ class ObjectBytesTest(WorkspaceCase):
                 self.fake_du(stdout, stderr, code)
                 with self.assertRaisesRegex(subprocess.SubprocessError, re.escape(said)):
                     AW.object_bytes(self.source / ".git")
+
+
+class BazelOutputBaseTest(WorkspaceCase):
+    """`rm` takes away the Bazel output bases of the tree it removed, and no one else's.
+
+    Bazel keeps a tree's build state outside the tree, in `<cache>/bazel/_bazel_<user>/<md5 of the
+    workspace path>`. A tree removed without it left that directory behind: on 2027-01-02 one session
+    pod held 151 output bases whose checkout was gone.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        saved = {k: os.environ.get(k) for k in ("XDG_CACHE_HOME", "HOME", "USER")}
+        self.home = self.base / "home"
+        os.environ["XDG_CACHE_HOME"] = str(self.base / "xdg-cache")
+        os.environ["HOME"] = str(self.home)
+        os.environ["USER"] = "tester"
+        self.root = self.base / "xdg-cache" / "bazel" / "_bazel_tester"
+        self.home_root = self.home / ".cache" / "bazel" / "_bazel_tester"
+
+        def restore() -> None:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+        self.addCleanup(restore)
+
+    def output_base(self, workspace: Path, root: Path | None = None, name: str | None = None) -> Path:
+        """An output base as Bazel leaves one for WORKSPACE, with a directory Bazel made read-only."""
+        recorded = os.path.realpath(workspace).encode()
+        base = (root or self.root) / (name or hashlib.md5(recorded).hexdigest())
+        sealed = base / "external" / "go_sdk"
+        sealed.mkdir(parents=True)
+        (sealed / "VERSION").write_text("go1.25\n")
+        sealed.chmod(0o555)
+        (base / "DO_NOT_BUILD_HERE").write_bytes(recorded)
+        return base
+
+    def process(self, *argv: str) -> subprocess.Popen:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", *argv])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def server(self, base: Path) -> subprocess.Popen:
+        """A process that /proc shows as BASE's Bazel server, with its pid where Bazel writes it."""
+        proc = self.process(f"--output_base={base}")
+        (base / "server").mkdir()
+        (base / "server" / "server.pid.txt").write_text(f"{proc.pid}")
+        return proc
+
+    def tree(self, name: str) -> Path:
+        self.assertEqual(self.run_aw("new", "proj", name)[0], 0)
+        return self.wt / "proj" / name
+
+    def rm(self, *argv: str) -> tuple[int, str]:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code, out = self.run_aw("rm", *argv)
+        return code, out + err.getvalue()
+
+    def test_rm_of_a_clean_tree_stops_its_servers_and_removes_its_output_bases(self) -> None:
+        tree = self.tree("alpha")
+        own = self.output_base(tree)
+        nested = self.output_base(tree / "tools", root=self.home_root)
+        server = self.server(own)
+        code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists(), out)
+        self.assertFalse(own.exists(), out)
+        self.assertFalse(nested.exists(), "the output base of a workspace inside the tree stayed")
+        self.assertIsNotNone(server.wait(timeout=5), "the output base's Bazel server still runs")
+        self.assertIn(f"stopped the Bazel server {server.pid}", out)
+
+    def test_a_refused_rm_keeps_the_tree_its_output_base_and_its_server(self) -> None:
+        tree = self.tree("alpha")
+        own = self.output_base(tree)
+        server = self.server(own)
+        (tree / "scratch.txt").write_text("mine\n")
+        code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 1, out)
+        self.assertTrue((tree / "scratch.txt").is_file())
+        self.assertTrue((own / "DO_NOT_BUILD_HERE").is_file(), out)
+        self.assertIsNone(server.poll(), "a refused rm stopped the tree's Bazel server")
+
+    def test_rm_of_a_tree_without_an_output_base_removes_only_the_tree(self) -> None:
+        tree = self.tree("alpha")
+        source_base = self.output_base(self.source)
+        code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists())
+        self.assertTrue((source_base / "DO_NOT_BUILD_HERE").is_file())
+        self.assertNotIn("Bazel", out)
+
+    def test_rm_leaves_every_output_base_that_is_not_the_tree_s_own(self) -> None:
+        tree = self.tree("alpha")
+        sibling = self.tree("alpha2")
+        kept = {
+            "the source checkout's": self.output_base(self.source),
+            "a sibling whose name starts with the tree's": self.output_base(sibling),
+            "an --output_base the workspace chose, not named by its MD5": self.output_base(tree, name="custom"),
+            "another user's": self.output_base(tree, root=self.root.with_name("_bazel_someone")),
+        }
+        elsewhere = self.output_base(tree, root=self.base / "elsewhere")
+        link = self.root / elsewhere.name
+        link.symlink_to(elsewhere)
+        kept["a symlink in the output root"] = elsewhere
+        sibling_server = self.server(kept["a sibling whose name starts with the tree's"])
+        code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists())
+        for what, base in kept.items():
+            with self.subTest(what):
+                self.assertTrue((base / "DO_NOT_BUILD_HERE").is_file(), f"rm removed {what} output base")
+        self.assertTrue(link.is_symlink())
+        self.assertIsNone(sibling_server.poll(), "rm stopped another tree's Bazel server")
+
+    def test_rm_does_not_signal_a_process_that_is_not_the_output_base_s_server(self) -> None:
+        tree = self.tree("alpha")
+        own = self.output_base(tree)
+        stranger = self.process("--output_base=/somewhere/else")
+        (own / "server").mkdir()
+        (own / "server" / "server.pid.txt").write_text(f"{stranger.pid}")
+        code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(own.exists(), out)
+        self.assertIsNone(stranger.poll(), "rm signalled a process that its pid file named but /proc did not")
+
+    def test_rm_by_path_takes_away_the_output_base_of_a_tree_deleted_by_hand(self) -> None:
+        gone = self.wt / "proj" / "deleted-by-hand"
+        base = self.output_base(gone)
+        code, out = self.rm(str(gone))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(base.exists(), out)
+        code, out = self.rm(str(gone))
+        self.assertEqual(code, 1, out)
+        self.assertIn("no such workspace", out)
 
 
 if __name__ == "__main__":
