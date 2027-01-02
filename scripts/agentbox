@@ -6054,7 +6054,10 @@ move_real_git() {
     printf 'git\n'
 }
 
-MOVE_TO_RSYNC_TICK="${AGENTBOX_MOVE_RSYNC_TICK:-300}"
+MOVE_TO_RSYNC_TICK=0
+if [[ "${AGENTBOX_MOVE_RSYNC_TICK:-300}" =~ ^\+?([0-9]+)$ ]]; then
+    MOVE_TO_RSYNC_TICK=$((10#${BASH_REMATCH[1]}))
+fi
 move_to_rsync_progress() {
     tr '\r' '\n' <"$1" 2>/dev/null | grep -E '[0-9]+%' | tail -1 | tr -s ' ' | sed 's/^ //'
 }
@@ -6088,7 +6091,7 @@ move_to_rsync() {
                 waited=0
                 read -r -t 1 -u "$tick_fd" || waited=$?
                 (( waited > 128 )) || break
-                (( ++n % 10#$MOVE_TO_RSYNC_TICK == 0 )) || continue
+                (( ++n % MOVE_TO_RSYNC_TICK == 0 )) || continue
                 line="rsync $kind: ${label:-copying} for $((SECONDS - start))s: $(move_to_rsync_progress "$stats")"
                 say "$line"
                 for sid in ${MOVE_TO_ACTIVE_SIDS[@]+"${MOVE_TO_ACTIVE_SIDS[@]}"}; do
