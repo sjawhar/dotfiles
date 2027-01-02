@@ -46,33 +46,53 @@ fi
 digest="${BASH_REMATCH[1]}"
 dest="$root/$digest"
 
-# The checks' PATH: the caller's, without a shims directory (a shim could read the caller's HOME or configuration).
-probe_path=""
-IFS=':' read -ra path_dirs <<< "${PATH:-}"
-for path_dir in ${path_dirs[@]+"${path_dirs[@]}"}; do
-    [[ -z "$path_dir" || "$path_dir" == */shims ]] || probe_path="${probe_path:+$probe_path:}$path_dir"
-done
+# The checks run the system's tools (git, timeout, and python3 for the launcher's build lock) from the PATH that
+# `command -p` uses: a shim or a wrapper earlier on the caller's PATH could read the caller's HOME or configuration.
+probe_path=/usr/bin:/bin
+# The repositories whose checkouts start from a base (spec R7); a release must list both.
+listed_repositories=(github.com/cybermonklabs/legion github.com/theorem-labs/agent-infra)
+probe=""
 
-# in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): that PATH; HOME, TMPDIR, the build lock and
-# the store inside the probe; no Node compile cache, telemetry or update check; no metadata server and an empty
-# file:// bucket; no git configuration or GIT_* setting of the caller; stdin from /dev/null; at most 120 s.
+# in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): the system's PATH; HOME, TMPDIR, the build
+# lock and the store inside the probe; no Node compile cache, telemetry or update check; no metadata server and an
+# empty file:// bucket; no git configuration or GIT_* setting of the caller, and git looks no higher than the probe;
+# stdin from /dev/null; at most 120 s.
 in_probe() {
     local dir="$1"
     shift
-    (cd "$dir" && timeout 120 env -i PATH="$probe_path" HOME="$probe/home" TMPDIR="$probe/tmp" LANG=C.UTF-8 \
+    (cd "$dir" && command -p env -i PATH="$probe_path" HOME="$probe/home" TMPDIR="$probe/tmp" LANG=C.UTF-8 \
         NODE_DISABLE_COMPILE_CACHE=1 DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 \
         CODEGRAPH_BASES_METADATA=off CODEGRAPH_BASES_BACKEND="file://$probe/buckets" \
-        CODEGRAPH_BASES_STORE="$probe/store" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$@" < /dev/null)
+        CODEGRAPH_BASES_STORE="$probe/store" GIT_CEILING_DIRECTORIES="$probe" GIT_CONFIG_NOSYSTEM=1 \
+        GIT_CONFIG_GLOBAL=/dev/null timeout 120 "$@" < /dev/null)
 }
 
-# check_copy DIR: DIR/codegraph holds the launcher, CodeGraph's CLI, the build lock, codegraph-base and its own Node;
-# codegraph-base calls a directory outside any repository unlisted (exit 10), as worker.Dockerfile checks it, and a
-# scratch checkout of legion listed (exit 0); CodeGraph's CLI answers --version with a version on the copy's Node, so
-# its script is there and that Node runs on this host; and only then, the launcher's `init` in that checkout runs the
-# pod step and, with no base in the probe's empty bucket, says base-missing and exits 3, so the pod step's modules
-# load. Everything runs in a scratch directory under ROOT, removed afterwards.
+# checkout NAME ORIGIN: a scratch checkout $probe/NAME, whose origin is ORIGIN, of one committed file.
+checkout() {
+    local dir="$probe/$1"
+    mkdir "$dir" && in_probe "$dir" git init -q . && in_probe "$dir" git remote add origin "$2" \
+        && echo probe > "$dir/README" && in_probe "$dir" git add README \
+        && in_probe "$dir" git -c user.name=codegraph-base -c user.email=codegraph-base@localhost commit -qm probe
+}
+
+# first_line FILE: the first line of FILE that is not blank.
+first_line() {
+    grep -m1 -v '^[[:space:]]*$' "$1" || true
+}
+
+# check_copy DIR: DIR/codegraph holds the launcher, CodeGraph's CLI, the build lock, codegraph-base and its own Node.
+# Then, offline and in a scratch directory under ROOT that is removed afterwards, each step only after the one before
+# it passed:
+# - codegraph-base calls a directory outside any repository unlisted (exit 10), as worker.Dockerfile checks it, and a
+#   scratch checkout of each listed repository listed (exit 0);
+# - CodeGraph's CLI answers --version with a version on the copy's Node, so its script is there and that Node runs on
+#   this host;
+# - the launcher's `init` in each of those checkouts runs the pod step and, with no base in the probe's empty bucket,
+#   says base-missing and exits 3, so the pod step's modules load;
+# - `init` in a scratch checkout of a repository that is not listed builds its index with stock CodeGraph (exit 0), so
+#   the engine that every other checkout on the host uses loads.
 check_copy() {
-    local copy="$1/codegraph" path probe rc=0 listed=0 version init=0 said="" missing=no
+    local copy="$1/codegraph" path dir rc repository failed="" version said
     for path in bin/codegraph libexec/codegraph libexec/codegraph-base/codegraph-base libexec/codegraph-base/intercept \
         node; do
         if [[ ! -f "$copy/$path" || ! -x "$copy/$path" || -L "$copy/$path" && "$path" == node ]]; then
@@ -86,50 +106,66 @@ check_copy() {
         return 1
     }
     probe="$(mktemp -d "$root/.probe.XXXXXXXX")" || {
+        probe=""
         echo "codegraph-base: cannot make a scratch directory in $root to check the copy" >&2
         return 1
     }
-    if ! mkdir "$probe/home" "$probe/tmp" "$probe/buckets" "$probe/store" "$probe/empty" "$probe/legion" \
-        || ! in_probe "$probe/legion" git init -q . \
-        || ! in_probe "$probe/legion" git remote add origin https://github.com/cybermonklabs/legion.git \
-        || ! echo "probe" > "$probe/legion/README" \
-        || ! in_probe "$probe/legion" git add README \
-        || ! in_probe "$probe/legion" git -c user.name=codegraph-base -c user.email=codegraph-base@localhost \
-            commit -qm probe; then
-        echo "codegraph-base: cannot make a scratch checkout in $probe to check the copy" >&2
-        rm -rf -- "$probe"
-        return 1
+    mkdir "$probe/home" "$probe/tmp" "$probe/buckets" "$probe/store" "$probe/empty" \
+        && checkout unlisted https://github.com/codegraph-base/unlisted.git || failed=scratch
+    for repository in "${listed_repositories[@]}"; do
+        [[ -n "$failed" ]] || checkout "${repository##*/}" "https://$repository.git" || failed=scratch
+    done
+    [[ "$failed" != scratch ]] \
+        || failed="check cannot make its scratch checkouts in $probe with the git in $probe_path"
+
+    if [[ -z "$failed" ]]; then
+        rc=0
+        in_probe "$probe/empty" "$copy/libexec/codegraph-base/codegraph-base" classify "$probe/empty" > /dev/null 2>&1 \
+            || rc=$?
+        ((rc == 10)) || failed="codegraph-base classify of an empty directory exited $rc, not 10 (unlisted)"
     fi
-    in_probe "$probe/empty" "$copy/libexec/codegraph-base/codegraph-base" classify "$probe/empty" > /dev/null 2>&1 \
-        || rc=$?
-    in_probe "$probe/legion" "$copy/libexec/codegraph-base/codegraph-base" classify "$probe/legion" \
-        > "$probe/listed.out" 2>&1 || listed=$?
-    grep -q '"state":"listed"' "$probe/listed.out" || listed="$listed, not listed"
-    version="$(in_probe "$probe/empty" "$copy/libexec/codegraph" --version 2> /dev/null)" || version=""
-    if [[ "$rc" == 10 && "$listed" == 0 && "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
-        in_probe "$probe/legion" "$copy/bin/codegraph" init --yes "$probe/legion" > /dev/null 2> "$probe/init.err" \
-            || init=$?
-        said="$(grep -m1 -v '^[[:space:]]*$' "$probe/init.err" || true)"
-        grep -q '^CodeGraph base: base-missing for github.com/cybermonklabs/legion' "$probe/init.err" && missing=yes
+    for repository in "${listed_repositories[@]}"; do
+        [[ -z "$failed" ]] || break
+        dir="$probe/${repository##*/}" rc=0
+        in_probe "$dir" "$copy/libexec/codegraph-base/codegraph-base" classify "$dir" > "$probe/classify.out" 2>&1 \
+            || rc=$?
+        ((rc == 0)) && grep -q '"state":"listed"' "$probe/classify.out" \
+            || failed="codegraph-base classify of a scratch checkout of $repository exited $rc, not 0 (listed)"
+    done
+    if [[ -z "$failed" ]]; then
+        version="$(in_probe "$probe/empty" "$copy/libexec/codegraph" --version 2> /dev/null)" || version=""
+        if [[ ! "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
+            failed="CodeGraph CLI does not answer --version with a version: its lib/dist/bin/codegraph.js is missing,"
+            failed+=" or its Node does not run on this host"
+        fi
+    fi
+    # The pod step names the repository as the config spells it, and GitHub names are not case-sensitive.
+    for repository in "${listed_repositories[@]}"; do
+        [[ -z "$failed" ]] || break
+        dir="$probe/${repository##*/}" rc=0
+        in_probe "$dir" "$copy/bin/codegraph" init --yes "$dir" > /dev/null 2> "$probe/init.err" || rc=$?
+        said="$(grep -i -m1 '^CodeGraph base: base-missing for ' "$probe/init.err" || true)"
+        said="${said#*base-missing for }"
+        said="${said%% *}"
+        if ((rc != 3)) || [[ "${said,,}" != "${repository,,}" ]]; then
+            said="$(first_line "$probe/init.err")"
+            failed="launcher did not run the pod step: init in an offline scratch checkout of $repository exited"
+            failed+=" $rc, not 3 with base-missing${said:+ ($said)}"
+        fi
+    done
+    if [[ -z "$failed" ]]; then
+        dir="$probe/unlisted" rc=0
+        in_probe "$dir" "$copy/bin/codegraph" init --yes "$dir" > /dev/null 2> "$probe/init.err" || rc=$?
+        if ((rc != 0)) || [[ ! -d "$dir/.codegraph" ]]; then
+            said="$(first_line "$probe/init.err")"
+            failed="stock CodeGraph did not index a scratch checkout of a repository that is not listed: init"
+            failed+=" exited $rc${said:+ ($said)}"
+        fi
     fi
     rm -rf -- "$probe"
-    if ((rc != 10)); then
-        echo "codegraph-base: the copy's codegraph-base classify of an empty directory exited $rc, not 10 (unlisted)" >&2
-        return 1
-    fi
-    if [[ "$listed" != 0 ]]; then
-        echo "codegraph-base: the copy's codegraph-base classify of a scratch checkout of legion exited $listed, not" \
-            "0 (listed): its config is missing or does not list legion" >&2
-        return 1
-    fi
-    if [[ ! "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
-        echo "codegraph-base: the copy's CodeGraph CLI does not answer --version with a version: its" \
-            "lib/dist/bin/codegraph.js is missing, or its Node does not run on this host" >&2
-        return 1
-    fi
-    if [[ "$init" != 3 || "$missing" != yes ]]; then
-        echo "codegraph-base: the copy's launcher did not run the pod step: init in an offline scratch checkout of" \
-            "legion exited $init, not 3 with base-missing${said:+ ($said)}" >&2
+    probe=""
+    if [[ -n "$failed" ]]; then
+        echo "codegraph-base: the copy's $failed" >&2
         return 1
     fi
 }
@@ -139,9 +175,14 @@ cleanup() {
     [[ -z "$container" ]] || docker rm -f "$container" > /dev/null 2>&1 || true
     [[ "$pulled" == no ]] || docker image rm "$image" > /dev/null 2>&1 || true
     [[ -z "$staging" ]] || rm -rf -- "$staging"
+    [[ -z "$probe" ]] || rm -rf -- "$probe"
     rm -f -- "$root/.current.$$"
 }
 trap cleanup EXIT
+# A run that is stopped still removes its scratch: each of these exits, and the EXIT trap runs.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ -e "$dest" || -L "$dest" ]]; then
     check_copy "$dest" || {
