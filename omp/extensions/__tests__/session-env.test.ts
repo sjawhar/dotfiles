@@ -273,7 +273,7 @@ describe("the Python eval kernel's environment", () => {
 			throw new Error(`${client} is missing: run \`bun install --frozen-lockfile\` in ${plugins}`);
 		expect((await Bun.file(path.join(client, "package.json")).json()).version).toBe(pinned);
 		const bundle = await Bun.file(path.join(client, "dist", "envoy.js")).text();
-		const list = bundle.match(/(?<![\w$])var BROKER_VARIABLES\s*=\s*\[([^\]]*)\]/);
+		const list = bundle.match(/(?<![\w$])(?:var\s+)?BROKER_VARIABLES\s*=\s*\[([^\]]*)\]/);
 		expect(list).not.toBeNull();
 		const unresolved: string[] = [];
 		const read = (list?.[1] ?? "")
@@ -283,7 +283,7 @@ describe("the Python eval kernel's environment", () => {
 			.map(entry => {
 				if (/^"[A-Z][A-Z0-9_]*"$/.test(entry)) return JSON.parse(entry) as string;
 				const constant = /^[A-Za-z_$][\w$]*$/.test(entry)
-					? bundle.match(new RegExp(`(?<![\\w$])var ${entry.replaceAll("$", "\\$")}\\s*=\\s*("[A-Z][A-Z0-9_]*");`))
+					? bundle.match(new RegExp(`(?<![\\w$.])${entry.replaceAll("$", "\\$")}\\s*=\\s*("[A-Z][A-Z0-9_]*")[;,]`))
 					: null;
 				if (constant === null) unresolved.push(entry);
 				return constant === null ? entry : (JSON.parse(constant[1]) as string);
@@ -291,7 +291,7 @@ describe("the Python eval kernel's environment", () => {
 		expect(unresolved).toEqual([]);
 		expect(read.length).toBeGreaterThanOrEqual(21);
 		const constants = Array.from(
-			bundle.matchAll(/(?<![\w$])var [A-Za-z_$][\w$]*\s*=\s*"((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)";/g),
+			bundle.matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*\s*=\s*"((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)"[;,]/g),
 			m => m[1],
 		);
 		expect(constants).toEqual(expect.arrayContaining(["GCE_METADATA_HOST", "AGENT_SECRETS_TRADE_ATTEMPT_MS"]));
