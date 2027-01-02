@@ -300,14 +300,18 @@ check_dispatch() {
             "no dispatch on PATH; the session's harness plugin puts it there, so this shell is not an agent session's"
         return
     fi
-    out="$(timeout "$TIMEOUT_S" dispatch whoami 2>"$err")"
+    out="$(timeout "$TIMEOUT_S" dispatch auth view --json 2>"$err")"
     rc=$?
-    if ((rc == 0)); then
-        identity="$(first_line "$out")"
-        row dispatch live "${identity:-unknown}" "n/a" "dispatch whoami"
+    if ((rc != 0)); then
+        detail="$(jq -rR 'fromjson? | objects | [.code, (.detail // .title)] | map(strings | select(. != "")) | join(": ") | select(. != "")' <"$err" 2>/dev/null | head -n1)"
+        [[ -n "$detail" ]] || detail="$(first_line "$(<"$err")")"
+        row dispatch missing - - "dispatch auth view --json" "$(failure_detail "$rc" "${detail:-$(first_line "$out")}")"
+        return
+    fi
+    if ! identity="$(jq -rn 'input | if type == "object" and (.kind | type) == "string" then [.kind, (.person // (.service | strings | "service " + .)), (.session | strings | "session " + .)] | map(strings) | join(" ") else error("not a Dispatch identity") end' <<<"$out" 2>/dev/null)"; then
+        row dispatch unknown - - "dispatch auth view --json" "unparseable answer: $(first_line "$out")"
     else
-        detail="$(first_line "$(<"$err")")"
-        row dispatch missing - - "dispatch whoami" "$(failure_detail "$rc" "${detail:-$(first_line "$out")}")"
+        row dispatch live "$identity" "n/a" "dispatch auth view --json"
     fi
 }
 
