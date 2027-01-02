@@ -6,7 +6,8 @@ on:
   # Everything bun install reads: omp/plugins/ (package.json, bun.lock, omp-plugins.lock.json, and
   # .npmrc, bunfig.toml and patches when they exist); a package.json above it, which can make a
   # workspace root, and that root's bun.lock; and the .gitattributes files the checkout applies to
-  # them. scripts/tests/test_workflow_paths.py checks both lists.
+  # them. scripts/tests/test_workflow_paths.py checks both lists, and once a workspace root exists
+  # it also requires that root's configuration and each member's package.json.
   push:
     branches: [main]
     paths:

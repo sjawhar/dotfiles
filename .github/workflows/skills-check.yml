@@ -17,12 +17,11 @@ on:
       - "scripts/agent-session"
       - "scripts/cld"
       - "scripts/ste-lint"
-      # The steps: the uv pin in mise.toml, the pytest action and the scripts it names (the skip-list
-      # guard; pytest-shard runs only for a sharded suite).
+      # The steps: the uv pin in mise.toml, the pytest action and the script it runs for an unsharded
+      # suite (the skip-list guard; skills-check sets no shard, so not scripts/pytest-shard).
       - "mise.toml"
       - ".github/actions/pytest-guarded/**"
       - "scripts/pytest-expected-skips"
-      - "scripts/pytest-shard"
       - ".github/workflows/skills-check.yml"
       # The pytest and uv configuration files, which they read when they exist: in the checkout root,
       # plugins/ and plugins/sjawhar/.

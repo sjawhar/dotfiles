@@ -18,7 +18,7 @@ on:
       - .github/workflows/plugin-pins-ready.yml
       # The pass reads the code owners and the pins, and installs the pins with bun in omp/plugins/,
       # which also reads a package.json above it that can make a workspace root, and that root's
-      # bun.lock.
+      # bun.lock (once such a root exists, the test also requires its configuration and members).
       - .github/CODEOWNERS
       - .claude/settings.json
       - omp/plugins/**
