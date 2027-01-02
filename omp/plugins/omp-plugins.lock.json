@@ -16,12 +16,12 @@
       "enabled": true
     },
     "@sjawhar/pi-dispatch": {
-      "version": "17.0.10",
+      "version": "17.0.20",
       "enabledFeatures": null,
       "enabled": true
     },
     "@sjawhar/pi-envoy": {
-      "version": "49.2.12",
+      "version": "49.2.19",
       "enabledFeatures": null,
       "enabled": true
     },
