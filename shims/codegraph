@@ -1,0 +1,37 @@
+#!/bin/bash
+# codegraph: on a host, the CodeGraph launcher of the Legion worker release that installers/codegraph-base.sh copied
+# to ~/.local/share/codegraph-base/<digest> and named in ~/.local/share/codegraph-base/current (dispatch://INFRA-6812).
+# In a checkout of a repository that its codegraph-base lists, the first index comes from the base of the default
+# branch and stock sync, never from a full build; every other command runs as before. Its store of bases is
+# ~/.cache/codegraph-shared (or CODEGRAPH_BASES_STORE), on the disk of the checkouts, so a copy into a checkout can
+# share blocks. Both paths are under HOME whatever XDG_DATA_HOME or XDG_CACHE_HOME say: every host session finds the
+# one copy, and a cache elsewhere does not move the store off the checkouts' disk. The launcher runs from the digest
+# that current names now, since it finds its other files beside the path it runs as: a move of current during the call
+# cannot mix two releases.
+#
+# In an agent box the shim runs the next codegraph on PATH, the box image's, as before: AgentBoxes are not consumers
+# of the bases (spec R31), and agentbox/Dockerfile removes codegraph-base from the box image. So does a host that has
+# no copy of the release.
+set -euo pipefail
+
+in_box() { [[ -n "${AGENTBOX_BOX:-}" || -e "${AGENTBOX_IDENTITY_FILE:-/etc/agentbox-identity}" ]]; }
+
+if ! in_box && [[ -n "${HOME:-}" ]]; then
+    current="$(command -p readlink -f -- "$HOME/.local/share/codegraph-base/current" 2> /dev/null)" || current=""
+    release="$current/codegraph/bin/codegraph"
+    if [[ -n "$current" && -f "$release" && -x "$release" ]]; then
+        export CODEGRAPH_BASES_STORE="${CODEGRAPH_BASES_STORE:-$HOME/.cache/codegraph-shared}"
+        exec "$release" "$@"
+    fi
+fi
+
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+IFS=':' read -ra dirs <<< "${PATH:-}"
+for dir in ${dirs[@]+"${dirs[@]}"}; do
+    [[ -n "$dir" && -f "$dir/codegraph" && -x "$dir/codegraph" ]] || continue
+    real="$(command -p readlink -f -- "$dir/codegraph")" || continue
+    [[ "$real" != "$self" && "${real%/*}" != */shims ]] || continue
+    exec "$dir/codegraph" "$@"
+done
+echo "codegraph: ${BASH_SOURCE[0]}: no codegraph on PATH past this shim" >&2
+exit 127
