@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The gws tier commands (gws/accounts.json), the mailbox credential commands (mailbox.toml) and the
-Retell MCP server (omp/mcp.json) that ask the secrets broker run its client, agent-secrets, after
+Retell MCP server (omp/mcp.personal.json) that ask the secrets broker run its client, agent-secrets, after
 agent-secrets/broker-url.sh.
 
 The client exits 2 ("AGENT_SECRETS_URL is required") when the process has no broker URL. On a
@@ -27,7 +27,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 COMMITTED_URL = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
 PLACEHOLDER = "no reason given"
 
-# The recording client: one argument per line, then the broker URL it was given. It runs nothing.
 CLIENT = r"""#!/bin/sh
 for arg do printf '%s\n' "$arg"; done > "$CLIENT_LOG"
 printf '%s\n' "${AGENT_SECRETS_URL:-}" > "$CLIENT_LOG.url"
@@ -46,7 +45,7 @@ def broker_commands() -> dict[str, list[str]]:
         for key, value in entry.items():
             if key.endswith("_credential_cmd") and "agent-secrets" in " ".join(value):
                 commands[f"mailbox {account} {key}"] = list(value)
-    for name, server in json.loads((DOTFILES / "omp" / "mcp.json").read_text())["mcpServers"].items():
+    for name, server in json.loads((DOTFILES / "omp" / "mcp.personal.json").read_text())["mcpServers"].items():
         argv = [server.get("command", ""), *server.get("args", [])]
         if "agent-secrets" in " ".join(argv):
             commands[f"omp mcp {name}"] = argv
@@ -83,8 +82,6 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
             environment["DOTFILES_DIR"] = str(DOTFILES)
         else:
             (root / "home" / ".dotfiles").symlink_to(DOTFILES)
-        # gws appends its own path and arguments to a tier command; a command that already
-        # names its own command after `--` gets nothing more.
         argv = command + (["gws-stand-in"] if command[-1] == "--" else [])
         result = subprocess.run(argv, env=environment, capture_output=True, text=True, timeout=30)
         if result.returncode != 0 or not log.exists():
@@ -99,14 +96,32 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
         reason = args[args.index("--reason") + 1] if "--reason" in args[:-1] else ""
         if not reason.strip() or reason.lower().startswith(PLACEHOLDER):
             found.append(f"the reason is {reason!r}")
+        if "__mint" in command and args and command[command.index("--env") + 1] != args[0]:
+            found.append(f"mailbox __mint --env reads {command[command.index('--env') + 1]}, and the client exports {args[0]}")
         return found
+
+
+def gws_tier_name_problems(account: str, tier: str, command: list[str]) -> list[str]:
+    """gws-accounts (bin/gws, load_account) runs gws again under a tier's command and requires there
+    the variable GWS_<ACCOUNT>_<TIER>_OAUTH. agent-secrets exports a grant under the name it asked
+    for, so a tier that asks the broker for another name stops gws before gws starts."""
+    want = f"GWS_{account.upper()}_{tier.upper()}_OAUTH"
+    asked = command[command.index("agent-secrets") + 1]
+    return [] if asked == want else [f"gws {account} {tier} asks the broker for {asked}, and gws-accounts reads {want}"]
+
+
+def gws_broker_tiers() -> list[tuple[str, str, list[str]]]:
+    tiers = []
+    for account, entry in json.loads((DOTFILES / "gws" / "accounts.json").read_text()).items():
+        for tier, value in entry.get("tiers", {}).items():
+            if "agent-secrets" in value["command"]:
+                tiers.append((account, tier, list(value["command"])))
+    return tiers
 
 
 class BrokerCallersTest(unittest.TestCase):
     def test_there_are_commands_to_check(self) -> None:
-        # Seven gws tiers, five mailbox commands and the Retell MCP server ask the broker today; an
-        # empty set would pass every row below with nothing checked.
-        self.assertEqual(len(broker_commands()), 13, sorted(broker_commands()))
+        self.assertEqual(len(broker_commands()), 17, sorted(broker_commands()))
 
     def test_each_command_gives_the_client_the_url_its_name_and_its_own_reason(self) -> None:
         for name, command in broker_commands().items():
@@ -129,6 +144,23 @@ class BrokerCallersTest(unittest.TestCase):
         command = next(iter(broker_commands().values()))
         planted = [PLACEHOLDER + " | session: x" if arg == command[command.index("--reason") + 1] else arg for arg in command]
         self.assertTrue(any("the reason is" in problem for problem in problems(planted)))
+
+    def test_a_mailbox_command_that_reads_another_name_is_caught(self) -> None:
+        command = broker_commands()["mailbox personal read_credential_cmd"]
+        planted = command[: command.index("--env") + 1] + ["GWS_PERSONAL_READ_OAUTH"]
+        self.assertTrue(any("mailbox __mint --env reads" in problem for problem in problems(planted)))
+
+    def test_each_gws_tier_asks_for_the_name_gws_accounts_reads(self) -> None:
+        self.assertEqual(len(gws_broker_tiers()), 9)
+        for account, tier, command in gws_broker_tiers():
+            with self.subTest(account=account, tier=tier):
+                self.assertEqual(gws_tier_name_problems(account, tier, command), [])
+
+    def test_a_gws_tier_that_asks_for_another_name_is_caught(self) -> None:
+        account, tier, command = gws_broker_tiers()[0]
+        name = command.index("agent-secrets") + 1
+        planted = command[:name] + ["SAMI_" + command[name]] + command[name + 1 :]
+        self.assertTrue(any("gws-accounts reads" in problem for problem in gws_tier_name_problems(account, tier, planted)))
 
 
 if __name__ == "__main__":

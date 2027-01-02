@@ -81,11 +81,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 ((IF_CHANGED == 0)) || [[ "${MODE}" == "apply" ]] || error '--if-changed needs --apply'
-# A fixture describes some other moment's outputs; applying its plan to the live
-# compositor would move real screens (cosmic-randr matches eDP-1 on every machine).
 [[ -z "${KDL_FILE}" || "${MODE}" != "apply" ]] || error '--kdl only plans; --apply works on the live outputs'
-
-# --- Connected outputs, from `cosmic-randr list --kdl` ---
 
 declare -a outputs=()
 declare -A out_enabled=() out_make=() out_model=() out_serial=()
@@ -132,7 +128,6 @@ load_outputs() {
         elif [[ "${line}" =~ ^[[:space:]]*transform[[:space:]]+\"([^\"]+)\" ]]; then
             out_transform["${name}"]="${BASH_REMATCH[1]}"
         elif [[ "${line}" =~ ^[[:space:]]*serial_number[[:space:]]+\"([^\"]*)\" ]]; then
-            # "Unknown" is cosmic-comp's placeholder for an EDID without a serial.
             [[ "${BASH_REMATCH[1]}" == "Unknown" ]] || out_serial["${name}"]="${BASH_REMATCH[1]}"
         elif [[ "${line}" =~ ${mode_pattern} ]]; then
             out_modes["${name}"]+="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"$'\n'
@@ -151,9 +146,6 @@ enabled_outputs() {
     return 0
 }
 
-# Resolve a monitor query against enabled outputs: exact connector, then exact EDID
-# serial, then case-insensitive model substring (the workspaces.conf rules). Sets
-# RESOLVED; returns 1 when nothing matches and 2 when a model substring is ambiguous.
 resolve_query() {
     local query="$1"
     local name
@@ -186,8 +178,6 @@ resolve_query() {
         *) AMBIGUOUS="${matches[*]}"; return 2 ;;
     esac
 }
-
-# --- Desk rows ---
 
 declare -a desks=()
 declare -a row_desk=() row_query=() row_need=() row_size=() row_hz=()
@@ -242,7 +232,6 @@ load_conf() {
         ((known)) || desks+=("${desk}")
     done < "${CONF}"
     [[ "${#desks[@]}" -gt 0 ]] || error "${CONF}: no desk rows"
-    # A desk with only optional monitors would match everywhere.
     for desk_name in "${desks[@]}"; do
         known=0
         for i in "${!row_desk[@]}"; do
@@ -254,8 +243,6 @@ load_conf() {
     done
 }
 
-# Resolve every row of DESK. Sets DESK_REQUIRED (count) and row_target[i] (connector or
-# empty); returns 1 when a required monitor is missing or two rows claim one output.
 declare -a row_target=()
 resolve_desk() {
     local desk="$1"
@@ -310,8 +297,6 @@ select_desk() {
     [[ -z "${best}" ]] || resolve_desk "${best}" 0
 }
 
-# Mode for a row on its output: the requested size at the refresh closest to HZ, or at
-# the highest refresh when no HZ is given. Sets TARGET_MODE to "W H MILLIHZ".
 pick_mode() {
     local connector="$1"
     local size="$2"
@@ -392,8 +377,6 @@ capture() {
             query="${name}"
             [[ "${name}" == eDP-* ]] || warn "${name} has no serial or unique model word; captured by connector name, which a dock can renumber"
         fi
-        # A screen with a serial is a fixture of some desk; one without (the laptop
-        # panel, a portable screen) comes and goes, so it must not decide the desk.
         need="optional"
         [[ -z "${out_serial["${name}"]}" || "${name}" == eDP-* ]] || need="required"
 
@@ -419,10 +402,6 @@ fi
 
 load_conf
 
-# With --if-changed, remember the output set only once it is in place: a failed apply
-# is retried on the next trigger. A configuration cosmic-comp refuses makes it re-probe
-# and rewrite outputs.ron, which triggers this again, so one output set gets three
-# attempts rather than a loop.
 MAX_ATTEMPTS=3
 finish() {
     local status="$1"
@@ -475,18 +454,6 @@ kdl_string() {
     printf '"%s"' "${value}"
 }
 
-# Two steps, because neither cosmic-randr command does both jobs:
-#   1. `cosmic-randr mode` per output whose mode is wrong. It picks the exact refresh
-#      rate, but every call is a separate configuration, and cosmic-comp snaps outputs
-#      against their neighbours after each one, so positions set this way drift.
-#      Changes that lower an output's pixel rate run first, so no step on the way asks
-#      a dock's shared link for more bandwidth than the finished desk uses. A refused
-#      configuration makes cosmic-comp reset and re-probe the outputs, and a probe made
-#      while the link is busy can drop a high-refresh mode until the next reconnect.
-#   2. One `cosmic-randr kdl` configuration with the position, scale and rotation of
-#      every output in the desk. It is atomic, so the snapping sees the finished layout.
-#      It carries no modes: `kdl` matches a mode by size alone and can pick the wrong
-#      refresh rate, while an output with no mode keeps the one step 1 set.
 echo "desk: ${SELECTED_DESK}"
 declare -A placed=()
 declare -a lowering_commands=() raising_commands=()

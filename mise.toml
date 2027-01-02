@@ -1,65 +1,7 @@
-# Global mise tool configuration
-# Symlinked to ~/.config/mise/config.toml
-# All versions pinned for reproducibility
-
 [settings]
-# Agent shells set CI=true (omp's bash tool; Claude Code too), and under CI mise
-# trusts every checkout's config and runs its [env] values, PYTHONPATH
-# sitecustomize and _.source scripts through any shim (python3, sops, age...) the
-# moment a tool is called there. paranoid turns off that automatic trust,
-# including in CI, so an untrusted config fails closed ("Config files ... are not
-# trusted") instead of running (dispatch://INFRA-5432, decision
-# dispatch://INFRA-5432/comment/63a722b9-7872-4476-ab40-27fdfa49386b). Measured
-# 2026-11-23 on mise 2026.10.11: only the boolean form parses here -- the
-# paranoid = ["config"] category list the docs describe fails with "invalid type:
-# sequence, expected a boolean", and the string and MISE_PARANOID=config env forms
-# fail too (category selection needs a newer mise). = true turns on paranoid's
-# checks, not just config trust: a project config is refused unless its content is
-# trusted (CI no longer auto-trusts, trust binds to the file's hash, and
-# .tool-versions and idiomatic version files need trust too); a community
-# asdf/vfox plugin installed by short name is refused; install-time provenance is
-# re-verified; and a remote include must be pinned to a full commit sha. Config
-# trust is the check the threat needs; the rest add defence our trusted paths and
-# pinned tools already satisfy. A shim in an untrusted checkout then exits
-# non-zero rather than running its env; a bare /usr/bin/python3 is unaffected.
-# global-only (a cloned repo cannot turn it off).
 paranoid = true
-# The checkout roots whose configs mise trusts by path, without a content hash, so
-# our own repos keep resolving tools under paranoid. mise trusts a config at or
-# below these paths and has no glob support (it compares each entry with the
-# config's canonical path), and our worktrees are arbitrary-named flat siblings
-# under ~/src, so these are the working roots, not per-repo leaves. A 2026-11-23
-# census found outside clones under ~/src (upstream mirrors agents read) but none
-# carries a mise config, so nothing untrusted loads from them today. The residual:
-# no control at mise 2026.10.11 stops an outside clone under ~/src that carries a
-# mise config from being trusted by path (ignored_config_paths set in the global
-# miserc is lifted by a clone's own .miserc.toml; only MISE_IGNORED_CONFIG_PATHS,
-# naming known paths, holds). The remedies that hold are cloning such a repo
-# outside the trusted roots, where it fails closed, or MISE_IGNORED_CONFIG_PATHS
-# for a named clone (dispatch://INFRA-5432). Deliberately NOT ~/ or the /mnt
-# scratch roots: a clone or tarball opened outside these paths stays untrusted.
-# This REPLACES the MISE_TRUSTED_CONFIG_PATHS export .bashrc used to set; mise
-# reads this global setting now, and its env var (precedence rank 2) would have
-# overridden this config (rank 4) had both been left set. global-only.
 trusted_config_paths = ["~/.dotfiles", "~/.worktrees", "~/src"]
-# 14d soak for third-party releases. The mise default (24h) let an accidental
-# blanket `mise upgrade --bump` (2026-08-25) pull bun 1.4.0 at 5 days old and
-# non-LTS node 26. Exact pins bypass this filter, so deliberate fresh installs
-# still work; only fuzzy resolution (latest / --bump) waits out the window.
 minimum_release_age = "14d"
-# My own repos are exempt from the release-age filter. That delay exists so a
-# third-party compromise has time to surface before I install it, which buys
-# nothing for code my own attested CI just built. mise verifies GitHub build
-# provenance on install for every release that carries an attestation (the
-# agent-secrets releases from legion-envoy-v3.17.1 on); [tools.agent-secrets]
-# below also pins its assets' digests, because its release is mutable.
-# Third-party tools keep the filter. secretsd matters most here: its daemon and
-# client ship together, so a fix cannot reach a machine at all until the
-# release is installable.
-# mise matches these entries EXACTLY -- a "github:sjawhar/*" glob is accepted
-# and then silently ignored -- so a new repo of mine has to be added by hand.
-# Alias short names sit beside their backend ids because either form can be
-# requested (`mise exec -- forward`, `[tools.tt]`).
 minimum_release_age_excludes = [
   "github:cybermonklabs/legion",
   "github:sjawhar/ctx-memory",
@@ -69,443 +11,104 @@ minimum_release_age_excludes = [
   "github:sjawhar/legion",
   "github:sjawhar/mailbox",
   "github:sjawhar/oh-my-pi",
-  "github:sjawhar/secretsd",  # archived; tags predate the forward merge
-  "github:sjawhar/tmux-builds",
+  "github:sjawhar/secretsd",
   "forward",
   "secrets",
   "agent-secrets",
 ]
-# The global `rust` pin below makes mise export RUSTUP_TOOLCHAIN, which overrides
-# every repo's own rust-toolchain.toml. oh-my-pi pins nightly-2026-08-12; under
-# the override its natives build dies (E0554 #![feature] on stable) and `bun check`
-# reports rustfmt drift in untouched vendored crates -- five agents hit it on
-# 2026-09-22. Reading rust-toolchain.toml as an idiomatic version file keeps 1.98.0
-# everywhere else and the repo's own pin inside such a repo (verified: rustc
-# 1.99.0-nightly in oh-my-pi, 1.98.0 in agent-c).
 idiomatic_version_file_enable_tools = ["rust"]
 
 [settings.upgrade]
 auto_prune = false
 
-# The global `go` pin below made mise export GOROOT (its 1.27.0 install dir) into every shell and
-# every mise shim, python3 included. A GOROOT in the environment overrides the root each Go
-# toolchain finds from its own executable, so every other toolchain used 1.27.0's tree: a
-# module's pinned go run directly failed with `compile: version "go1.27.0" does not match go tool
-# version "go1.26.8"` (agent-infra), and legion's check-ci-filters.sh, which finds its toolchain
-# with `go env GOROOT`, reported 1,485 false errors (both measured 2026-11-17). Go needs no
-# GOROOT: mise's go and each toolchain it switches to find their own.
 [settings.go]
 set_goroot = false
 
-# Where rustup keeps its toolchains, named here so mise does not have to work it out. With
-# neither RUSTUP_HOME nor CARGO_HOME in the environment, mise's rust backend checks the rustup
-# proxies it recorded by running rustup, rustc and cargo --version, twice, on every mise run: 8
-# extra processes behind every shim, `jq` included. Tests that pass only PATH, HOME and TMPDIR to
-# their children hit that, and on a loaded dev box each shim call then cost 0.4-1.2 s against
-# about 20 ms for the binary (dispatch://INFRA-7852/comment/3bd47122-0d64-41b5-948e-962fb2ee3659).
-# ~/.rustup is rustup's own default, and RUSTUP_HOME, where a machine sets it, still wins.
 [settings.rust]
 rustup_home = "~/.rustup"
 
-# mise's GitHub API calls (release lookups) need a token: this box exhausts the shared 60/h
-# anonymous limit. gh-app-token mints the box's GitHub App installation token, which lives one
-# hour, so it is fetched per mise run here rather than exported once by .bashrc, where a
-# days-old session held an expired token. A failed command falls back to gh's own login.
 [settings.github]
 credential_command = "gh-app-token agent --owner sjawhar"
 
-# shims/ first in every PATH mise builds: `mise exec`, `mise env`, and each mise shim, which runs
-# its tool with mise's tool dirs put ahead of the caller's PATH. omp starts its Python eval kernel
-# through mise's python3 shim, so that kernel found mise's own gh before shims/gh, and on
-# 2026-11-02T00:07Z an eval cell's `gh pr review --approve` ran on the user's login and approved a
-# pull request as him (omp/extensions/session-env.ts, GH_CONFIG_DIR). The user's own shells already
-# put shims/ first, so they see no change.
 [env]
 _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims']
 
 [tools]
-"github:sjawhar/jj" = "0.46.0-sami.20261221-031841"  # keep equal to the sjawhar/jj tag of jj-lib in sjawhar/knives' Cargo.toml (sjawhar/knives#222): knives computes merges with that jj-lib, and since sjawhar/jj#4 the fork's merge results differ from upstream's, so a jj bump here needs that tag moved in knives, a knives release, and the knives pin below moved to it. Upstream 0.46.0 + gitattr filter drivers (jj-vcs/jj#8719, LFS) + #10097 + #10130 + #10159 + #10160 + #10163 + #10164 + #10166 + sparse paths skip-worktree in colocated Git indexes + chunked pack mapping (sjawhar/jj#3: gix-pack maps packs in 8 MiB chunks under a 512 MiB budget, JJ_PACK_MAPPED_LIMIT) + sjawhar/jj#4 (a merge of two commits with more than one merge base keeps what both sides hold; 20261120-120102 silently dropped it, jj-vcs/jj#6369) + sjawhar/jj#5 (`jj git import` of many octopus merges takes under a second again, with #4's merge results unchanged; 20261125-112159 took minutes on the oh-my-pi fork) + sjawhar/jj#7, #8, #9 (new files checked out in one create and across threads, hardened against symlink, Unicode, AccessDenied and Windows-aliasing paths) + sjawhar/jj#13 (serde_json 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650) + sjawhar/jj#14 (a merge of many terms simplifies in time linear in its terms; the store caches the files merges read and writes no empty tree) + sjawhar/jj#15 (`jj git push` shows the git stderr it kept after the first error line, so a pre-push hook's last lines show) + sjawhar/jj#17 (a checkout or merge in a partial clone fetches the objects it lacks from the promisor remote, in batches, instead of stopping) + a build-provenance attestation on each release archive (sjawhar/jj#11) + sjawhar/jj#18 (keyed sami-build dispatches) + sjawhar/jj#19 and #20 (a merge reports which members contribute each side of its conflicts, and reads a conflict's regions in a canonical term order) + INFRA-759's index exact queries and pure git object codec + fix/colocated-worktree-absolute-paths-0.46 (a colocated `jj workspace add` no longer forces relative Git worktree paths, which set extensions.relativeWorktrees and made git 2.47.3 refuse the whole clone; 11 shared clones, 2026-12-17 to 21); #10129 and #10127 dropped. cybermonklabs/legion's CI and worker image pin this fork's releases too (cybermonklabs/legion#8382, .github/ci-tools.yaml) and move in Legion's own pull requests
-"github:sjawhar/knives" = "7.5.2"  # keep equal to the plugin tag in omp/plugins/package.json and the knives marketplace ref in .claude/settings.json: each plugin runs whichever binary this installs
-"github:cybermonklabs/legion" = "legion-v30.26.0"  # the Go `legion` CLI on an agent session's PATH outside a Legion pane (a pane puts its daemon's own <state_dir>/bin/legion first); it shares the Go daemons' registry, ~/.local/state/legion/legions.json, which a TypeScript cli-v* `legion` would rewrite as an object no Go daemon can read. Speaks daemon API contract 364 (`legion version --contracts`), as @sjawhar/pi-legion 27.17.0 in omp/plugins/package.json does (both from cybermonklabs/legion 055ea888): `legion controller start` refuses a daemon or a pi-legion of another contract. Move it with the project daemons' release (daemonImage, or image where an entry sets none, in agent-infra's legion/projects/*.yaml). The owner is cybermonklabs because the release's build attestation names it: as "github:sjawhar/legion", mise refuses the install with no GitHub token ("the attestations mise-versions has for sjawhar/legion were made by cybermonklabs/legion", 2026-12-21)
-# omp daily driver: fork releases built from the sami branch; the wrapper execs this.
-# upgrade.auto_prune=false below keeps replaced versions installed - live sessions still exec
-# them for hub/worker spawns.
-#
-# Cut33 (7f529f01) has the same source tree as Cut32. Knives cut and recorded
-# the release members, then adopted the fast-forward onto Cut32.
-# Linux x64 SHA-256: 50d223de769bedddfa1e59438b37f5de7cf1ab6f7d1c2566f2b353190693ca92
-# Build: https://github.com/cybermonklabs/oh-my-pi/actions/runs/46306330084
-# Rollback: 18.18.6-sami.20261129-184440.
-#
-# Cut32 (7e8843fd) retains Cut28 and adds Cut29 to Cut32. It releases native
-# AbortSignal references and closed edit stores, drops evicted raw SSE records,
-# removes duplicate worker messages and inherited skill lists, and closes
-# finished subagents' MCP tool scopes. A revived /tan restores its grants in
-# the same process. A loader's new tool is offered on the next request.
-# The parked terminal observer row fix is not in this release (#21030).
-# Linux x64 SHA-256: b7c2d1936769e596273fbebe08d5c2b391a09ba29522b9dc39e3affe9fc7ea37
-# Build: https://github.com/cybermonklabs/oh-my-pi/actions/runs/46296804936
-# No packages/mnemopi changes since Cut28. Rollback: 18.18.6-sami.20261128-204313.
-#
-# v18.18.6-sami.20261128-204313 (commit d512ac7f, Cut28) carries what the pin before it,
-# v18.18.6-sami.20261128-194243 (Cut27, dafcc186), lacked: the landing of the fork member
-# legion/INFRA-3530 (cybermonklabs/oh-my-pi#10, dispatch://INFRA-3530) on Cut27. Cut27 is an
-# ancestor of it. From Cut27 to Cut28, 305 files change. What a session does differently:
-# - A long session's memory follows its live context, not its age: a resume under SQL storage reads
-#   the transcript in byte ranges instead of as one string, entries before the latest compaction
-#   keep their large values on disk, and a recovered retry, a compaction stamp or an elide pass
-#   appends a small entry_patch record instead of rewriting the whole session file.
-# - On Linux, bash tool commands and eval kernels, with the processes they start, are preferred
-#   over omp when the kernel's OOM killer picks one process to kill.
-# - The status line and /context count each image as the notice a request sends in its place when
-#   images are blocked or the model cannot read them.
-# INFRA-3530's tester measured Cut28's own linux-x64 archive (every R2 reading PASS, recorded
-# 2026-11-29 09:59Z, dispatch://INFRA-3530/artifact/tester-round18-cut28-pod-runs-tgz): VmRSS
-# medians at 60 s after a resume of 1,056.3 and 1,105.2 MiB, and a growth of 0.025 to 0.066 MiB a
-# model call against the pinned build's 7.34.
-# Cut28's linux-x64 asset (sha256 f0e4be23cafc7261b2bea7d698d2be8e245d9244b5b2574b0facf9c42faa6a0d)
-# gives `omp --version` omp/18.18.6 and `omp --smoke-test` ok, and `gh attestation verify --repo
-# cybermonklabs/oh-my-pi` finds its SLSA provenance from sami-build.yml on release-candidate (run
-# 46187694327); run 46190783186 on sami published it at 2026-11-28 21:18:38Z.
-# packages/mnemopi does not change from Cut27 to Cut28 (`git diff dafcc186 d512ac7f --
-# packages/mnemopi` lists no file), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-#
-# Cut27's own record, which still holds:
-# v18.18.6-sami.20261128-194243 (commit dafcc186, Cut27) carries what the pin before it,
-# v18.18.6-sami.20261127-164628 (Cut18, 95097f22), lacked: Cut19 to Cut27. Cut18 is an ancestor of
-# it, and each release's notes say it carries every commit of the one before. From Cut18 to Cut27,
-# 85 files change, and three changelog lines say what a session does differently:
-# - `omp --restore` no longer keeps every subagent transcript of the session in memory while a
-#   subagent it relaunched still runs (dispatch://INFRA-6479; Cut27, fork member
-#   fix/command-key-retry-worker-eval-and-stop 984b800b). On a copy of the BET-83 lead session
-#   (775 transcripts, 15 subagents relaunched, model calls that never answer), Cut18 held 4.6 GiB of
-#   heap and 5.8 GB RSS while they ran; Cut27's linux-x64 asset holds 0.27 GiB and 1.1 GB
-#   (measured 2026-11-28 near 20:03Z).
-# - Skipped `session_stop` extension hooks run, also while a background handoff generates
-#   (dispatch://INFRA-6452, Cut26, upstream can1357/oh-my-pi#20917).
-# - bash mode names a timed `( … )` that a signal killed as bash does.
-# The rest is restored test coverage (Cut23 to Cut25), test fixes and sami-checks rows.
-# Cut27's linux-x64 asset (sha256 41c1f4376847122a27512cca9f96a97df6678caa8787e518a59ee480dd1030fd)
-# gives `omp --version` omp/18.18.6 and `omp --smoke-test` ok, and `gh attestation verify --repo
-# cybermonklabs/oh-my-pi` finds its SLSA provenance from sami-build.yml on release-candidate (run
-# 46182477605); run 46183304700 on sami published it at 2026-11-28 19:53:30Z.
-# packages/mnemopi does not change from Cut18 to Cut27 (`git diff 95097f22 dafcc186 --
-# packages/mnemopi` lists no file; its control, b40fd3c3 to 34021711, lists 11), so the
-# "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-#
-# Cut18's own record, which still holds:
-# v18.18.6-sami.20261127-164628 (commit 95097f22, Cut18) carries what the pin before it,
-# v18.18.6-sami.20261126-222037 (Cut15, 5a19b165), lacked: Cut16 (e75e8d95), Cut17 (d4db2228) and
-# Cut18's 12 members. Cut15 is an ancestor of it, and each release's notes say it carries every
-# commit of the one before. Two of those fixes are dispatch://INFRA-5923's:
-# - The doubled-prefix repair (33741e4f, in Cut17 through fork member
-#   fix/built-in-provider-discovery-and-restore): a built-in provider redirected to the model
-#   gateway takes its own prefix off the gateway's `anthropic/claude-*` group names and keeps the
-#   bundled catalog row, so `omp models anthropic` lists one row per Claude model, with the
-#   catalog's name and image input. On this box's models.yml, Cut15 listed 45 rows, 24 of them
-#   doubled `anthropic/anthropic/claude-*` selectors; Cut18 lists 24 rows, the same 24 models, none
-#   prefixed, and each of the 21 that had a catalog row at Cut15 keeps that row's name and input
-#   (claude-opus-4-8: "Claude Opus 4.8", text and image) (measured 2026-11-27 near 21:40Z).
-# - The reload fix (6e3b6565, member fix/cut17-report-only-reds): reloading the current session
-#   keeps its model past a retired selector. A resumed session whose saved selector names a provider
-#   that models.yml no longer declares still resumes on that selector's exact retry.fallbackChains
-#   key to the same model, or refuses, and never falls to the default model (the tests of both pass
-#   at 95097f22: dispatch://INFRA-5923/artifact/s6-cut18-confirmation-md).
-# Cut15's discovery fix holds: `omp models anthropic` lists no GPT or Gemini row, and `omp models
-# openai` lists OpenAI rows only, the same 69 selectors as Cut15's (measured 2026-11-27).
-# Cut18's other members: the Mnemopi working-memory trim removes rows by rowid (upstream
-# can1357/oh-my-pi#20808); an interrupted embedding rebuild resumes past a stored embedding with
-# no memory id; the Hindsight outbox sends each tag set's memories in the order they were queued;
-# test fixes (the rsync byte totals, a signal-storm test, the task-children check, the compaction
-# release probe, the zsh completion steps, and four tests and a doc comment Cut17's checks
-# reported); and three sami-checks changes (a summary that could not look ends 2, the clippy row
-# names each unit it did not lint UNKNOWN, the summary names each failure first seen at the cut).
-# Cut16 and Cut17 bring shell fixes (a forked command's redirections and EXIT trap act as bash's
-# do, a cancelled process-tree terminate still sends its hard wave, the rsync --timeout keepalive,
-# a FIFO redirection under gVisor no longer waiting for ever), the prompt-cache cut rule leaving
-# the release, and test fixes; each release's notes list its members.
-# It keeps every fix Cut15 carried: Cut15's own built-in provider discovery and restore (5c7bd962
-# and 328dc97a, landed as 635518b6); both fixes of dispatch://HOME-311 (a memory row with no text
-# id or no text no longer turns memory off at every start: the embedding rebuild skips it with a
-# warning, fork member 941ae277, upstream can1357/oh-my-pi#20613; a /resume or /move while memory
-# is off moves the session with a warning, fork member e89d9e3d); and, through 20261119
-# (b40fd3c3), the classifier-refusal fallback fix (230bc2fa, dispatch://INFRA-4512), the 11-17
-# probe fix (dispatch://INFRA-4027), the 11-10 memory-leak fix (dispatch://INFRA-1876), setup
-# version 3, dispatch://INFRA-3530's session-memory change (Cut12), obash no longer waiting for
-# ever on a subshell that a fatal expansion error ends (Cut13, #301) and the grep -o / rg
-# --null-data anchor fixes (#295).
-# The linux-x64 asset (sha256 bae3accd88df0ee48dceed895c6b909cbd642a808e5b4a8896bf7414c5816ef2) is
-# smoke-tested: `omp --version` gives omp/18.18.6, as every 18.18.6 cut does, and `omp
-# --smoke-test` gives `smoke-test: ok` (measured 2026-11-27). On a private copy of the theorem
-# database with the bad row, Cut14 logged one skip warning for rowid 1374389534721 where 20261119
-# logged "backend startup failed" (measured 2026-11-26).
-# packages/mnemopi changed from Cut15 to Cut18 in Cut18's two Mnemopi members only: `git diff
-# 5a19b165 95097f22 -- packages/mnemopi` lists 4 files (src/core/beam/store.ts, two tests, the
-# CHANGELOG), and the same diff from 5a19b165 to d4db2228 lists none (controls: 34021711 to
-# 5a19b165 lists none, b40fd3c3 to 34021711 lists 11). The store.ts change rewrites queries only
-# (the trim and the rebuild's anti-join find rows by rowid) and holds no schema statement, and
-# schema.ts is unchanged. npm has no package with these fixes (#20808 merged upstream at
-# 2026-11-27 20:40Z, after every published version), so "npm:@oh-my-pi/pi-mnemopi" below stays
-# 18.18.6, the upstream version this fork builds on. That CLI keeps both row bugs until upstream
-# ships #20613 and #20808.
-# Release: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261203-173629
-# Cut32: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261129-184440
-# Cut28: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-204313
-# (Cut27: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261128-194243;
-# Cut18: https://github.com/cybermonklabs/oh-my-pi/releases/tag/v18.18.6-sami.20261127-164628)
-#
-# There is NO macOS split here, and do not add one. The fork's CI builds and smoke-tests a
-# darwin-arm64 asset on a macos-15 runner, but no Mac of Sami's runs it. On 2026-11-10 this file
-# briefly held macOS back on 18.16.0 waiting for someone to run it on Apple Silicon; Sami then said
-# plainly that he does not have a Mac and runs Linux (dispatch://INFRA-1876/ask/6ad5d62f). The hold
-# protected nobody and would have rotted into a permanently stale second pin.
-#
-# Cut18 was an Actions build: run 46036206410 of "Build sami branch" on release-candidate
-# (https://github.com/cybermonklabs/oh-my-pi/actions/runs/46036206410) built and smoke-tested
-# linux-x64 on ubuntu-22.04 and darwin-arm64 on macos-15, and run 46040143934 on sami published it
-# at 2026-11-27 17:15:17Z. Its linux-x64 archive has a build attestation: `gh attestation verify
-# <archive> --owner cybermonklabs` finds one SLSA provenance v1 attestation, from sami-build.yml on
-# release-candidate at 95097f22 (run 46036206410), and answers 404 for a file with none. The
-# release-candidate "sami checks" run 46036206702 failed (rust test listings, the Bazel Rust tests,
-# the platforms report and the summary), as Cut15's run 45903894088 failed.
-# Cut27's report-only "sami checks" run 46182477766 was still queued when this pin moved.
-# v18.18.6-sami.20261210-091943 (commit 089da85e, sami-build run 48513049975 on release-candidate)
-# adds the fallback return of dispatch://INFRA-1824 (fork member 2ba60899): a session that fell
-# back to another model goes back to its requested model at the first turn after that model's
-# cooldown ends, in the same task. It also carries everything up to 20261209-223806.
-# Linux x64 SHA-256: 93b15049fd4d649865e5e1493bbde0e6ebae9c7e564c478894771a334a9c8c9a (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0.
-# Rollback: 18.18.6-sami.20261203-173629.
-# v18.18.6-sami.20261214-001727 (commit 66a67035, sami-build run 49183771162 on release-candidate,
-# published by run 49184750671) adds dispatch://HOME-444: a skill:// read of a name the session has
-# no skill for, or a manage_skill or learn write, no longer removes the skills extensions contribute
-# through resources_discover skillPaths (fork member a727d38e). It also carries every release from
-# 20261211-073317 to 20261213-000545.
-# Linux x64 SHA-256: 97de326c32307d4aea2d8d2c69b032ff777eda38e51bcf072eb8dc856fcbb186 (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0.
-# Rollback: 18.18.6-sami.20261210-091943.
-# v18.18.6-sami.20261215-002434 (commit 60c09c1f, sami-build run 49428470425 on release-candidate,
-# published by run 49431150642) adds two fork members and carries every commit of 20261214-232327:
-# - dispatch://INFRA-3530 (INFRA-3530/edit-resolver-on-release, 6487c381, backport of
-#   can1357/oh-my-pi#22012): a streamed edit call that never ran (a tool_call hook refused it, its
-#   arguments did not parse, an approval was denied) no longer keeps its session, a finished
-#   subagent included, in memory until omp exits.
-# - dispatch://INFRA-5923 (INFRA-5923/served-roster-base): omp lists exactly the models the gateway
-#   serves.
-# Linux x64 SHA-256: d5a1ae420c25d8aad784141684cea8ef11833d7b15cedaa40643c5967707804c (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
-# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi does not change
-# from 66a67035 to 60c09c1f (`git diff --name-only` lists no file; its control, b40fd3c3 to
-# 34021711, lists 11), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-# Rollback: 18.18.6-sami.20261214-001727.
-# v18.18.6-sami.20261215-204018 (commit afe40511, sami-build run 49641859292 on release-candidate,
-# published by run 49644992573) adds four fork members on 20261215-002434:
-# - dispatch://INFRA-9170 (no-cyber-policy-hold, 66511bc3): the cyber_policy tree-wide hold is gone.
-#   An OpenAI cyber_policy refusal skips only its own operation's remaining OpenAI and unknown-family
-#   candidates; the next request, in this session or any other, goes to the model it asks for.
-# - INFRA-9143/catalog-refetch-2h-backport (4af7bca0, backport of can1357/oh-my-pi#21441):
-#   models.yml `discovery:` and extension provider catalogs refetch after 2 hours instead of 24.
-# - INFRA-3530/on-demand-transcript (94ea1906): with display.collapseCompacted false, the terminal
-#   UI writes older transcript history to scrollback in pages and releases each page's components.
-# - INFRA-4192/dispatch-request-id (51e43254): a workflow dispatch's request_id titles its run (CI).
-# Linux x64 SHA-256: 97dff383d2077d6435cf0907c4c75deaeff750cb209dbc7f801d37c5f67d21d3 (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
-# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi/src changes from
-# 60c09c1f to afe40511 only in two doc comments (guard-model.ts, remote-dispatch.ts), and no
-# schema line, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-# Rollback: 18.18.6-sami.20261215-002434.
-# v18.18.6-sami.20261216-034156 (commit 9ae88b95, sami-build run 49711649774 on release-candidate,
-# published by run 49727516146) adds on 20261215-204018:
-# - INFRA-3530/native-thread-caps (3ce99abd): Linux native pools are capped at 64 scheduler and
-#   64 pi-fs-worker threads and 16 Rayon threads (or the CPU count when lower), where each omp
-#   process on this 288-CPU box started about 870-1,180 threads; an explicit TOKIO_WORKER_THREADS
-#   or RAYON_NUM_THREADS still wins.
-# - INFRA-3530/walk-stops-on-timeout (8e27743f): a timed-out or dropped glob, grep, fuzzyFind or
-#   astGrep call stops its native walk and frees what it collected (a runaway walk grew one omp to
-#   80 GiB on 12-15 and another by about 24 GiB an hour on 12-16).
-# - INFRA-5923/served-roster-base (8339cf47): a gateway's own model descriptions survive catalog
-#   corrections, and five cache and wire fixes.
-# - fix/extended-context-shadowed-toggle (56246fcf): /extended-context off names the layer that
-#   keeps the old value.
-# - INFRA-9112/codex-client-version-runtime (1c0cdd0b): the Codex client version is read at runtime.
-# - fix/rate-limit-failover-side-callers-on-afe4 (9db8cb4b): side callers hand a 429 to a usable
-#   next model after one request; INFRA-3530/on-demand-transcript (e09ac694) is a test-only fix.
-# Linux x64 SHA-256: 95c1dacd763c7ed1746c96ec668f45e4354b0f912189f63974eb0b740476adc2 (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
-# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi does not change
-# from afe40511 to 9ae88b95 (`git diff --name-only` lists no file; its control, 60c09c1f to
-# afe40511, lists 5), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-# Rollback: 18.18.6-sami.20261215-204018.
-# v18.18.6-sami.20261218-014014 (commit eceee3e9, sami-build run 50202542423 on release-candidate,
-# published by run 50212498358) is a hotfix on 20261216-034156 with three fork members:
-# - INFRA-9228/sqlite-lock-shim-no-proc-locks (00786973): the SQLite lock shim no longer reads
-#   /proc/locks when a connection takes its first lock on a file; on this box omp main threads were
-#   blocking in D state on the kernel's file-lock rwsem (percpu_rwsem_wait) at load ~937.
-# - INFRA-3530/job-widget-readers (102ead05): a job widget drops the text of sources it no longer reads.
-# - INFRA-9256/test-plugins-dir-isolated (bfa287e1): a bun test process keeps plugin state out of
-#   the developer's ~/.omp/plugins (test code paths only).
-# Linux x64 SHA-256: bd21c8dc5004e47154f6331044e27858eed8d59a32a8a1c15430cae1f012f2c6 (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
-# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi does not change
-# from 9ae88b95 to eceee3e9 (`git diff --name-only` lists no file; its control, 60c09c1f to
-# afe40511, lists 5), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-# Rollback: 18.18.6-sami.20261216-034156.
-# v18.18.6-sami.20261218-062443 (commit 12664cc5, sami-build run 50239383337 on release-candidate,
-# published by run 50334950615) is hotfix 2 on 20261218-014014 with one fork member:
-# - INFRA-9241/roster-wait (3cde59e4): agent:// and history:// reads, messages to a parked agent
-#   and subagent starts no longer wait for a rescan of the whole transcript tree after each subagent
-#   ends (15 minutes to 2 hours in a long session; a rescan of ~2,400 transcripts went from ~60 s
-#   to ~1 s under a 20 ms event-loop stall).
-# Linux x64 SHA-256: 4d6c3905a20ef934774f5f736bb7c7025900a7d1154d1e61d4847ef6a5f5b388 (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
-# bin/omp 3b60c353, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. Neither hotfix
-# changes packages/mnemopi, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-# Rollback: 18.18.6-sami.20261218-014014.
-# v18.18.6-sami.20261218-162745 (commit 10ddcaea, sami-build run 50337553530 attempt 2 on
-# release-candidate, published by run 50352754708) is hotfix 3 on 20261218-062443 with one member:
-# - INFRA-204/responses-cut-call-keeps-length (2691b8ad): when max_output_tokens cuts an OpenAI
-#   Responses turn inside a function call, the turn ends at `length` and the unfinished call is not run.
-# Linux x64 SHA-256: 1f07b38d1e2f94d31717161e97e14bd9755499d6148cc157a0e5f7c25b45e12f (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0;
-# bin/omp 58ae9a91, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It changes only
-# packages/ai, so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
-# Rollback: 18.18.6-sami.20261218-062443.
-# v18.18.6-sami.20261219-064046 (commit e0e4177f, sami-build run 50455440196 on release-candidate)
-# is the next full release, on hotfix 4 (a1537cc7, the same runtime bytes as hotfix 3), with members:
-# - INFRA-5923/discovery-restore-on-member1-sami (7cdd7604, with member 1 812fa3fc).
-# - INFRA-3570/aside-trigger-turn-port-sami (3915694e).
-# - no-cyber-policy-hold (61504e95).
-# - INFRA-9241/roster-wait (8a14c06b).
-# - legion/INFRA-7951 (bb4a7522): local SQLite stores answer through a key or an index.
-# - INFRA-204/responses-unfinished-calls-keep-length (957b2ab3).
-# Linux x64 SHA-256: 15d1d8be6aafdcd2af81809f1675f0697c0bdfa033fb76cfb7ce0cbb9029d665 (equal to
-# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and
-# unattested bytes were refused; installed under the install lock first: bin/omp a82f4539, equal to
-# the asset's, `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok.
-# packages/mnemopi DOES change from 10ddcaea to e0e4177f (11 files, INFRA-7951): the runtime adds a
-# working_memory.content_hash column (filled in the background), a summary link table and indexes.
-# npm has no package with these changes, so "npm:@oh-my-pi/pi-mnemopi" below stays 18.18.6. The old
-# CLI still reads and writes the store (rows it writes without a hash are hashed by the runtime's
-# backfill), but it does not maintain the summary link table when it deletes or invalidates a memory.
-# No script, timer or plugin on this box runs that CLI.
-# Rollback: 18.18.6-sami.20261218-162745.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261219-064046"
-# secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
-# in [tool_alias] and [tools.secrets] below — the alias is what selects the
-# broker asset and gives it its own install dir alongside forward's.
-"github:syncthing/syncthing" = "2.1.7"  # was "latest"; pinned 2026-10-05 after measuring this box exhausting the unauthenticated GitHub API quota (see [settings.github] above) partly from floating resolution checks across this file's several "latest" tools
-# tmux: static build by my fork of tmux/tmux-builds. Its v3.8-fix5776 tag builds
-# upstream's 3.8 tarball with patches/0001-select-layout-E-tiled-child-5776.patch,
-# upstream commit 67d1c4dc (tmux/tmux#5776): 3.8 made select-layout -E (prefix+E)
-# count only pane cells, so it silently does nothing when every sibling is a split
-# cell, and oversizes pane siblings of one until panes land outside the window and
-# draw black (dispatch://INFRA-679). 3.7b and 3.7c hang the server in tty_draw_line
-# when a client narrower than the window draws a pane's border title (tmux/tmux#5664,
-# dispatch://INFRA-169). Back on "github:tmux/tmux-builds", and the patch leaves the
-# fork, once upstream publishes a release that carries 67d1c4dc.
-"github:sjawhar/tmux-builds" = "3.8-fix5776"
-bat = "0.27.0"      # Cat with syntax highlighting
+"github:sjawhar/jj" = "0.48.0-sami.20261222-222557"
+"github:sjawhar/knives" = "7.9.5"
+"github:cybermonklabs/legion" = "legion-v34.1.0"
+"github:sjawhar/oh-my-pi" = { version = "19.9.0-sami.20270101-230347", bump = false }
+"github:syncthing/syncthing" = "2.1.7"
+bat = "0.27.0"
 bun = "1.4.5"
 eza = "0.23.5"
 fd = "10.5.2"
 fzf = "0.75.0"
-gh = "2.106.1"  # was "latest"; 2.98.0 truncated `gh run view --log` at a 64 KiB line
+gh = "2.106.1"
 glow = "3.1.0"
 jq = "1.8.2"
-neovim = "0.12.7"
+"aqua:neovim/neovim" = "0.12.7"
 ripgrep = "16.0.0"
 rust = "1.98.0"
 starship = "1.28.0"
-uv = "0.12.24"
+uv = "0.13.15"
 yq = "4.54.3"
 zoxide = "0.10.0"
 
 "npm:@googleworkspace/cli" = "0.22.5"
 "npm:@openai/codex" = "0.174.0"
-# Vercel CLI: agent boxes read Lyon's Vercel request logs with the host's own CLI
-# login, mounted by agentbox/mounts (AGENTC-61).
 "npm:vercel" = "59.14.0"
-# Chat hub (docs/plans/2026-10-03-chat-hub-design.md): Tuwunel, the mautrix bridges
-# and matrix-mcp, the agents' client (scripts/chathub-mcp), run on oryx only
-# (installers/chathub.sh); the hub listens on loopback.
 "github:matrix-construct/tuwunel" = { version = "1.9.3", asset_pattern = "*-x86_64-v2-linux-gnu-tuwunel.zst", bin = "tuwunel" }
 "github:mautrix/gmessages" = { version = "0.2612.0", asset_pattern = "mautrix-gmessages-amd64", bin = "mautrix-gmessages" }
 "github:mautrix/whatsapp" = { version = "0.2609.0", asset_pattern = "mautrix-whatsapp-amd64", bin = "mautrix-whatsapp" }
 "github:mautrix/signal" = { version = "0.2609.0", asset_pattern = "mautrix-signal-amd64", bin = "mautrix-signal" }
 "github:mautrix/discord" = { version = "0.7.7", asset_pattern = "mautrix-discord-amd64", bin = "mautrix-discord" }
-# mautrix/meta publishes Messenger and Instagram as two binaries of one release;
-# the mautrix-instagram alias in [tool_alias] gives the second its own install.
 "github:mautrix/meta" = { version = "0.2609.0", asset_pattern = "mautrix-meta-amd64", bin = "mautrix-meta" }
 mautrix-instagram = { version = "0.2609.0", asset_pattern = "mautrix-instagram-amd64", bin = "mautrix-instagram" }
 "github:mautrix/linkedin" = { version = "0.2609.0", asset_pattern = "mautrix-linkedin-amd64", bin = "mautrix-linkedin" }
 "pipx:matrix-mcp" = "0.8.1"
-# mautrix-manager signs bridges in to websites (Google, Facebook, Instagram, LinkedIn) in its own
-# window; chathub/login-screen runs it on the hub and shows it in Sami's browser.
 "github:mautrix/manager" = { version = "0.2.1", asset_pattern = "mautrix-manager-linux-x64-*.zip", bin_path = "mautrix-manager-linux-x64", bin = "mautrix-manager" }
-# Browser CLI that the compound-engineering browser skills and agent sessions on a shared Chrome
-# drive. From npm, because the package carries skill-data/ beside the binary, so each pin brings its
-# own `agent-browser skills get core`. Each command runs through the package's Node launcher (about
-# 35 ms), since that launcher does not replace mise's npm shim. 0.45.0 keeps a session's running
-# daemon when a later command gives another --idle-timeout or none (vercel-labs/agent-browser#2288;
-# 0.39.0 replaced it with a daemon on the built-in default), and caps the requests a daemon keeps
-# (#2207). The 20-minute idle timeout is agent-browser/config.json, which installers/agent-browser.sh
-# links, because the built-in default never stops a daemon attached with --cdp or running a headed
-# browser. That installer also downloads Chrome for Testing. Roll back with
-# `agent-browser = "0.39.0"` (aqua), which loses #2288, #2207 and the skill data.
 "npm:agent-browser" = "0.45.0"
 
-# Development
 "npm:basedpyright" = "1.40.2"
-# mnemopi CLI: same package the omp memory backend is built from, so it must track
-# the omp pin above — it reads and rewrites the bank SQLite that runtime wrote.
-# Bump this and "github:sjawhar/oh-my-pi" together. Upstream does not publish this
-# package for every tag: if the exact version is missing from npm, pin the nearest
-# published one after confirming packages/mnemopi is unchanged between the two tags.
 "npm:@oh-my-pi/pi-mnemopi" = "18.18.6"
-actionlint = "1.7.12"  # was "latest"
+actionlint = "1.7.12"
 awscli = { version = "2.36.31", symlink_bins = "true" }
-"pipx:azure-cli" = { version = "2.94.0", uvx = "true" }  # `az`: Theorem's Azure credits (per-user resource groups)
-amazon-ecr-credential-helper = "0.13.0"  # ~/.docker/config.json routes every ECR registry to `ecr-login`; installed since 08-10 but unpinned, so inside a box (no ~/.local/state/mise) the shim had no version and every ECR push failed
-changie = "1.26.0"  # Match Legion CI's changelog renderer
+"pipx:azure-cli" = { version = "2.94.0", uvx = "true" }
+amazon-ecr-credential-helper = "0.13.0"
+changie = "1.26.0"
 cmake = "4.4.5"
-ninja = "1.13.2"  # oh-my-pi's .cargo/config.toml sets CMAKE_GENERATOR=Ninja (audiopus_sys builds Opus via CMake); without a pin the mise shim has no version and `bun check` fails in check:rs
+ninja = "1.13.2"
 depot = "2.103.37"
 go = "1.27.4"
-golangci-lint = "2.15.0"  # Match Legion CI's quality report
-helm = "4.3.3"  # was "latest"
-kubectl = "1.37.3"  # was "latest"
-"github:nats-io/natscli" = "0.5.2"  # `nats`: inspects the Envoy NATS hubs from a shell (stream and account info); the Theorem hub's checks run it from the laptop
-node = "22.23.5"  # HOLD on 22: the next major is Sami's choice of 24 LTS or 26 (LTS since 2026-10-28); 22 reaches end of life 2027-04-30
+golangci-lint = "2.15.0"
+helm = "4.3.3"
+kubectl = "1.37.3"
+"github:nats-io/natscli" = "0.5.2"
+node = "22.23.5"
 opentofu = "1.12.13"
 shellcheck = "0.11.0"
 
-# Secrets management
-"github:str4d/age-plugin-yubikey" = "0.5.0"  # Hardware-backed age identities (YubiKey PIV); 0.5.1 has no linux release assets
-age = "1.3.2"       # Modern file encryption (for sops)
+"github:str4d/age-plugin-yubikey" = "0.5.0"
+age = "1.3.2"
 sops = "3.13.3"
 
-# Observability
-"cargo:cargo-deny" = "0.20.2"  # was "latest"
+"cargo:cargo-deny" = "0.20.2"
 "github:DataDog/pup" = "1.13.0"
 sentry-cli = "3.8.3"
-k9s = "0.60.0"  # was "latest"
+k9s = "0.60.0"
 gitleaks = "8.30.1"
 opam = { version = "2.5.2", asset_pattern = "opam-*-{gnu_arch}-{os}" }
 pulumi = "3.279.0"
 crane = "0.22.1"
 java = "temurin-25"
 zizmor = "1.33.1"
-# Tools that sessions run outside any project that pins them. One pin each, so this machine and
-# Sami's pod image (theorem-labs/sami devpods/) install the same release.
 ruff = "0.17.6"
 shfmt = "3.14.1"
 "go:golang.org/x/tools/cmd/goimports" = "0.53.0"
 "pipx:pytest" = { version = "9.2.0", uvx = "true" }
-# The version the team session image and the Envoy hubs run.
 "github:nats-io/nats-server" = "2.15.4"
 
-# `forward` has one release asset, but its alias supplies the short name used by
-# the installer guard and `mise exec -- forward`.
 [tool_alias]
 forward = "github:sjawhar/forward"
 secrets = "github:sjawhar/forward"
@@ -513,146 +116,32 @@ agent-secrets = "github:sjawhar/legion"
 mautrix-instagram = "github:mautrix/meta"
 
 [tools.forward]
-# 3.8.4 or later: a pane's browser grant needs it under the hardened secretsd (sjawhar/forward#79)
-version = "3.8.6"  # no forward or proto source change; Cargo.lock moves four yanked crates (sjawhar/forward#82)
-# Public releases are verified with GitHub build attestations during installation.
+version = "3.8.14"
 platforms.linux-x64   = { asset_pattern = "forward-x86_64-unknown-linux-musl.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.tar.gz" }
 
-# secretsd from the same forward release (consolidation: one repo,
-# one tag, three artefacts). Native glibc, x86_64 only, deliberately: it
-# depends on mlockall and pidfd behaviour a static musl build would change,
-# and it runs on oryx and the devbox. Its archive ships bin/secrets plus the
-# systemd units, which installers/secretsd.sh reads straight out of this
-# install dir.
 [tools.secrets]
-# Pinned to an exact release, not "latest": the client and daemon share a protocol version that
-# moved in 3.3.0. A bump moves the client at once. The daemon's unit names the pinned release's own
-# directory, so the daemon runs its old release until installers/secretsd.sh runs on that machine
-# (install.sh runs it); that run restarts it when no grant is live, or with
-# SECRETSD_RESTART_WITH_GRANTS=1 after the box is told (a restart drops every live grant). So
-# bump only to a release whose protocol version is the running daemon's - 2026-09-21 a "latest"
-# client rolled to 3.3.1 under a 3.2.3 daemon and every human-tier request from every box failed
-# VersionMismatch.
-# mise needs a GitHub token for the release lookup (the unauthenticated API limit is 60/h and this
-# machine exhausts it) -- [settings.github] credential_command above supplies one (gh-app-token, the
-# same credential git's own GitHub App routing uses).
-# 3.7.0 (2026-10-26) names the store behind every answer and refusal (sjawhar/forward#67). Its
-# wire protocol is still 4, the same as 3.3.1 (`git diff v3.3.1 v3.7.0 -- crates/proto` adds only
-# a client-side accessor), so this client was proven read-only against the running 3.3.1 daemon
-# (`secrets grants`, `secrets get <human key> --no-request`) and the daemon was not restarted; its
-# unit runs installs/secrets/latest, so its next start runs 3.7.0.
-# 3.8.2 (2026-11-07) refuses a REGISTER or UNREGISTER that would displace or remove a session a
-# live process holds, unless the caller is that process or its descendant (sjawhar/forward#77,
-# dispatch://INFRA-1644). Wire protocol is still 4 (`git diff v3.7.0 v3.8.2 -- crates/proto` is
-# empty). The daemon keeps registrations in memory, and the omp extension re-registers the same
-# token when the handshake's instance id changes, so a restart costs each session at most one
-# UNKNOWN_TOKEN answer on its first call.
-# 3.8.3 (2026-11-16) makes `forward browser grant` work from a Legion pane (sjawhar/forward#78):
-# the daemon scopes an AUTHORIZE that carries no token and no terminal to the caller's nearest omp
-# process, and it retries a failed YubiKey attempt until the request's time to live ends, so a grant
-# from a Legion pane needs a 3.8.3 daemon. Wire protocol is still 4 (`git diff v3.8.2 v3.8.3 --
-# crates/proto` changes one doc comment), so this client was proven read-only against the running
-# 3.8.2 daemon (`secrets grants`, `secrets get <human key> --no-request`). The daemon is restarted
-# after the merge, at a time its owner allows.
-# 3.8.4 (2026-11-21) finds the caller's omp process by the name in its /proc/<pid>/stat, not by its
-# exe link, which the daemon cannot read from the hardened unit's own user namespace: under that
-# unit a 3.8.3 daemon refused every pane grant (NO_SCOPE), and 3.8.4 grants a Legion pane browser
-# access (sjawhar/forward#79). Its wire protocol is still 4, the same as 3.8.3 (`git diff v3.8.3
-# v3.8.4 -- crates/proto` is empty), so this client was proven read-only against the running 3.8.3
-# daemon (`secrets grants`, `secrets get <human key> --no-request`). The daemon and `forward serve`
-# are restarted after the merge, at a time no grant is live and no OAuth callback is armed.
-# 3.8.5 (2026-11-23): a 3.8.5 daemon's `secrets grants` lists requests that wait for a touch,
-# receipts not yet redeemed and capability grants beside the secret grants (sjawhar/forward#80), so
-# its `no active grants` means none of the four is live (a restart still drops the session
-# registrations, which it does not list). Wire protocol is still 4 (PROTOCOL_VERSION is 4 at v3.8.4
-# and v3.8.5), so this client was proven read-only against the running 3.8.4 daemon (`secrets
-# grants`, `secrets get <human key> --no-request`). A 3.8.4 daemon lists secret grants only, so the
-# restart onto 3.8.5 is made after the merge only when its journal and its open connections show
-# none of the four live. From 3.8.5 each `forward browser grant` leaves a capability grant for
-# SECRETSD_MAX_GRANT_SECS (12 h by default) after its redeem, and for that long
-# installers/secretsd.sh refuses a restart and stops install.sh; wait it out, or re-run with
-# SECRETSD_RESTART_WITH_GRANTS=1 after the box is told.
-# 3.8.6 (2026-12-20) changes no daemon or client source: Cargo.lock moves four yanked crates
-# (sjawhar/forward#82), and its secretsd.ts plugin (omp/plugins/package.json) already pins v3.8.6.
-# PROTOCOL_VERSION is 4 at v3.8.5 and v3.8.6. The daemon keeps 3.8.5 until installers/secretsd.sh
-# restarts it under the rule above.
-version = "3.8.6"
+version = "3.9.0"
 platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz" }
 
-# The agent-secrets client and host helper (AGENTC-393), from sjawhar/legion's legion-envoy-v*
-# release: its linux agent-secrets tarballs ship bin/agent-secrets and bin/agent-secrets-helper,
-# its darwin ones bin/agent-secrets alone (the helper builds for Linux only), and
-# the alias keeps it apart from the plain "github:sjawhar/legion" CLI entry above (a different
-# tag series and install dir; both measured side by side on mise 2026.8.10). The helper runs
-# this pin from its user unit (only where installers/agent-secrets.sh set it up: devbox/install.sh,
-# or the root install.sh where env.local names a broker), and installers/agent-secrets.sh restarts it
-# on a bump only when no host session is registered. A restart keeps the enrollment and the
-# grants of a live session that the running helper recorded with its key (a session registered
-# with --session-id), and revokes those of every other live session (installers/agent-secrets.sh).
-# The release is mutable, so each asset's sha256 is pinned: a replaced asset fails to install.
-# From legion-envoy-v3.17.1 on the release also carries a build attestation (release-envoy-listener.yaml
-# on main), which mise verifies on install; check it by hand with
-# `gh attestation verify agent-secrets-amd64.tar.gz --repo cybermonklabs/legion --cert-identity
-# https://github.com/cybermonklabs/legion/.github/workflows/release-envoy-listener.yaml@refs/heads/main
-# --source-ref refs/heads/main --deny-self-hosted-runners` (`--repo` alone accepts an attestation
-# from any workflow run in the repository). The owner must be cybermonklabs, not sjawhar: the
-# repository moved and GitHub redirects every READ, so the old name still resolves for the API and
-# for git, but the attestation's own certificate names cybermonklabs. With the old name even
-# `--repo sjawhar/legion` alone fails, and its error ("verifying with issuer sigstore.dev") names
-# neither the owner nor the identity, so it reads as a broken attestation rather than a stale name.
-# Measured 2026-11-11 on legion-envoy-v29.54.0: sjawhar fails, cybermonklabs exits 0.
-# The digests are the ones
-# GitHub recorded at upload; bump them with the version
-# (gh api repos/cybermonklabs/legion/releases/tags/<tag> --jq '.assets[] | .name, .digest').
 [tools.agent-secrets]
-# A role pod can enroll itself as its person with no --service (legion#10952,
-# first in legion-envoy-v40.35.0); v35.99.0 required a service. v40.37.0 is
-# the release of the broker rollout in theorem-labs/agent-infra#14293.
-# It retains the sign-in approve scope added by legion#6279. Box login and the
-# helper protocol are unchanged from v40.30.1; v40.37.0's whoami and machine
-# login-status also succeeded on this host.
-# v40.40.3 changes broker and Dispatch code only: the agent-secrets client's
-# import closure (identity.go, machine.go, login.go, internal/cipherclient,
-# cipher-helper, internal/cipher/helper) is the same as at v40.37.0, so its
-# identity exit codes and machine login-status states do not change.
-# On a later bump, check identity exit codes and machine login-status states;
-# shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
-# treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
-# The previous pin's detailed compatibility notes and four rollback checksums
-# are in this file at 6f1e11a0fd88006d82f154e3824510dab07e288f (v35.99.0).
-# Rollback: legion-envoy-v40.37.0, with its checksums from git history.
-version = "legion-envoy-v40.40.3"
-platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:51660573c51828424de3189982a39acf59e7f0a3e17c05059036748d90bfe900" }
-platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:dd927358a78d29e6a31ed34cdd78ccf9b24076682036cbf8c6e6988a5ff8b83b" }
-platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:e04a0d0cb646e398aee2ad6d8353744146971edd6d139f3a04dddd6e4364f0ab" }
-platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:63cdb900184787389523042af117c343fe78973cae016fa14d82157de07f0cb4" }
+version = "legion-envoy-v55.0.0"
+platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:298fe920ce1f3ce4a18bbcc085681e60b6677a404f0181adbd82db1fcb1828bd" }
+platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:4f0faf1746cbace90648c915e263dd9ecad668dc1755590d64d84551d5c875e2" }
+platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:b38b473f871cdd03aa2d3f0d85d760aefa4fe40344e0903d4f8d6d698282a2de" }
+platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:d0407193064c705257969620ed73601f43f9e5d980efc9073bd457506ad279c2" }
 
-# Gmail triage CLI + TUI (agents use --json; humans get the bubbletea TUI).
 [tools."github:sjawhar/mailbox"]
-version = "2.3.2"
+version = "2.4.0"
 platforms.linux-x64   = { asset_pattern = "mailbox-linux-amd64.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "mailbox-darwin-arm64.tar.gz" }
 
-# ctx, the team memory graph's client (sjawhar/ctx-memory). It runs every command on the server
-# CTX_SERVER names (.bashrc, scripts/agentbox, shims/ctx). Static musl builds, so one archive
-# serves every Linux machine; a bump is the version line alone.
 [tools."github:sjawhar/ctx-memory"]
-version = "0.4.22"
+version = "0.4.26"
 platforms.linux-x64   = { asset_pattern = "ctx-x86_64-unknown-linux-musl.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "ctx-aarch64-unknown-linux-musl.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "ctx-aarch64-apple-darwin.tar.gz" }
 
-# CodeGraph CLI (colbymchenry/codegraph), which the omp `codegraph` tool runs from PATH
-# (@bopstack/pi-codegraph in omp/plugins/package.json; without the CLI every call answers "CodeGraph
-# CLI is unavailable on PATH"). Same version as the Legion worker image's pin in
-# cybermonklabs/legion#5755 (packages/daemon/docker/codegraph/package.json), the change that moves
-# that image from 1.5.0 to this version. Each release archive holds the
-# npm per-platform package (@colbymchenry/codegraph-<platform>): bin/codegraph is a sh wrapper that
-# execs the Node 24 bundled beside it, so it needs no system node. The npm `@colbymchenry/codegraph`
-# package is only a `#!/usr/bin/env node` launcher for that same bundle. Digests are the ones GitHub
-# recorded at upload (`gh release view v<version> -R colbymchenry/codegraph --json assets`); bump
-# them with the version.
 [tools."github:colbymchenry/codegraph"]
 version = "1.6.4"
 platforms.linux-x64   = { asset_pattern = "codegraph-linux-x64.tar.gz", checksum = "sha256:8477f3841cba6ac8c45847d42eb5254f1f2d7fbc3045baf333e1cbe92267022d" }
@@ -660,13 +149,23 @@ platforms.linux-arm64 = { asset_pattern = "codegraph-linux-arm64.tar.gz", checks
 platforms.macos-x64   = { asset_pattern = "codegraph-darwin-x64.tar.gz", checksum = "sha256:f16a56e5df375a1652ed717ce8bd0fb466725e64b52a53dc0070d6e8c281363c" }
 platforms.macos-arm64 = { asset_pattern = "codegraph-darwin-arm64.tar.gz", checksum = "sha256:daa9142732eefed5b6d187aa82a2ca9c4f3ebce10d394fb79cf6c45b367618cc" }
 
-# Device management CLI (osquery/MDM). Each fleetdm/fleet release bundles two
-# binaries — fleet (server) + fleetctl — so asset_pattern selects the fleetctl
-# archive; the release tag is prefixed "fleet-v". The npm "fleetctl" package is
-# only a runtime binary downloader, so the github backend gives a pinned static binary.
 [tools."github:fleetdm/fleet"]
 version = "fleet-v4.94.1"
 platforms.linux-x64   = { asset_pattern = "fleetctl_v4.94.1_linux_amd64.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "fleetctl_v4.94.1_linux_arm64.tar.gz" }
 platforms.macos-x64   = { asset_pattern = "fleetctl_v4.94.1_macos.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "fleetctl_v4.94.1_macos.tar.gz" }
+
+[tools."http:tmux"]
+version = "3.8-fix5776"
+platforms.linux-x64   = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-linux-x86_64.tar.gz", checksum = "sha256:a492115a51bde5f734bc7296b182b472d3369053c1582657aae6c3f335fb3d5d" }
+platforms.linux-arm64 = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-linux-arm64.tar.gz", checksum = "sha256:c392820821566317a814b1389b406f640119f52d85c64c4d3bfee3e9c1c74a6b" }
+platforms.macos-x64   = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-macos-x86_64.tar.gz", checksum = "sha256:56bb27924df10520d7a70edf60bda8fe03e074a754f141e5d892afc1a89fe0c9" }
+platforms.macos-arm64 = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-macos-arm64.tar.gz", checksum = "sha256:eb650e660d50603c43d6a25530b19e286b54104250a228fd1b1755f9d2b9ac37" }
+
+[tools."http:protoc"]
+version = "29.5"
+platforms.linux-x64   = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-linux-x86_64.zip", checksum = "sha256:a3f094363cd205c6f7af0d1b9305cb4c8517043f265cdb188f098cae93e8b217" }
+platforms.linux-arm64 = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-linux-aarch_64.zip", checksum = "sha256:25eb0848ff13a90a0b2d2a3b4a9d2babc7fbfe158f596c00d8c26a21028dd6f5" }
+platforms.macos-x64   = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-osx-x86_64.zip", checksum = "sha256:84f05a23c8d5dfc6cc613881f29417421473ff49cddb4c81ea9fb94864df09fb" }
+platforms.macos-arm64 = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-osx-aarch_64.zip", checksum = "sha256:aa477156c4fe72117a5b81618fe09c12f2ff19cc58a99c85c7b5696abfea66a4" }

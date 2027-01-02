@@ -88,10 +88,17 @@ class ForwardInstallerHarness(unittest.TestCase):
             '''printf 'cloudflared installer\\n' >> "$CALL_LOG"
 if [[ -n "${CLOUDFLARED_FAIL:-}" ]]; then exit "$CLOUDFLARED_FAIL"; fi''',
         )
+        self.relay_omp = self.root / "relay-omp"
+        (self.relay_omp / "bin").mkdir(parents=True)
+        write_executable(
+            self.relay_omp / "bin" / "omp",
+            '''[[ "$*" == "browser-relay install --dir $HOME/.omp/browser-relay/extension" ]] || { echo "unexpected omp arguments: $*" >&2; exit 2; }''',
+        )
         write_executable(
             self.dotfiles / "bin" / "mise",
             '''case "$*" in
-                "which forward"|"which omp"|"activate --shims bash"|"exec github:sjawhar/oh-my-pi -- omp browser-relay install --dir $HOME/.omp/browser-relay/extension"|"install github:sjawhar/ctx-memory@0.3.9") exit 0 ;;
+                "where github:sjawhar/oh-my-pi@"*) echo "$RELAY_OMP_DIR" ;;
+                "which forward"|"activate --shims bash"|"install github:sjawhar/ctx-memory@0.3.9") exit 0 ;;
                 *) echo "unexpected mise arguments: $*" >&2; exit 2 ;;
             esac''',
         )
@@ -272,6 +279,7 @@ printf ' %s\\n' "$PS_PPID"''',
             "PS_PPID": "4242",
             "FORWARD_ORYX_SETTLE_SECONDS": "0",
             "FORWARD_ORYX_WAIT_SECONDS": "2",
+            "RELAY_OMP_DIR": str(self.relay_omp),
         }
         self.config = self.config_home / "forward" / "config.toml"
 
@@ -368,13 +376,25 @@ class ForwardInstaller(ForwardInstallerHarness):
 
     def test_daemon_installs_extension_at_the_flatpak_allowed_path(self) -> None:
         log = self.root / "relay-install-args"
+        extension = self.home / ".omp/browser-relay/extension"
+        write_executable(self.relay_omp / "bin/omp", f'''printf '%s\\n' "$@" > "{log}"
+mkdir -p "{extension}" && rm -f "{extension}/m" && : >"{extension}/m"''')
+        for _ in range(2):  # the second install writes into the extension that the first left read-only to other omps
+            install = self.install("daemon")
+            self.assertEqual(install.returncode, 0, install.stderr)
+            self.assertEqual(log.read_text().splitlines(), ["browser-relay", "install", "--dir", str(extension)])
+            self.assertEqual(extension.stat().st_mode & 0o222, 0)
+
+    def test_daemon_without_omp_installs_the_pinned_release(self) -> None:
+        log = self.root / "mise-installs"
         write_executable(self.dotfiles / "bin/mise", f'''case "$*" in
-            *browser-relay*) printf '%s\\n' "$@" > "{log}" ;;
+            where*) [[ -e "{log}" && "$(<"{log}")" == *oh-my-pi* ]] || exit 1; echo "$RELAY_OMP_DIR" ;;
+            install*) printf '%s\\n' "$*" >> "{log}" ;;
         esac''')
         install = self.install("daemon")
         self.assertEqual(install.returncode, 0, install.stderr)
-        self.assertEqual(log.read_text().splitlines()[-2:],
-                         ["--dir", str(self.home / ".omp/browser-relay/extension")])
+        self.assertRegex(" ".join(line for line in log.read_text().splitlines() if "oh-my-pi" in line),
+                         r"^install github:sjawhar/oh-my-pi@18\.\S+$")
 
     def test_daemon_generates_one_literal_peer_set_and_installs_one_daemon(self) -> None:
         install = self.install("daemon", STUB_HOSTNAME="sami")
@@ -682,7 +702,6 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
     def clear_call_log(self) -> None:
         self.call_log.write_text("", encoding="utf-8")
         self.systemctl_log.unlink(missing_ok=True)
-        # A later run's enrolment must leave its own stdin, not the earlier run's.
         self.enrol_stdin.unlink(missing_ok=True)
 
     def reset_oryx_service_state(self) -> None:
@@ -831,10 +850,6 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
         self.assertEqual(list(self.token_file().parent.glob(".tunnel-oryx-*")), [])
 
     def test_run_after_the_old_units_are_gone_succeeds(self) -> None:
-        # systemd 255 prints nothing and exits 1 when list-unit-files matches no
-        # unit file, by exact name or by glob. forward-daemon@oryx and
-        # forward-tunnel@oryx have no unit file once the first run disabled them,
-        # and a new laptop never had one.
         no_old_unit_files = (
             "--user list-unit-files --no-legend --no-pager "
             "forward-daemon@oryx.service forward-tunnel@oryx.service"
@@ -985,7 +1000,6 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
                 self.assertIn("forward.sh daemon: oryx: start failed:", start.stderr)
                 self.assertIn(foreign, start.stderr)
 
-        # Another pair's loopback address on the same port does not block oryx's.
         self.reset_oryx_service_state()
         other_pair = "LISTEN 0 4096 127.0.0.2:12802 0.0.0.0:* users:((\"ssh\",pid=999,fd=3))"
         not_blocked = self.install("daemon", SS_ALWAYS="1", SS_LINES=other_pair)
@@ -1140,8 +1154,6 @@ def load(name: str) -> dict:
     return tomllib.loads((FORWARD / name).read_text(encoding="utf-8"))
 
 
-# forward's defaults for the ports a config may move. The URL channel (12800) and
-# file preview (12802) are constants, not config keys.
 DEFAULT_PORTS = {"bridge_port": 12801, "relay_port": 12803, "pcsc_port": 12804, "grant_port": 12805, "pulse_port": 12806}
 
 
@@ -1172,7 +1184,6 @@ class CommittedLegacyForwardPairs(unittest.TestCase):
                 self.assertTrue((FORWARD / daemon_name).is_file(), f"{serve_name} has no laptop side {daemon_name}")
                 serve, daemon = load(serve_name), load(daemon_name)
                 if is_tunnel(daemon):
-                    # sshd and ssh open the tunnelled connections from 127.0.0.1 at both ends.
                     self.assertEqual((serve["peer"], daemon["peer"]), ("127.0.0.1", "127.0.0.1"))
                     self.assertEqual(serve["listen"], daemon["listen"])
                 else:

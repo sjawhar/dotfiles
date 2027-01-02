@@ -6,7 +6,6 @@ Its op step, alone or first in a full run, links oryx's mise pin of op into
 loginctl, and a full run calls systemctl only for the dotfiles-follow timer.
 """
 
-# unittest runs setUp, not __init__, before each test, and setUp sets every instance attribute.
 # pyright: reportUninitializedInstanceVariable=false
 
 from __future__ import annotations
@@ -20,11 +19,6 @@ from pathlib import Path
 
 
 DOTFILES = Path(__file__).resolve().parents[2]
-# The checkout files oryx/install.sh reads: itself, the helpers it sources, the mise pin its op step
-# links and the units arm_user_timer links. setUp copies these alone. It copied the whole checkout
-# before, .jj and omp/plugins/node_modules too, which other sessions' jj and Bun write while the
-# test runs; a file they removed between copytree's listing and its copy failed setUp with
-# "No such file or directory" (2026-12-14). A file the installer comes to read goes here.
 INSTALLER_FILES = (
     "oryx/install.sh",
     "oryx/mise-op.toml",
@@ -46,7 +40,6 @@ case "$*" in
 esac
 '''
 
-# sudo and loginctl log their argv, so a call to either shows in a test's call list.
 SUDO = 'echo "sudo $*" >>"$STUB_LOG"\nexec "$@"'
 
 LOGINCTL = 'echo "loginctl $*" >>"$STUB_LOG"'

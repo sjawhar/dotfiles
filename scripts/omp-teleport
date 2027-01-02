@@ -1,24 +1,4 @@
 #!/usr/bin/env bash
-# omp-teleport: copy one closed omp session to another profile, another machine, or both.
-#
-#   omp-teleport [--move] [--from-profile P] [--host H] [--profile P] [--cwd DIR] SESSION
-#
-# A wrapper around `omp session pack`, `omp session unpack` and (with --move) `omp session moved`.
-# The copy carries the transcript, the subagent transcripts, the artifacts and the image blobs.
-# By default the source file does not change, so you get two copies with one session id: do not
-# run both at once, since each registers in Envoy under that id. --move writes a note at the end
-# of the source file saying where the session went; opening that file later starts a new copy
-# with a new id instead of continuing it. Nothing else moves: not the working directory, the
-# Dispatch or knives claims, the Envoy role, or the tmux pane. Spec: dispatch://INFRA-1011.
-#
-# SESSION is a session file path, or an id or id prefix found in the source profile.
-# --from-profile  profile holding the session now (default: the caller's OMP_PROFILE)
-# --host          target machine as ssh names it (default: this machine)
-# --profile       target profile (default: the default profile)
-# --cwd           working directory of the session on the target; must exist there
-#                 (default: the working directory the session has now)
-#
-# Exit status: 0 success, 1 refusal or failure, 2 usage error.
 set -euo pipefail
 trap 'exit 1' ERR
 
@@ -30,16 +10,12 @@ die() {
     echo "omp-teleport: $*" >&2
     exit 1
 }
-# Each omp call gets its profile from OMP_PROFILE alone; an inherited agent dir or legacy profile
-# variable would otherwise point it at another profile's store.
-omp_in() { # omp_in PROFILE ARGS...
+omp_in() {
     local p="$1"
     shift
     env -u PI_CODING_AGENT_DIR -u PI_PROFILE OMP_PROFILE="$p" omp "$@"
 }
-# The sessions root omp uses for a profile, as packages/utils/src/dirs.ts resolves it once the
-# agent-dir override is unset: ~/<PI_CONFIG_DIR or .omp>/agent, or .../profiles/<P>/agent.
-# shellcheck disable=SC2016 # literal on purpose: the same text runs here and on the target
+# shellcheck disable=SC2016
 SESSIONS_ROOT_SH='sessions_root() { local base="$HOME/${PI_CONFIG_DIR:-.omp}"; if [[ -z "$1" ]]; then echo "$base/agent/sessions"; else echo "$base/profiles/$1/agent/sessions"; fi; }'
 eval "$SESSIONS_ROOT_SH"
 norm_profile() {
@@ -48,7 +24,7 @@ norm_profile() {
     [[ -z "$p" || "$p" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || die "invalid profile name: $1"
     echo "$p"
 }
-stamp() { # size and sha256 of a file; fails when either cannot be read
+stamp() {
     local size sum
     size="$(stat -L -c %s -- "$1")" || return 1
     sum="$(sha256sum -- "$1")" || return 1
@@ -82,8 +58,6 @@ done
 src="$(norm_profile "$src")"
 dst="$(norm_profile "$dst")"
 
-# Resolve SESSION to one file in the source profile. A file is <timestamp>_<id>.jsonl, and the
-# timestamp holds no '_', so the id is everything after the first '_'.
 if [[ "$session" == */* || "$session" == *.jsonl ]]; then
     [[ -f "$session" ]] || die "no session file $session"
     file="$session"
@@ -99,14 +73,8 @@ else
     ((${#matches[@]} == 1)) || die "$session matches ${#matches[@]} sessions in profile ${src:-default}; give more of the id or the file path: ${matches[*]}"
     file="${matches[0]}"
 fi
-# omp finds the artifacts directory beside the path it is given, so keep a symlinked transcript's
-# own path (realpath -s); only the store check below resolves links.
 file="$(realpath -s -- "$file")"
 src_root="$(realpath -m -- "${file%/*/*}")"
-# A session to another machine is data leaving this one: no-offbox (beside this script) refuses a
-# transcript or artifacts directory under a `.no-offbox` marker or a pattern of
-# ~/.config/no-offbox/patterns, and the refusal names which. 5fa06c70 (INFRA-702) dropped this
-# check without a word; a copy to another machine is not a box's reach.
 if [[ -n "$host" ]]; then
     offbox="$("$(dirname -- "$(readlink -f -- "$0")")/no-offbox" -- "$file" "${file%.jsonl}" 2>&1)" ||
         die "no-offbox refuses this session leaving the machine; nothing changed: $offbox"
@@ -122,12 +90,10 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-remote() { # run a bash script on the target, read from stdin, so the login shell never parses it
+remote() {
     ssh -o BatchMode=yes "$host" 'bash -s' <<<"$1"
 }
 
-# Refuse a target whose sessions store holds the source file: unpack would rewrite the source.
-# Profiles can share one store through a symlink, and --host can name this machine.
 if [[ -z "$host" ]]; then
     target_root="$(realpath -m -- "$(sessions_root "$dst")")"
     same_machine=1

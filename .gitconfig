@@ -9,13 +9,8 @@
         defaultBranch = main
 [push]
         autoSetupRemote = true
-# Shared boxes have 64 cores, and git grep's default (0) starts one thread per core.
 [grep]
 	threads = 8
-# Paths no repository should ever track, for git and jj alike (jj reads core.excludesFile too).
-# CodeGraph writes .codegraph/.gitignore holding `*` and `!.gitignore`, which leaves that one file
-# visible, so jj's auto-track would snapshot it into the working change. A box sees this file and
-# global.gitignore through its ~/.gitconfig and ~/.dotfiles mounts.
 [core]
 	excludesFile = ~/.dotfiles/global.gitignore
 
@@ -26,13 +21,9 @@
 [credential "https://gist.github.com"]
 	helper = 
 	helper = !gh auth git-credential
-# The commit identity: the default, this machine's own, and the rules by remote URL (theorem-labs
-# as sami@theorem.dev, cybermonklabs and sjawhar as sami@thecybermonk.com). identities.gitconfig
-# holds them, so a pod of Sami's image, whose dotfiles are at another path, includes the same
-# rules. The path starts at ~ because git resolves a relative include path against
-# ~/.gitconfig, the symlink, rather than this file.
 [include]
 	path = ~/.dotfiles/identities.gitconfig
+
 [filter "lfs"]
 	smudge = git-lfs smudge -- %f
 	process = git-lfs filter-process
@@ -45,20 +36,8 @@
 [gh-app "agent"]
 	app-id = 4943528
 	broker-secret = GITHUB_APP_SJAWHAR
-	fallback-secret = GH_PUBLIC_REPO_PAT
+	public-read-repo = sjawhar/dotfiles
 
-# Commit signing, mirroring the jj setup in .jjconfig.toml: same key path, same
-# allowed-signers file, so a commit verifies the same whether jj or plain git
-# made it (agent worktrees, scripts, throwaway clones all use plain git).
-#
-# The key is per-machine but always at the same path, so this needs no
-# machine-local override. A machine without the key fails to commit rather than
-# committing unsigned -- same as jj, and the failure we want, since an unsigned
-# commit under vigilant mode looks like impersonation.
-#
-# Signing reads the key file and never needs the ssh agent: git runs ssh-keygen
-# by name, and shims/ssh-keygen drops SSH_AUTH_SOCK for -Y, so a stuck agent
-# socket cannot hang a signed commit.
 [gpg]
 	format = ssh
 [gpg "ssh"]

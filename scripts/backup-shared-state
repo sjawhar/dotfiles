@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# Copy the devbox's single-copy shared state to the transfer bucket.
-#
-# Why: on 2026-10-25 two things that several streams write were found to exist
-# on one disk only — the grading farm's git repository, whose remote
-# (theorem-labs/bet-grade-farm) does not exist, and the shared compute ledger,
-# which records which VM belongs to which stream. That disk fell to 131 GB free
-# that afternoon and a stray script had already deleted 120 run directories
-# that morning. A timed copy is not version control; it bounds the loss to the
-# interval instead of the life of the box.
-#
-# Each run writes a new timestamped object, so a bad local state cannot
-# overwrite a good remote copy. Prune by age in the bucket, never from here.
 set -uo pipefail
 
 BUCKET="${BACKUP_BUCKET:-gs://autoformalization-transfer/devbox-state}"
@@ -18,11 +6,6 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 TMPDIR="${TMPDIR:-/mnt/nvme/sami/tmp}"
 rc=0
 
-# The bucket is off this machine: no-offbox (beside this script) refuses a source under a
-# `.no-offbox` marker (in it, below it or above it) or a pattern of ~/.config/no-offbox/patterns,
-# and that source is skipped with the reason and counted as a failure. 5fa06c70 (INFRA-702)
-# dropped this check without a word, and an upload to a bucket is data leaving the machine, not
-# a box's reach.
 NO_OFFBOX="$(dirname "$(readlink -f "$0")")/no-offbox"
 may_leave() {
   local why
@@ -61,14 +44,9 @@ copy_repo() {
 }
 
 copy_repo /mnt/nvme/sami/grade-farm grade-farm
-# Since 2026-11-02 the ledger and the VM delete log live in one directory (oss-verify-proofs-internal
-# ops #945); the old paths are symlinks into it.
 copy_file /mnt/nvme/sami/compute-inventory/compute-inventory.csv compute-inventory
 copy_file /mnt/nvme/sami/compute-inventory/vm-delete-log.tsv vm-delete-log
 
-# ~/src/scrum holds the chief of staff's handoffs, the owner brief every stream
-# lead reads, the playbook and the meta-loop record. It is not a git repository
-# and has no remote, so the whole of it is single-copy (found 2026-10-25).
 copy_tree() {
   local dir="$1" name="$2"
   [ -d "$dir" ] || { echo "skip $name: $dir is not a directory"; return 0; }

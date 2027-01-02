@@ -52,7 +52,6 @@ def box(tmp_path: Path) -> dict:
     markers = tmp_path / "markers"
     markers.mkdir()
     calls = tmp_path / "tmux-calls"
-    # Record tmux requests without starting processes; the stream window already exists.
     _executable(shims / "tmux", f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>{calls}\n"
                                 "case \"$1\" in list-windows) echo '@7' ;; "
                                 "split-window) echo 'agents:chief @7 %7' ;; esac\nexit 0\n")
@@ -85,9 +84,6 @@ def entry(box: dict, name: str, **fields: str) -> Path:
     lines.update(fields)
     path.write_text("".join(f"{k}={v}\n" for k, v in lines.items()))
     return path
-
-
-# --- what the key refuses --------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("command, because", [
@@ -163,9 +159,6 @@ def test_live_accepts_the_cap_itself(box: dict) -> None:
     assert f"live {ids[-1]} 0" in done.stdout
 
 
-# --- what it accepts, and what a restart reads -------------------------------------------------
-
-
 def test_restart_runs_the_registry_s_resume_line_and_not_the_caller_s(box: dict) -> None:
     """The one thing the forced command exists for: the resume line is the owner's, from this
     host's registry, whatever the caller says."""
@@ -173,7 +166,6 @@ def test_restart_runs_the_registry_s_resume_line_and_not_the_caller_s(box: dict)
     done = forced(box, f"restart {SESSION}")
     assert done.returncode == 0, done.stderr
     calls = box["calls"].read_text()
-    # tmux is handed one argument, so %q has escaped every space in the resume line.
     assert "--resume" in calls and SESSION in calls, calls
     assert "/srv/work" in calls, calls
     assert f"resume=agentbox new --dir /srv/work -- omp --resume {SESSION}" in done.stdout
@@ -208,7 +200,6 @@ def test_live_accepts_one_id_and_several(box: dict) -> None:
     for command in (f"live {SESSION}", f"live {SESSION} {OTHER}"):
         done = forced(box, command, timeout=180)
         assert done.returncode == 0, done.stderr
-        # Every session here is dead, so the readings are the `live <id> 0` lines and the scan.
         assert f"live {SESSION} 0" in done.stdout, done.stdout
         assert "boxscan ok" in done.stdout
 
@@ -221,9 +212,6 @@ def test_probe_is_accepted_with_no_argument(box: dict) -> None:
     assert done.returncode == 0, done.stderr
     assert "registry_present=yes" in done.stdout
     assert f"===ENTRY {SESSION}.entry" in done.stdout
-
-
-# --- the reading that stops a restart during a box's own relaunch ------------------------------
 
 
 def test_live_prints_a_restarting_reading_for_a_box_mid_relaunch(box: dict) -> None:

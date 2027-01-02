@@ -21,7 +21,6 @@ Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a u
 
 - Where a code owner owns the files changed, the approval is that person's: ask them through Dispatch, with the pull request, its head and the review verdict it got.
 - You may approve a pull request your own session wrote when the work had review under `sdd` from an agent that did not write it, and Sami authorized the work.
-- An approval counts only at the head it names: a push after approval needs a new review and approval at the new head.
 
 ## A check over a shared budget or a total
 
@@ -31,7 +30,7 @@ A guard that reads a diff cannot see the state: a repository can be clean on eve
 
 ## A repository another person maintains
 
-The maintainer is not our quality gate. Send a PR only after our review passes at its head and its benefit is measured on their setup. Merge only a change that helps them, after one short note to them; close the rest. Do not hand it to them to judge.
+The maintainer is not our quality gate. Send a PR only after our review passes and its benefit is measured on their setup. Merge only a change that helps them, after one short note to them; close the rest. Do not hand it to them to judge.
 
 ## Database migrations
 

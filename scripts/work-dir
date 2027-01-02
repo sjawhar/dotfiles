@@ -1,16 +1,4 @@
 #!/bin/bash
-# work-dir NAME: make a working directory that outlives this session's TMPDIR, owned by this
-# session. It creates /mnt/nvme/<user>/tmp/NAME with a file OWNER that holds the full id of the
-# omp session that runs it ($OMP_SESSION_ID, which omp gives each tool process), and prints the
-# path. The OWNER file keeps the directory: devbox/agent-clean, the box's cleanup
-# (devbox/box-cleanup.md), never removes an entry of a tmp root that holds one, and removes an entry
-# without one once nothing in it changed for 2 days, nothing holds it and no repository in it holds
-# work. devbox/session-scratch-reap --tmp only reports, by the older rule of dispatch://INFRA-675.
-#
-# Run again with the same NAME in the same session, it prints the same path. It refuses a NAME
-# that exists with no OWNER or with another session's OWNER: pick another name.
-#
-# WORK_DIR_ROOT overrides the root, so that a test can run against a scratch directory.
 set -euo pipefail
 
 usage() { echo "usage: work-dir NAME   (one path component: letters, digits, . _ -)" >&2; exit 2; }

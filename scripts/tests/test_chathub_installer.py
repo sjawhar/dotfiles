@@ -80,11 +80,6 @@ bridge:
         "@admin:example.com": admin
 """
 
-# Stands in for `mise`: `which yq` finds the real yq, `exec -- mautrix-X -e -c F`
-# writes the bridge's example config, and `-g -c F -r R` writes a registration and
-# fresh tokens the way the bridges do, counting each generation. mautrix-discord
-# predates `-e` and rejects it, like the real 0.7.7 binary; `current` reports the pin.
-# Every call is logged to MISE_LOG.
 MISE_STUB = r"""
 echo "$*" >> "$MISE_LOG"
 case "${1:-}" in
@@ -116,9 +111,6 @@ elif [ "$mode" = generate ]; then
 fi
 """
 
-# Stands in for `curl -fsSL URL -o FILE`: serves the legacy example config only at
-# the pinned tag's URL, and fails like curl -f does for anything else, or for every
-# URL when FAIL_CURL=1.
 CURL_STUB = r"""
 url=""; out=""
 while [ $# -gt 0 ]; do
@@ -136,14 +128,11 @@ else
 fi
 """
 
-# Stands in for `systemctl`, logging each call; `restart` fails when FAIL_RESTART=1.
 SYSTEMCTL_STUB = r"""
 echo "$*" >> "$SYSTEMCTL_LOG"
 if [ "${FAIL_RESTART:-}" = 1 ] && [ "${2:-}" = restart ]; then exit 1; fi
 """
 
-# Stands in for `touch` when the restart marker cannot be made, as on a full disk: it fails
-# for the marker and passes every other path to the real touch at REAL_TOUCH.
 TOUCH_STUB = r"""
 for arg in "$@"; do
     case "$arg" in
@@ -302,7 +291,6 @@ class ChathubInstaller(unittest.TestCase):
         self.assertEqual(c["database"]["uri"], f"file:{self.state}/whatsapp/whatsapp.db?_txlock=immediate")
         self.assertEqual(c["bridge"]["permissions"], {"@sami:chathub": "admin"})
         self.assertFalse(c["encryption"]["allow"])
-        # mautrix-manager logs in through the provisioning API with the hub token.
         self.assertEqual(c["provisioning"]["shared_secret"], "generate")
         self.assertTrue(c["provisioning"]["allow_matrix_auth"])
         self.assertTrue((self.state / "registrations" / "whatsapp.yaml").is_file())
@@ -317,8 +305,6 @@ class ChathubInstaller(unittest.TestCase):
         self.assertEqual(c["appservice"]["database"]["uri"], f"file:{self.state}/discord/discord.db?_txlock=immediate")
         self.assertEqual(c["bridge"]["permissions"], {"@sami:chathub": "admin"})
         self.assertFalse(c["bridge"]["encryption"]["allow"])
-        # DMs carry history like the other bridges, and messages sent while the bridge was
-        # down are fetched when it starts again.
         self.assertEqual(c["bridge"]["backfill"]["forward_limits"]["initial"]["dm"], 50)
         self.assertEqual(c["bridge"]["backfill"]["forward_limits"]["missed"]["dm"], -1)
         self.assertNotIn("database", c)
@@ -342,7 +328,7 @@ class ChathubInstaller(unittest.TestCase):
 
         path = self.state / "registrations" / "doublepuppet.yaml"
         reg = self.yaml(path)
-        self.assertIsNone(reg["url"])  # Tuwunel sends no events to a registration without a url
+        self.assertIsNone(reg["url"])
         self.assertEqual(reg["namespaces"]["users"], [{"regex": "@.*:chathub", "exclusive": False}])
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         secret = {"chathub": f"as_token:{reg['as_token']}"}
@@ -379,7 +365,6 @@ class ChathubInstaller(unittest.TestCase):
         self.assertEqual(self.yaml(self.state / "registrations" / "doublepuppet.yaml")["as_token"], double_puppet)
         generated = self.generate_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(generated.count("mautrix-signal"), 1)
-        # Restarting Tuwunel restarts every bridge; a rerun with no new registration must not.
         self.assertEqual(self.tuwunel_restarts(), 0)
 
     def test_rerun_restores_drift_and_restarts_only_that_bridge(self) -> None:
@@ -437,10 +422,9 @@ class ChathubInstaller(unittest.TestCase):
             list(reg), ["id", "url", "as_token", "hs_token", "sender_localpart", "rate_limited", "namespaces"]
         )
         self.assertEqual(reg["id"], "envoy-relay")
-        self.assertIsNone(reg["url"])  # Tuwunel sends no events to a registration without a url
+        self.assertIsNone(reg["url"])
         self.assertEqual(reg["sender_localpart"], "envoy-relay")
         self.assertIs(reg["rate_limited"], False)
-        # Anchored: Tuwunel matches a namespace unanchored, and this one is Sami alone.
         self.assertEqual(reg["namespaces"], {"users": [{"regex": "^@sami:chathub$", "exclusive": False}]})
         tokens = self.relay_tokens()
         self.assertEqual(stat.S_IMODE(self.relay_reg.stat().st_mode), 0o600)

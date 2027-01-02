@@ -1,108 +1,112 @@
 #!/usr/bin/env bash
-# omp-session-live <session id, id prefix, or transcript path>: print "<pid>\t<how>" for each live
-# omp process on this machine that runs that session, and exit 0 when there is one, 1 when there
-# is none. scripts/agent-session and `agentbox new` ask it before any `omp --resume`, so no
-# resume path (tmux-resurrect-omp, a pane restarter, a move's relauncher, a person) starts a
-# session a second time: on 2026-11-03 a second tmux server's restore resumed 50 live sessions
-# again (00:30Z), and a pane restarter resumed one whose omp was alive because a CHILD of it had
-# been killed (00:37Z).
-#
-# An omp runs a session when its own command line names it (`--resume <id>` or a path ending in
-# `_<id>.jsonl`), when it holds that transcript open FOR WRITING (a new session or one
-# resumed by a prefix), or when it is the omp that the session file of its agent box names (a box
-# started after dispatch://INFRA-1720; the end of this file). omp's helper processes
-# (`__omp_worker_*`) are not sessions. A process inside an agent box is seen by its command line
-# and its box's session file; its descriptors are the box's. OMP_SESSION_LIVE_PROC replaces /proc
-# and AGENTBOX_RUN_BASE the boxes' run directory for the tests.
-#
-# Only a writer runs a transcript. omp's session writer holds its file O_WRONLY|O_APPEND for its
-# life (flags 02102001 in /proc/<pid>/fdinfo/<fd> on every writer here), while an omp opens
-# ANOTHER session's transcript read-only whenever a tool reads it. At 2026-11-03 05:59:13Z omp
-# 2559955, which runs 01a170df, held 01a170e0's transcript read-only, and omp-dup-watch, which
-# used the descriptor alone, reported 01a170e0 as run by two omps. A read-only descriptor here
-# would refuse a legitimate resume, so the access mode is read too.
-#
-# A transcript path names one file, not every file of its session. So an omp runs a path when it
-# holds that same file open (device and inode) or its command line names that same real path (a
-# relative one read from that omp's directory). One that names the session by id alone runs the
-# transcript of it that it holds; for a boxed omp the box is asked (`docker exec`), since the
-# host cannot read its descriptors. When it holds none that can be seen (a transcript not opened
-# yet, a box that does not answer), it may run this one, and it counts.
-#
-# A transcript path names one file, not every file of its session, and a path on a command line
-# counts for a bare id when its file name ends `_<id>.jsonl` -- wherever that file is. It used to
-# have to sit in a folder named `sessions`, which made every session started with a
-# `--session-dir` (or PI_CODING_AGENT_SESSION_DIR) of another name invisible: on 2026-11-04 at
-# 20:00Z, of 103 ids that agent boxes' own `ps` named on sami-devbox, this script called 2 dead --
-# 01a1a682-6912 and -6922, both resumed from `.../RefreezeAM17/session/<stamp>_<id>.jsonl`, both
-# working. Every resume path asks this script first, so their duplicate refusal was off too, and
-# twins were started.
-#
-# --wait SECONDS: ask again every 2 s until no omp runs the session or SECONDS pass. A relaunch
-# that follows a hang-up (a move, a restart, `respawn-pane -k`) starts while the old omp is still
-# tearing down, and must not be refused for it.
 set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0
 if [[ "${1:-}" == --wait ]]; then wait_for="${2:-0}"; shift 2; fi
 target="${1:-}"
 [[ -n "$target" ]] || { echo "usage: omp-session-live [--wait SECONDS] <session id | id prefix | transcript path>" >&2; exit 2; }
-# Inside an agent box this script can see only the box's own processes, so "no omp runs that
-# session" is a thing it cannot know, and saying it would be a failed read wearing the shape of
-# a clean answer. Exit 3, distinct from 1, and say what to run instead. At 13:47Z on 2026-11-05
-# a fleet broadcast gated on this script, run from a box, judged all 99 registered sessions dead
-# and sent nothing while reporting "delivered to 0 live sessions"; the same loop on the host
-# reached 71. OMP_SESSION_LIVE_PROC means a caller supplies its own /proc (the tests), which is
-# an answer about that tree and not about the host, so the guard stands aside for it.
 if [[ -z "${OMP_SESSION_LIVE_PROC:-}" && -e /.dockerenv ]]; then
     echo "omp-session-live: this is an agent box (/.dockerenv), which sees only its own processes, so whether an omp on the host runs $target cannot be answered here. Ask the host: ssh ${AGENTBOX_HOST:-<host>} omp-session-live $target" >&2
     exit 3
 fi
 if (( wait_for > 0 )); then
     deadline=$((SECONDS + wait_for))
-    while out="$("$0" "$target")"; do
-        (( SECONDS < deadline )) || { printf '%s\n' "$out"; exit 0; }
+    while :; do
+        if out="$("$0" "$target")"; then
+            (( SECONDS < deadline )) || { printf '%s\n' "$out"; exit 0; }
+        else
+            exit "$?"
+        fi
         sleep 2
     done
-    exit 1
 fi
 uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 file="" inode=""
-if [[ "$target" =~ _(${uuid})\.jsonl$ ]]; then
-    want="${BASH_REMATCH[1]}"
-    file="$(realpath -m -- "$target")"
+list=false limited=false
+declare -A listed=() held_ids=() wanted=()
+want_id() { ! "$limited" || [[ -v "wanted[$1]" ]]; }
+list_id() {
+    want_id "$1" || return 0
+    [[ ! -v "listed[$1]" ]] || return 0
+    listed[$1]=1
+    printf '%s\n' "$1"
+}
+if [[ "$target" == --list ]]; then
+    want=""
+    list=true
+    if [[ "${2:-}" == --stdin ]]; then
+        limited=true
+        count=0
+        while IFS= read -r id; do
+            if [[ ! "$id" =~ ^$uuid$ ]]; then echo "omp-session-live: invalid session ID on stdin" >&2; exit 2; fi
+            wanted[$id]=1
+            count=$((count + 1))
+        done
+        (( count )) || exit 0
+    fi
+elif [[ "$target" == *.jsonl ]]; then
+    want=""
+    if [[ "$target" =~ _(${uuid})\.jsonl$ ]]; then want="${BASH_REMATCH[1]}"; fi
+    if ! file="$(realpath -m -- "$target")"; then
+        printf 'omp-session-live: cannot resolve transcript path %s\n' "$target" >&2
+        exit 3
+    fi
     inode="$(stat -L -c %d:%i -- "$target" 2>/dev/null)"
-elif [[ "$target" =~ ^[0-9a-f][0-9a-f-]{7,35}$ ]]; then
-    want="$target"
+elif [[ "${target,,}" =~ ^[0-9a-f][0-9a-f-]{0,35}$ ]]; then
+    want="${target,,}"
 else
     exit 1
+fi
+lease_key="$want"
+if [[ -n "$file" ]]; then
+    stem='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z_([^./\]+)(\.[^/\]*)?$'
+    IFS=/ read -r -a parts <<<"$(realpath -m -s -- "$target")"
+    for part in "${parts[@]}"; do
+        [[ "$part" =~ $stem ]] || continue
+        id="${BASH_REMATCH[1]}"
+        if [[ "$id" =~ ^$uuid$ ]]; then lease_key="$id"; fi
+        break
+    done
 fi
 found=1
 pids=()
 declare -A printed=()
+declare -A reason_by_pid=()
 for d in "$P"/[0-9]*; do
     c=""; read -r c 2>/dev/null <"$d/comm" || continue
     [[ "$c" == omp ]] && pids+=("${d##*/}")
 done
-# writer FD: true when the descriptor $P/<pid>/fd/<n> is open for writing: the access mode of the
-# octal `flags:` of its fdinfo is O_WRONLY (1) or O_RDWR (2), never O_RDONLY (0). A descriptor
-# closed between the find and this read has no fdinfo, and counts as no writer.
 writer() {
     local flags
     flags="$(awk '/^flags:/ { print $2 }' "${1/\/fd\//\/fdinfo\/}" 2>/dev/null)"
     [[ "$flags" =~ ^[0-7]+$ ]] && (( (8#$flags & 3) != 0 ))
 }
 
-# Who holds the transcript open, for every omp at once: one `find`, not one per process. For a
-# path, which file each holds, by device and inode (one `stat`): the file itself, or another
-# transcript of the session (`other`).
 declare -A holds=() other=()
-if (( ${#pids[@]} )); then
+if (( ${#pids[@]} )) && [[ -n "$file" && -z "$want" ]]; then
+    if [[ -n "$inode" ]]; then
+        fds=(); for pid in "${pids[@]}"; do fds+=("$P/$pid/fd"); done
+        while IFS= read -r -d '' l; do
+            writer "$l" || continue
+            l="${l#"$P"/}"
+            holds[${l%%/*}]="$file"
+        done < <(find -L "${fds[@]}" -mindepth 1 -maxdepth 1 -samefile "$file" -print0 2>/dev/null || true)
+    fi
+elif (( ${#pids[@]} )); then
     fds=(); for pid in "${pids[@]}"; do fds+=("$P/$pid/fd"); done
     pattern="*_${want}*.jsonl"; [[ -n "$file" ]] && pattern="*_${want}.jsonl"
     links=()
     while IFS=$'\t' read -r l t; do
-        [[ "$t" =~ _(${uuid})\.jsonl$ && "${BASH_REMATCH[1]}" == "$want"* ]] && writer "$l" || continue
+        [[ "$t" =~ _(${uuid})\.jsonl$ && "${BASH_REMATCH[1]}" == "$want"* ]] || continue
+        id="${BASH_REMATCH[1]}"
+        want_id "$id" || continue
+        writer "$l" || continue
+        if "$list"; then
+            l="${l#"$P"/}"
+            pid="${l%%/*}"
+            held_ids[$pid]="${held_ids[$pid]:-} $id"
+            continue
+        fi
         if [[ -n "$file" ]]; then links+=("$l")
         else l="${l#"$P"/}"; holds[${l%%/*}]="$t"; fi
     done < <(find "${fds[@]}" -maxdepth 1 -type l -lname "$pattern" -printf '%p\t%l\n' 2>/dev/null || true)
@@ -113,66 +117,472 @@ if (( ${#pids[@]} )); then
         done < <(stat -L -c $'%d:%i\t%n' -- "${links[@]}" 2>/dev/null || true)
     fi
 fi
-# box_holds PID: device:inode of each transcript of the session that the boxed omp PID holds, one
-# per line, read in its box: the container from its cgroup, its pid there from NSpid. Nothing
-# when PID is in no box or the box does not answer.
+process_start() {
+    local line
+    { line="$(<"$P/$1/stat")"; } 2>/dev/null || return 1
+    local -a fields
+    read -r -a fields <<<"${line##*) }"
+    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] && printf '%s\n' "${fields[19]}"
+}
+process_gone() {
+    local now
+    [[ ! -d "$P/$1" ]] && return 0
+    if [[ -n "$2" ]] && now="$(process_start "$1")" && [[ "$now" != "$2" ]]; then return 0; fi
+    [[ ! -d "$P/$1" ]]
+}
+
+retry_timeout() {
+    local load=0 cpus
+    { read -r load _ <"$P/loadavg"; } 2>/dev/null || load=0
+    cpus="$(nproc)" || cpus=1
+    LC_ALL=C awk -v avg="$load" -v cpus="$cpus" 'BEGIN {
+        seconds = 10 * avg / cpus
+        printf "%d\n", (seconds < 10 ? 10 : seconds > 50 ? 50 : seconds)
+    }' || printf '10\n'
+}
+
+sql_dsn="${OMP_SESSION_SQL_DSN_FILE:-}"
+if [[ -z "$sql_dsn" && -z "${AGENTBOX_BOX:-}" && ! -e /.dockerenv ]]; then
+    runtime_dir="${XDG_RUNTIME_DIR:-}"
+    if [[ -z "$runtime_dir" ]]; then
+        login_home="$(getent passwd "$UID" 2>/dev/null | cut -d: -f6)"
+        if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
+    fi
+    sql_dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
+fi
+sql_unknown=""
+if [[ -n "$sql_dsn" && ! -e "$sql_dsn" ]]; then
+    up="$sql_dsn"
+    while :; do
+        if [[ -L "$up" ]]; then
+            sql_unknown="whether it exists cannot be told, since $up is a symbolic link this user cannot follow"
+            break
+        fi
+        next="$(dirname -- "$up")"
+        [[ "$next" != "$up" ]] || break
+        up="$next"
+        if [[ -e "$up" ]]; then
+            if [[ -d "$up" && ! -x "$up" ]]; then
+                sql_unknown="whether it exists cannot be told, since this user may not search $up"
+            fi
+            break
+        fi
+    done
+    [[ -n "$sql_unknown" ]] || sql_dsn=""
+elif [[ -n "$sql_dsn" ]] && ! [[ -f "$sql_dsn" && -s "$sql_dsn" ]]; then
+    sql_dsn=""
+fi
+lease_rows=() lease_error="" pg_env=() pg_why=""
+pct_decode() {
+    local s
+    [[ "$1" =~ ^([^%]|%[0-9A-Fa-f]{2})*$ && "$1" != *%00* ]] || return 1
+    s="${1//\\/\\\\}"
+    printf -v "$2" '%b' "${s//%/\\x}"
+}
+pg_env_of() {
+    local re='^postgres(ql)?://([^:@/?#]+)(:([^@/?#]*))?@([^:@/?#]+)(:([0-9]+))?/([^/?#]+)(\?([^#]*))?$'
+    local user password="" database host port query pair key value var pairs=() raw=()
+    pg_env=() pg_why=""
+    if [[ ! "$1" =~ $re ]]; then
+        pg_why="it is not a postgres:// URL with a user, a host and a database"
+        return 1
+    fi
+    raw=("${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[8]}")
+    host="${BASH_REMATCH[5]}" port="${BASH_REMATCH[7]}" query="${BASH_REMATCH[10]}"
+    if ! { pct_decode "${raw[0]}" user && pct_decode "${raw[1]}" password && pct_decode "${raw[2]}" database; }; then
+        pg_why="it holds a malformed %-escape"
+        return 1
+    fi
+    pg_env=(PGUSER="$user" PGHOST="$host" PGDATABASE="$database")
+    [[ -z "$port" ]] || pg_env+=(PGPORT="$port")
+    [[ -z "$password" ]] || pg_env+=(PGPASSWORD="$password")
+    [[ -z "$query" ]] || IFS='&' read -r -a pairs <<<"$query"
+    for pair in ${pairs[@]+"${pairs[@]}"}; do
+        if ! { [[ "$pair" == *=* ]] && pct_decode "${pair%%=*}" key && pct_decode "${pair#*=}" value; }; then
+            pg_why="its parameter ${pair%%=*} is malformed"
+            return 1
+        fi
+        case "$key" in
+            sslmode) var=PGSSLMODE ;;
+            application_name) var=PGAPPNAME ;;
+            options) var=PGOPTIONS ;;
+            target_session_attrs) var=PGTARGETSESSIONATTRS ;;
+            sslrootcert) var=PGSSLROOTCERT ;;
+            sslcert) var=PGSSLCERT ;;
+            sslkey) var=PGSSLKEY ;;
+            password) var=PGPASSWORD ;;
+            passfile) var=PGPASSFILE ;;
+            channel_binding) var=PGCHANNELBINDING ;;
+            gssencmode) var=PGGSSENCMODE ;;
+            *) pg_why="its parameter $key has no libpq environment variable"; return 1 ;;
+        esac
+        pg_env+=("$var=$value")
+    done
+}
+read_leases() {
+    local seconds dsn="" out="" err="" errf rc=0 line sid host pid beat now ended=false why="" bad=""
+    local row_re=$'^L\t('"$uuid"$')\t([A-Za-z0-9._?-]+)\t(-?[0-9]+)\t(-?[0-9]+)\t([0-9]{1,18})$'
+    lease_rows=()
+    seconds="$(retry_timeout)"
+    if [[ -n "$sql_unknown" ]]; then
+        why="$sql_unknown"
+    elif ! { dsn="$(<"$sql_dsn")"; } 2>/dev/null || [[ -z "$dsn" ]]; then
+        why="the file cannot be read"
+    elif ! pg_env_of "$dsn"; then
+        why="its connection string cannot be passed outside psql's command line: $pg_why"
+    elif ! errf="$(mktemp -t omp-session-live.XXXXXX)"; then
+        why="no file could be made for psql's errors"
+    else
+        out="$(
+            unset "${!PG@}" "${!PSQL@}"
+            for line in "${pg_env[@]}"; do export "${line?}"; done
+            export LC_ALL=C PGCONNECT_TIMEOUT="$seconds"
+            exec timeout "$seconds" psql -XqAt -F $'\t' -v ON_ERROR_STOP=1 -v key="$1" -f - 2>"$errf" <<'SQL'
+BEGIN READ ONLY;
+SET LOCAL search_path = pg_catalog, pg_temp;
+SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';
+SET LOCAL standard_conforming_strings = on;
+SET LOCAL row_security = off;
+SELECT 'L', session_id, regexp_replace(host, '[^A-Za-z0-9._-]', '?', 'g'), pid, heartbeat_at,
+       (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+  FROM public.omp_session_leases
+ WHERE starts_with(session_id, :'key')
+   AND session_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+ ORDER BY session_id;
+SELECT 'E';
+COMMIT;
+SQL
+)" || rc=$?
+        { err="$(<"$errf")"; } 2>/dev/null
+        rm -f -- "$errf"
+        if [[ -n "$out" ]]; then
+            while IFS= read -r line; do
+                if "$ended"; then
+                    bad="psql printed a line after its end line: ${line//[^[:print:]]/?}"
+                    break
+                fi
+                if [[ "$line" == E ]]; then
+                    ended=true
+                    continue
+                fi
+                if [[ ! "$line" =~ $row_re ]]; then
+                    bad="psql printed a line this cannot read: ${line//[^[:print:]]/?}"
+                    break
+                fi
+                sid="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" pid="${BASH_REMATCH[3]}"
+                beat="${BASH_REMATCH[4]}" now="${BASH_REMATCH[5]}"
+                [[ "${beat#-}" =~ ^[0-9]{1,18}$ ]] || continue
+                (( beat >= now - 30000 && beat <= now + 30000 )) || continue
+                lease_rows+=("$sid"$'\t'"$host"$'\t'"$pid"$'\t'"$((now - beat))")
+            done <<<"$out"
+        fi
+        line="${err%%$'\n'*}"
+        line="${line//[^[:print:]]/?}"
+        if (( rc == 124 )); then why="psql did not answer within $seconds s"
+        elif (( rc )); then why="psql exited $rc${line:+: ${line:0:300}}"
+        elif [[ -n "$bad" ]]; then why="${bad:0:400}"
+        elif ! "$ended"; then why="psql printed no end line, so its answer may be cut short"
+        fi
+    fi
+    [[ -n "$why" ]] || return 0
+    lease_rows=()
+    lease_error="cannot read the SQL session leases of the database $sql_dsn names: $why. An omp on SQL storage started without its session id on its command line is seen by its lease alone, so a session that no process shows live here is not called dead. On the host: systemctl --user status cloud-sql-proxy-agents-postgres.service"
+    return 1
+}
+session_omp() {
+    local c="" args=()
+    { read -r c <"$P/$1/comm"; } 2>/dev/null && [[ "$c" == omp ]] || return 1
+    mapfile -d '' -t args 2>/dev/null <"$P/$1/cmdline" || return 1
+    case " ${args[*]} " in *__omp_worker*) return 1 ;; esac
+}
+host_name=""
+{ read -r host_name <"$P/sys/kernel/hostname"; } 2>/dev/null
+lease_holder() {
+    local cid cg p match=""
+    [[ "$2" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    if [[ -n "$host_name" && "$1" == "$host_name" ]]; then
+        session_omp "$2" || return 1
+        printf '%s\n' "$2"
+        return 0
+    fi
+    [[ "$1" =~ ^agentbox-[0-9a-f]+$ ]] || return 1
+    cid="$(timeout 10 docker inspect -f '{{.Id}}' "$1" 2>/dev/null)" && [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || return 1
+    for p in ${pids[@]+"${pids[@]}"}; do
+        cg=""
+        { cg="$(<"$P/$p/cgroup")"; } 2>/dev/null
+        [[ "$cg" == *"docker-$cid.scope"* && "$(box_pid "$p")" == "$2" ]] || continue
+        [[ -z "$match" ]] || return 1
+        match="$p"
+    done
+    [[ -n "$match" ]] && session_omp "$match" && printf '%s\n' "$match"
+}
+
+box_descriptors() {
+    local cid="$1" ns="$2" seconds="$3"
+    # shellcheck disable=SC2016
+    timeout "$seconds" docker exec "$cid" sh -c '
+        base=/proc/'"$ns"'
+        want="'"$want"'" list='"$list"' strict=false
+        if "$list" || [ -z "$want" ]; then
+            strict=true
+            [ -r "$base/fd" ] && [ -x "$base/fd" ] || exit 1
+        fi
+        for fd in /proc/'"$ns"'/fd/*; do
+            if ! target=$(readlink "$fd"); then
+                if "$strict" && [ -L "$fd" ]; then exit 1; fi
+                continue
+            fi
+            if "$list" || [ -n "$want" ]; then
+                case "$target" in (*_"$want"*.jsonl) ;; (*) continue;; esac
+            fi
+            flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
+            case "$flags" in
+                ""|*[!0-7]*) if "$strict" && [ -L "$fd" ]; then exit 1; fi; continue ;;
+            esac
+            [ $(( 0$flags & 3 )) -ne 0 ] || continue
+            if "$list"; then
+                printf "%s\n" "$target"
+            elif ! stat -L -c %d:%i "$fd" && [ -z "$want" ] && [ -L "$fd" ]; then
+                exit 1
+            fi
+        done' 2>/dev/null
+}
+box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
+
+# shellcheck disable=SC2016
+host_reader='
+want=$1 list=$2
+shift 2
+n=$# readable=0
+for base do
+    if [ -r "$base/fd" ] && [ -x "$base/fd" ]; then
+        printf "R\t%s\n" "${base##*/}"
+        set -- "$@" "$base/fd"
+        readable=$((readable + 1))
+    fi
+done
+shift "$n"
+if [ "$readable" -eq 0 ]; then echo E; exit 0; fi
+tab=$(printf "\t") nl=$(printf "\nx")
+nl=${nl%x}
+pattern="*_${want}*.jsonl"
+if [ -z "$want" ] && [ "$list" = false ]; then pattern="*"; fi
+{ find "$@" -maxdepth 1 -type l -lname "$pattern" -printf "%p\n" 2>/dev/null; printf "!%s\n" "$?"; } |
+while IFS= read -r fd; do
+    case $fd in "!0") echo E; continue ;; "!"*) exit 3 ;; esac
+    base=${fd%/fd/*}
+    pid=${base##*/}
+    flags=$(awk "/^flags:/ { print \$2 }" "$base/fdinfo/${fd##*/}" 2>/dev/null)
+    case $flags in
+        ""|*[!0-7]*) if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi; continue ;;
+    esac
+    [ $(( 0$flags & 3 )) -ne 0 ] || continue
+    if [ "$list" = true ]; then
+        if ! x=$(readlink "$fd"); then
+            if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
+            continue
+        fi
+        case $x in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
+    elif ! x=$(stat -L -c %d:%i "$fd" 2>/dev/null); then
+        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
+        continue
+    fi
+    printf "W\t%s\t%s\n" "$pid" "$x"
+done'
+declare -A host_read=() host_seen=()
+host_descriptors() {
+    local seconds="$1" out rc=0 kind pid x
+    local -A unsure=()
+    shift
+    out="$(timeout "$seconds" sudo -n sh -c "$host_reader" sh "$want" "$list" "$@" 2>/dev/null)" || rc=$?
+    (( rc != 124 )) && [[ "$out" == E || "$out" == *$'\n'E ]] || return "$(( rc ? rc : 1 ))"
+    while IFS=$'\t' read -r kind pid x; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        case "$kind" in
+            R) host_read[$pid]=1 ;;
+            W) host_seen[$pid]+="$x"$'\n' ;;
+            U) unsure[$pid]=1 ;;
+        esac
+    done <<<"$out"
+    for pid in "${!unsure[@]}"; do unset "host_read[$pid]"; done
+}
+
 box_holds() {
     local cg="" ns cid
     { cg="$(<"$P/$1/cgroup")"; } 2>/dev/null
     [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]] || return 0
     cid="${BASH_REMATCH[1]}"
-    ns="$(awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null)"
+    if host_descriptors 10 "$P/$1" && [[ -n "${host_read[$1]:-}" ]]; then
+        printf '%s' "${host_seen[$1]:-}"
+        return 0
+    fi
+    ns="$(box_pid "$1")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 0
-    # The box's own fdinfo, the same rule: a descriptor the box holds read-only runs nothing.
-    timeout 10 docker exec "$cid" sh -c '
-        for fd in $(find "/proc/'"$ns"'/fd" -maxdepth 1 -type l -lname "*_'"$want"'.jsonl" 2>/dev/null); do
-            flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
-            [ -n "$flags" ] && [ $(( 0$flags & 3 )) -ne 0 ] && stat -L -c %d:%i "$fd"
-        done' 2>/dev/null
+    box_descriptors "$cid" "$ns" 10
 }
+
+read_box_descriptors() {
+    local pid="$1" cid="${boxed_cids[$1]}" start="${starts[$1]}" ns="${boxed_pids[$1]}" rc name
+    box_descriptor_values="" box_read_error=""
+    process_gone "$pid" "$start" && return 1
+    if [[ -n "${host_read[$pid]:-}" ]]; then
+        box_descriptor_values="${host_seen[$pid]:-}"
+        return 0
+    fi
+    if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+        ns="$(box_pid "$pid")"
+        process_gone "$pid" "$start" && return 1
+        if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+            printf -v box_read_error 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)' "$cid" "$pid"
+            return 3
+        fi
+        boxed_pids[$pid]="$ns"
+    fi
+    if box_descriptor_values="$(box_descriptors "$cid" "$ns" 10)"; then
+        :
+    else
+        process_gone "$pid" "$start" && return 1
+        if box_descriptor_values="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
+            :
+        else
+            rc=$?
+            process_gone "$pid" "$start" && return 1
+            name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
+            process_gone "$pid" "$start" && return 1
+            name="${name#/}"
+            [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
+            printf -v box_read_error 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and docker exec failed twice (last exit %s).' \
+                "${name:+$name / }$cid" "$pid" "$rc"
+            return 3
+        fi
+    fi
+    process_gone "$pid" "$start" && return 1
+    return 0
+}
+if "$list" && [[ -n "$sql_dsn" ]]; then
+    if read_leases ""; then
+        for row in ${lease_rows[@]+"${lease_rows[@]}"}; do list_id "${row%%$'\t'*}"; done
+        if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
+    fi
+fi
+declare -A boxed_cids=() boxed_pids=() starts=() unread_boxes=()
+if "$list" || [[ -n "$file" && -z "$want" && -n "$inode" ]]; then
+    unread=()
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        [[ "$pid" == "$$" ]] && continue
+        start="$(process_start "$pid")"
+        cg=""
+        { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
+        if [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]]; then
+            boxed_cids[$pid]="${BASH_REMATCH[1]}" starts[$pid]="$start"
+            boxed_pids[$pid]="$(box_pid "$pid")"
+            [[ -n "${held_ids[$pid]:-}${holds[$pid]:-}" ]] || unread+=("$P/$pid")
+        fi
+    done
+    if (( ${#unread[@]} )); then
+        host_descriptors 10 "${unread[@]}" || if (( $? == 124 || $? == 3 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
+    fi
+fi
+
+matches_renamed_resume_arg() {
+    local pid="$1" prev="$2" arg="$3" cwd
+    case "$arg" in
+        --resume=*|-r=*|--session=*|--restore=*|--session-id=*) arg="${arg#*=}" ;;
+        *) case "$prev" in --resume|-r|--session|--restore|--session-id) ;; (*) return 1 ;; esac ;;
+    esac
+    [[ "$arg" == *.jsonl ]] || return 1
+    if [[ "$arg" != /* ]]; then
+        cwd="$(readlink "$P/$pid/cwd" 2>/dev/null)" || return 1
+        arg="$cwd/$arg"
+    fi
+    [[ "$(realpath -m -- "$arg")" == "$file" ]]
+}
+
 for pid in ${pids[@]+"${pids[@]}"}; do
     [[ "$pid" == "$$" ]] && continue
-    mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
+    if ! mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline"; then
+        [[ -n "$file" && -z "$want" && -v "boxed_cids[$pid]" ]] || continue
+        args=()
+    fi
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
+    if ! "$limited"; then
     for ((i = 1; i < ${#args[@]}; i++)); do
         a="${args[i]}"
+        if [[ -n "$file" && -z "$want" ]]; then
+            [[ "$a" != -- ]] || break
+            if matches_renamed_resume_arg "$pid" "${args[i-1]}" "$a"; then
+                how="its command line names $file"
+                break
+            fi
+            continue
+        fi
         if [[ "$a" =~ _(${uuid})\.jsonl$ ]]; then id="${BASH_REMATCH[1]}"
         elif [[ "$a" =~ ^${uuid}$ ]]; then id="$a"
         else continue; fi
         [[ "$id" == "$want"* ]] || continue
-        # A relative path is read from that omp's directory. Where that cannot be read, the id is
-        # all there is.
+        if "$list"; then list_id "$id"; continue; fi
         if [[ "$a" != "$id" && "$a" != /* ]]; then
             if cwd="$(readlink "$P/$pid/cwd" 2>/dev/null)"; then a="$cwd/$a"; else a="$id"; fi
         fi
         if [[ -z "$file" ]]; then
-            # The file name already carries the id; where it sits says nothing about whose it is.
             how="its command line names $id"; break
         elif [[ "$a" == "$id" ]]; then byid=1
         elif [[ "$(realpath -m -- "$a")" == "$file" ]]; then how="its command line names $file"; break
         fi
     done
-    [[ -z "$how" && -n "${holds[$pid]:-}" ]] && how="it holds ${holds[$pid]} open"
-    if [[ -z "$how" && -n "$byid" && -z "${other[$pid]:-}" ]]; then
-        seen="$(box_holds "$pid")"
-        if [[ -z "$seen" ]]; then how="its command line names $want"
-        elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
     fi
-    if [[ -n "$how" ]]; then printf '%s\t%s\n' "$pid" "$how"; found=0; printed[$pid]=1; fi
+    if "$list"; then
+        for id in ${held_ids[$pid]:-}; do list_id "$id"; done
+        if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
+        cid="${boxed_cids[$pid]:-}"
+        if [[ -n "$cid" && -z "${held_ids[$pid]:-}" ]]; then
+            if read_box_descriptors "$pid"; then
+                :
+            elif (( $? == 3 )); then
+                printf '%s\n' "$box_read_error" >&2
+                exit 3
+            else
+                continue
+            fi
+            while IFS= read -r held; do
+                if [[ "$held" =~ _(${uuid})\.jsonl$ ]]; then list_id "${BASH_REMATCH[1]}"; fi
+            done <<<"$box_descriptor_values"
+        fi
+        continue
+    fi
+    [[ -z "$how" && -n "${holds[$pid]:-}" ]] && how="it holds ${holds[$pid]} open"
+    if [[ -z "$how" && -n "$file" ]]; then
+        if [[ -z "$want" && -n "$inode" && -v "boxed_cids[$pid]" ]]; then
+            if read_box_descriptors "$pid"; then
+                if [[ $'\n'"$box_descriptor_values"$'\n' == *$'\n'"$inode"$'\n'* ]]; then
+                    how="it holds $file open in its box"
+                fi
+            elif (( $? == 3 )); then
+                unread_boxes[$pid]="$box_read_error"
+            fi
+        elif [[ -n "$byid" && -z "${other[$pid]:-}" ]]; then
+            seen="$(box_holds "$pid")"
+            if [[ -z "$seen" ]]; then how="its command line names $want"
+            elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
+        fi
+    fi
+    if [[ -n "$how" ]]; then reason_by_pid[$pid]="$how"; fi
 done
 
-# A session that runs in a box started after dispatch://INFRA-1720 is named by that box's session
-# file, whatever the box's command line names: a fresh `-- omp` box's command line names no id, so
-# this script called a live boxed session dead (dispatch://INFRA-1890), and each resume path that
-# asks it could start the session a second time. The box's omp writes the file in the box's
-# runtime dir, which the host keeps at $RUN_BASE/<box>/run-user (scripts/agentbox,
-# omp/extensions/session-env.ts). The box can write anything there, so only a regular file counts,
-# and only its version, a UUID, a pid and a path. The pid is the omp's in the box; what is printed
-# is the HOST's pid of that omp, the omp above whose cgroup names the box's container and whose
-# last NSpid is that pid, as box_holds finds a boxed omp. A box that does not run has no such
-# process, and its file names no live session.
 run_base="${AGENTBOX_RUN_BASE:-/run/user/$(id -u)/agentbox}"
+declare -A running_boxes=()
+read_boxes=false
+report_pid() {
+    local pid
+    for pid in "${!boxed_pids[@]}"; do
+        [[ "${boxed_pids[$pid]}" == "$1" && ( -z "$2" || "${boxed_cids[$pid]}" == "$2" ) ]] || continue
+        process_gone "$pid" "${starts[$pid]}" && continue
+        printf '%s\n' "$pid"
+        return 0
+    done
+    return 1
+}
 for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
     [[ -f "$f" && ! -L "$f" ]] || continue
     version="" sid="" inpid="" sfile=""
@@ -185,6 +595,7 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
         esac
     done < <(timeout 5 head -c 65536 -- "$f" 2>/dev/null | head -n 16)
     [[ "$version" == 1 && "$sid" =~ ^${uuid}$ && "$inpid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    want_id "$sid" || continue
     if [[ -n "$file" ]]; then
         [[ "$sfile" == /* && "$(realpath -m -- "$sfile")" == "$file" ]] || continue
     else
@@ -192,6 +603,32 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
     fi
     box="${f%/run-user/agentbox-session}"
     box="${box##*/}"
+    if "$list"; then
+        [[ "$box" =~ ^agentbox-[0-9a-f]+$ ]] || continue
+        [[ ! -v "listed[$sid]" ]] || continue
+        if ! "$read_boxes"; then
+            report_pid "$inpid" "" >/dev/null || continue
+            docker_list=(docker ps --no-trunc --filter 'name=^agentbox-' --format $'{{.Names}}\t{{.ID}}')
+            if ! boxes="$(timeout 10 "${docker_list[@]}" 2>/dev/null)"; then
+                report_pid "$inpid" "" >/dev/null || continue
+                if ! boxes="$(timeout "$(retry_timeout)" "${docker_list[@]}" 2>/dev/null)"; then
+                    pid="$(report_pid "$inpid" "")" || continue
+                    printf 'omp-session-live: cannot verify box %s (possible host PID %s). Docker ps failed twice.\n' \
+                        "$box" "$pid" >&2
+                    exit 3
+                fi
+            fi
+            while IFS=$'\t' read -r name container; do
+                if [[ "$name" =~ ^agentbox-[0-9a-f]+$ && "$container" =~ ^[0-9a-f]{64}$ ]]; then
+                    running_boxes[$name]="$container"
+                fi
+            done <<<"$boxes"
+            read_boxes=true
+        fi
+        cid="${running_boxes[$box]:-}"
+        if [[ -n "$cid" ]] && report_pid "$inpid" "$cid" >/dev/null; then list_id "$sid"; fi
+        continue
+    fi
     cid="$(timeout 10 docker inspect -f '{{.Id}}' "$box" 2>/dev/null)" || continue
     [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || continue
     for pid in ${pids[@]+"${pids[@]}"}; do
@@ -199,10 +636,48 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
         cg=""
         { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
         [[ "$cg" == *"docker-$cid.scope"* ]] || continue
-        [[ "$(awk '/^NSpid:/ {print $NF}' "$P/$pid/status" 2>/dev/null)" == "$inpid" ]] || continue
+        [[ "$(box_pid "$pid")" == "$inpid" ]] || continue
         printf '%s\t%s\n' "$pid" "the session file of box $box names $sid"
         found=0
         printed[$pid]=1
     done
 done
+if "$list"; then
+    if [[ -n "$lease_error" ]] && ! { "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); }; then
+        printf 'omp-session-live: %s\n' "$lease_error" >&2
+        exit 3
+    fi
+    exit 0
+fi
+for pid in "${pids[@]}"; do
+    if [[ -z "${printed[$pid]:-}" && -n "${reason_by_pid[$pid]:-}" ]]; then
+        printf '%s\t%s\n' "$pid" "${reason_by_pid[$pid]}"
+        found=0
+    fi
+done
+if (( found )) && [[ -n "$sql_dsn" && -n "$lease_key" ]]; then
+    read_leases "$lease_key" || { printf 'omp-session-live: %s\n' "$lease_error" >&2; exit 3; }
+    for row in ${lease_rows[@]+"${lease_rows[@]}"}; do
+        IFS=$'\t' read -r sid host pid age <<<"$row"
+        (( age > 0 )) || age=0
+        renewed="renewed $((age / 1000)).$((age % 1000 / 100)) s ago"
+        if holder="$(lease_holder "$host" "$pid")"; then
+            printf '%s\t%s\n' "$holder" "it holds the SQL lease of $sid ($renewed)"
+        elif [[ "$host" == "$host_name" ]]; then
+            printf 'lease\t%s\n' "pid $pid on this machine holds the SQL lease of $sid ($renewed), and no omp session runs as that pid now"
+        elif [[ "$host" =~ ^agentbox-[0-9a-f]+$ ]]; then
+            printf 'lease\t%s\n' "pid $pid in box $host holds the SQL lease of $sid ($renewed); it matches no single omp of a box of that name that runs here"
+        else
+            printf 'lease\t%s\n' "pid $pid on $host holds the SQL lease of $sid ($renewed)"
+        fi
+        found=0
+    done
+fi
+if (( found )); then
+    for pid in "${!unread_boxes[@]}"; do
+        process_gone "$pid" "${starts[$pid]}" && continue
+        printf '%s\n' "${unread_boxes[$pid]}" >&2
+        exit 3
+    done
+fi
 exit "$found"

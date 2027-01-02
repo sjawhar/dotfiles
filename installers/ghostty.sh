@@ -2,7 +2,6 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# --- .deb package from mkasberg/ghostty-ubuntu ---
 GHOSTTY_VERSION="1.2.3"
 GHOSTTY_UBUNTU="24.04"
 
@@ -20,6 +19,5 @@ if ! command -v ghostty &>/dev/null; then
     trap - EXIT
 fi
 
-# --- Config ---
 mkdir -p ~/.config/ghostty
 ensure_link "${DOTFILES_DIR}/ghostty/config" ~/.config/ghostty/config

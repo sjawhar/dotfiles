@@ -33,10 +33,6 @@ from scripts.tests.test_dotfiles_follow import REGISTRY_COPY, REGISTRY_V1, REGIS
 ROOT = Path(__file__).resolve().parents[2]
 SYNC = ROOT / "scripts" / "dotfiles-sync"
 PUBLISH = ROOT / "scripts" / "dotfiles-publish"
-# The limit on a sync, a publish or a git setup call: it only stops a stuck run. On a dev box at
-# load average 900-1500 (288 CPUs, 2026-11-20) one run took up to 52 s, and a 15 s limit failed
-# nine cases that do not hang. The limits under test (DOTFILES_TOOLS_TIMEOUT, the kill grace) stay
-# short; a case whose limit fails runs into this guard and fails.
 HANG_GUARD = 180
 _SYNC_LOADER = importlib.machinery.SourceFileLoader("dotfiles_sync_fixture", str(Path(__file__).with_name("test_dotfiles_sync.py")))
 _SYNC_SPEC = importlib.util.spec_from_loader(_SYNC_LOADER.name, _SYNC_LOADER)
@@ -224,11 +220,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(self.calls("mise")[0].split("|")[-1], "fakehost")
 
     def test_case_03b_remote_ssh_limit_covers_the_move_the_lock_wait_and_every_command(self) -> None:
-        # The ssh limit is the remote host's whole budget: 180 s move, 300 s sync-lock wait, and
-        # for each of the seven tools commands (omp-link-rules, the registry render,
-        # installers/expected-timers.sh, claude-plugins-update, `mise install`, the Bun install,
-        # `dotfiles-follow --team-catalog`) its limit plus its 10 s kill grace. Left at the move's
-        # 180 s, a remote install longer than that is killed mid-download.
         self._install_ssh()
         ssh = self.root / "bin" / "ssh"
         ssh.rename(self.root / "bin" / "ssh-step")
@@ -337,9 +328,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(len(self.calls("bun")), 1, self.records())
 
     def test_case_10_mise_and_bun_timeouts_leave_the_move(self) -> None:
-        # The limit under test is DOTFILES_TOOLS_TIMEOUT=2. The stand-in's sleep outlives its shell,
-        # so the step also waits out its 10 s grace before it kills the group. A run that returns
-        # before the 600 s install would end shows the limit worked; HANG_GUARD only stops a stuck run.
         started = time.monotonic()
         mise = self.sync(
             "local", env={**self.env, "DOTFILES_TOOLS_TIMEOUT": "2", "FAKE_MISE_SLEEP": "600"}
@@ -366,7 +354,6 @@ class DotfilesTools(ToolsStep):
         self.assertIn("past its limit of 2 s", bun.stderr)
 
     def test_case_10a_a_mise_that_exits_124_at_once_is_not_past_its_limit(self) -> None:
-        # mise can exit 124 itself; the note is only for a run that lasted the limit.
         result = self.sync("local", env={**self.env, "DOTFILES_TOOLS_TIMEOUT": "2", "FAKE_MISE_RC": "124"})
 
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -413,8 +400,6 @@ class DotfilesTools(ToolsStep):
         fcntl.flock(held, fcntl.LOCK_EX)
         try:
             started = time.monotonic()
-            # The lock stays held until the run returns, so only the 2 s limit under test can end
-            # the wait; HANG_GUARD stops the run if it does not.
             result = self.sync("local", env={**self.env, "DOTFILES_TOOLS_TIMEOUT": "2"})
         finally:
             fcntl.flock(held, fcntl.LOCK_UN)
@@ -427,9 +412,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(self.calls("mise"), [])
 
     def test_case_14_install_timeout_keeps_the_lock_through_the_grace_then_kills_the_child(self) -> None:
-        # At the limit `timeout` ends flock at once; mise, which inherited flock's locked descriptor
-        # (no -o), keeps the lock through the 10 s grace, so no second install starts beside a
-        # survivor. After the grace the step kills it, and the lock is free when the step returns.
         pid_file = self.root / "mise.pid"
         lock = self.home / ".mise" / ".dotfiles-install.lock"
         sync = subprocess.Popen(
@@ -447,15 +429,12 @@ class DotfilesTools(ToolsStep):
         )
         pid = None
         try:
-            # Reaching the install step is not under test; the grace after it starts is.
             deadline = time.monotonic() + HANG_GUARD
             while time.monotonic() < deadline:
                 if pid_file.exists() and pid_file.read_text().strip():
                     break
                 time.sleep(0.1)
             pid = int(pid_file.read_text().strip())
-            # The limit fires 2 s after the install starts and the kill 10 s after that; 4 s in is
-            # inside the grace with 2 s of margin on one side and 8 s on the other.
             time.sleep(4)
             self.assertTrue(Path(f"/proc/{pid}").exists(), "the survivor was killed before the grace ended")
             during = subprocess.run(["flock", "-n", "-E", "75", str(lock), "true"], capture_output=True, text=True, timeout=HANG_GUARD)
@@ -508,7 +487,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(self.calls("mise")[0].split("|")[5], pushed)
 
     def test_case_17b_publish_whose_push_succeeds_exits_non_zero_when_the_step_fails(self) -> None:
-        # R5: a failed install makes the run exit non-zero; the push stays.
         change = self.local_commit()
         result = self.publish(change, env={**self.env, "FAKE_MISE_RC": "1"})
 
@@ -606,9 +584,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(mise[:4], ["mise install", str(self.checkout), str(self.home / ".mise"), str(self.home / ".cache/mise")])
 
     def test_case_23_tools_mode_installs_in_the_named_checkout_from_any_directory(self) -> None:
-        # `--tools DIR` names the checkout the step installs. Run from another directory, the
-        # step must still run `mise install` in DIR: mise reads the directory's mise.toml, so an
-        # install run elsewhere reports "passed in DIR" while DIR's pins stay missing.
         moved = self.sync("local")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.clear_records()
@@ -634,8 +609,6 @@ class DotfilesTools(ToolsStep):
         self.assertIn(f"tools: `bun install --frozen-lockfile` passed in {self.checkout}/omp/plugins", result.stdout)
 
     def test_case_23e_a_failure_after_the_tmp_fallback_shows_the_last_lines_of_its_output(self) -> None:
-        # The /tmp fallback keeps the output in a file, so a failure reports its last lines rather
-        # than "its output is above".
         moved = self.sync("local")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.clear_records()
@@ -706,8 +679,6 @@ class DotfilesTools(ToolsStep):
         self.assert_tools_ran()
 
     def test_case_24_the_sync_lock_is_free_while_the_tools_step_installs(self) -> None:
-        # A long install must not hold the sync lock: dotfiles-follow moves the checkout with
-        # `--here`, which waits for that lock and reports a held one as a failed sync.
         common = self.run_ok("git", "rev-parse", "--git-common-dir", cwd=self.checkout).strip()
         sync_lock = self.checkout / common / "dotfiles-sync.lock"
         probe = self.root / "sync-lock-probe"
@@ -721,8 +692,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(probe.read_text(), "free\n")
 
     def test_case_25_tools_mode_takes_a_relative_checkout(self) -> None:
-        # The step enters DIR before `mise install`, so a relative DIR must be made absolute
-        # first, or DIR/bin/mise no longer names the checkout's mise once the step is in DIR.
         moved = self.sync("local")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.clear_records()
@@ -734,8 +703,6 @@ class DotfilesTools(ToolsStep):
         self.assertIn(f"tools: `mise install` passed in {self.checkout}\n", result.stdout)
 
     def test_case_26_relative_publish_path_with_cdpath_still_runs_the_tools_step(self) -> None:
-        # With CDPATH exported, `cd` of a relative name prints the directory it enters; a `$(cd …)`
-        # capture of the script's own directory would take that line too and name no dotfiles-sync.
         change = self.local_commit()
         env = {**self.env, "DOTFILES_DIR": str(self.checkout), "CDPATH": "."}
         result = subprocess.run(
@@ -920,8 +887,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(self.calls("bun"), [], self.records())
 
     def test_case_31_mise_from_a_relative_path_entry_is_absolute_before_the_checkout_cd(self) -> None:
-        # With no bin/mise in the checkout the step takes mise from PATH, which can be a relative
-        # entry of the caller's directory; the runner enters the checkout before it runs it.
         moved = self.sync("local")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.clear_records()
@@ -941,8 +906,6 @@ class DotfilesTools(ToolsStep):
         self.assertEqual(self.calls("mise")[0].split("|")[1], str(self.checkout), self.records())
 
     def test_case_32_a_checkout_without_the_registry_render_runs_mise_and_bun_alone(self) -> None:
-        # A checkout on a main older than scripts/knives-registry-render, as every fixture above
-        # is: the step skips the render, with no line about it, and passes.
         moved = self.sync("local")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.clear_records()
@@ -966,8 +929,6 @@ class DotfilesTools(ToolsStep):
         self.commit_upstream("a new omp rule")
 
     def test_case_32_a_rule_the_move_brings_is_linked_into_omp(self) -> None:
-        # With dotfiles-follow retired on sami-devbox, dotfiles-sync is what moves the checkout,
-        # and the rule of dotfiles#133 (omp/rules/codegraph.md) stayed dark until linked by hand.
         self.with_rule_linker()
         result = self.sync("local")
 
@@ -992,7 +953,6 @@ class DotfilesTools(ToolsStep):
         self.assert_tools_ran()
 
     def test_case_32b_a_checkout_that_is_not_home_dotfiles_links_no_rule(self) -> None:
-        # A link made from another clone would point every session's rules at that clone.
         self.with_rule_linker()
         clone = self.root / "clone"
         self.run_ok("git", "clone", "-q", str(self.origin), str(clone))
@@ -1040,7 +1000,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
     def assert_render_failed(self, result: subprocess.CompletedProcess[str]) -> None:
         """The step's report of a render that could not write into a read-only ~/.config/knives."""
         self.assertIn(f"dotfiles-sync: tools step: `{RENDER}` in {self.checkout} exited 1\nlast lines of its output:\n", result.stderr)
-        # mktemp quotes the template as the locale does ('...' or ‘...’): only the words are checked.
         failure = next((line for line in result.stderr.splitlines() if "mktemp: failed to create file via template" in line), "")
         self.assertIn(f"{self.copy}.XXXXXX", failure)
         self.assertTrue(failure.endswith(": Permission denied"), result.stderr)
@@ -1117,11 +1076,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
         return clone
 
     def test_tools_mode_in_a_checkout_that_is_not_home_dotfiles_writes_no_copy(self) -> None:
-        # The copy is what every knives on the machine reads, so only ~/.dotfiles writes it, as only
-        # ~/.dotfiles links the omp rules; a publish from another clone runs `--tools` there. That
-        # clone writes no copy when there is none yet, leaves the one ~/.dotfiles wrote as it was,
-        # whichever dotfiles-sync runs, and writes none in a HOME with no ~/.dotfiles. mise and Bun
-        # still run, and the step passes.
         clone = self.other_clone()
         skipped = f"tools: {clone} is not ~/.dotfiles; knives registry copy not written\n"
 
@@ -1157,10 +1111,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
             refused(result)
 
     def test_tools_mode_in_home_dotfiles_writes_a_stale_copy_by_any_spelling_of_its_path(self) -> None:
-        # The control of the case above: `--tools` writes the copy for ~/.dotfiles named as
-        # $HOME/.dotfiles, $HOME/./.dotfiles or $HOME//.dotfiles/, and, with ~/.dotfiles a symlink,
-        # by its real path or as ~/.dotfiles. A copy that holds the render's bytes already gets the
-        # record alone, so each row first gives the copy other bytes and removes the record.
         moved = self.sync("local")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assert_copy_renders(REGISTRY_V1)
@@ -1190,7 +1140,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
                 writes(named, entered)
 
     def test_a_publish_whose_rebase_brings_the_registry_writes_the_copy(self) -> None:
-        # dotfiles-publish runs `dotfiles-sync --tools` after the rebase moved the files.
         change = self.local_commit()
         result = self.publish(change)
 
@@ -1200,7 +1149,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
         self.assert_tools_ran()
 
     def test_here_moves_and_writes_no_copy(self) -> None:
-        # dotfiles-follow renders through its own step after `--here`.
         result = self.sync("--here", "")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1224,7 +1172,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
             self.assert_tools_ran()
             self.assert_render_failed(result)
 
-            # The step alone returns the render's status once mise and Bun passed.
             self.clear_records()
             tools = self._run(SYNC, "--tools", str(self.checkout))
             self.assertEqual(tools.returncode, 1, tools.stdout + tools.stderr)
@@ -1250,7 +1197,6 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
 
 
 TEAM_CATALOG = "dotfiles-follow --team-catalog"
-# The team catalog of INFRA-5366's plan, as fake_omp names it.
 TEAM_SOURCE = fake_omp.TEAM_SOURCE
 OLD = fake_omp.OLD_NAME
 NEW = fake_omp.NEW_NAME
@@ -1272,10 +1218,8 @@ class TeamCatalogTools(ToolsStep):
         fake_omp.write(self.upstream / "shims" / "omp")
         (self.upstream / "omp" / "plugins" / "omp-plugins.lock.json").write_text(fake_omp.TEAM_LOCK)
         gitignore = self.upstream / ".gitignore"
-        gitignore.write_text(gitignore.read_text() + "omp/plugins/installed_plugins.json\n")
+        gitignore.write_text(gitignore.read_text() + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n")
         self.commit_upstream("the team catalog step")
-        # The installed records are this machine's, never a commit's, and the checkout is still on
-        # the base commit, which ignores nothing.
         exclude = self.checkout / ".git" / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         with exclude.open("a") as handle:
@@ -1323,6 +1267,31 @@ class TeamCatalogTools(ToolsStep):
         self.assertEqual(self.installed(), {f"{plugin}@{NEW}": "0.2.0" for plugin in FOUR})
         self.assertEqual(self.registrations(), [[NEW, TEAM_SOURCE]])
         self.assertEqual((self.checkout / "omp" / "plugins" / "omp-plugins.lock.json").read_text(), fake_omp.TEAM_LOCK)
+
+    def test_tools_migrates_existing_team_plugins(self) -> None:
+        initial = self.sync("local")
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        self.omp_log.unlink()
+        producer = "theorem-labs/agent-infra"
+        self.write_omp_state(
+            registrations=[[NEW, TEAM_SOURCE]],
+            catalogs={
+                TEAM_SOURCE: {
+                    "name": NEW, "manifest_only": ["engineering", "dev-infra"],
+                    "versions": {"engineering": "2.0.0", "dev-infra": "2.0.0"},
+                },
+                producer: {"name": "agent-infra", "versions": {"agent-infra": "1.0.0"}},
+            },
+        )
+
+        result = self._run(SYNC, "--tools", str(self.checkout))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.installed(), {
+            "agent-infra@agent-infra": "1.0.0",
+            f"verification@{NEW}": "0.2.0", f"tasks@{NEW}": "0.2.0",
+            f"engineering@{NEW}": "2.0.0", f"dev-infra@{NEW}": "2.0.0",
+        })
 
     def test_sy2_a_failed_install_fails_the_sync_and_keeps_the_move(self) -> None:
         self.write_omp_state(fail={"install": [f"tasks@{NEW}"]})
@@ -1437,15 +1406,6 @@ class ToolsRunClock(unittest.TestCase):
         )
 
     def test_case_10b_a_run_shorter_than_its_limit_is_not_past_it_whatever_second_it_starts_in(self) -> None:
-        # The run starts 0.8 to 0.9 s into a second and lasts 1.3 s, so it ends two seconds later. A
-        # clock of whole seconds reads that as the whole limit of 2 s and prints the note; the clock
-        # in microseconds reads 1.3 s. A run that starts before 0.8 can end in the next second, and
-        # after 0.9 tools_run can read its start in the next second; either way a clock of whole
-        # seconds reads 1 s.
-        # On a loaded machine, the start of timeout, bash and sleep can make a run last the whole
-        # 2 s, and then a correct clock prints the note too. So the test bash times each call of
-        # tools_run from outside, and the test keeps the first run that lasted less than 2 s: the
-        # clock inside tools_run then reads less than 2 s too.
         wait = (
             "while :; do\n"
             "    fraction=$(( 10#${EPOCHREALTIME: -6} ))\n"
@@ -1474,9 +1434,6 @@ class ToolsRunClock(unittest.TestCase):
         self.assertNotIn("past its limit", result.stderr)
 
     def test_case_10c_a_locale_whose_decimal_point_is_neither_a_dot_nor_a_comma(self) -> None:
-        # Bash puts the locale's decimal point into EPOCHREALTIME; for ps_AF it puts the first byte
-        # of U+066B. A clock that drops only a `.` or a `,` then holds no number, and its arithmetic
-        # error stops the call of tools_run before it reports the status.
         localedef = shutil.which("localedef")
         if localedef is None:
             self.skipTest("localedef is not installed")
@@ -1497,7 +1454,6 @@ class ToolsRunClock(unittest.TestCase):
         )
         self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
         locale = {"LOCPATH": str(locales), "LC_ALL": "ps_AF.UTF-8"}
-        # Control: under this locale, the separator in bash's EPOCHREALTIME is neither `.` nor `,`.
         clock = subprocess.run(
             ["bash", "-c", 'printf %s "$EPOCHREALTIME"'],
             env={"PATH": "/usr/bin:/bin", **locale},

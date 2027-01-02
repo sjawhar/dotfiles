@@ -1,10 +1,5 @@
 name: shims-tests
 
-# The tests under shims/tests, run from the root (`uvx pytest shims/tests`), on an ubuntu-24.04 runner given
-# sami-devbox's tools the tests call, where sami-devbox keeps them. The shims run what scripts/, mise.toml and the rest
-# of the repository hold, so every change runs them, not only a change under shims/.
-# The push trigger checks main as merged, since a squash merge can land on a main that moved under its pull request.
-# scripts/dotfiles-publish merges without waiting for this job, and no rule makes it required.
 on:
   push:
     branches: [main]
@@ -18,31 +13,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # No credential stays in .git/config: no test fetches from GitHub.
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      # sami-devbox's tools (.github/actions/dev-box-tools says which, and how), and the pins of
-      # mise.toml the shims hand their calls to (test_shim_moved_home.py runs each one through its
-      # shim): jj, knives, gh, tmux, pulumi, the Azure CLI, omp, secrets, ctx, codex (with node) and
-      # basedpyright.
       - uses: ./.github/actions/dev-box-tools
         with:
           tools: >-
-            github:sjawhar/jj github:sjawhar/knives gh github:sjawhar/tmux-builds pulumi pipx:azure-cli
+            github:sjawhar/jj github:sjawhar/knives gh http:tmux pulumi pipx:azure-cli yq
             github:sjawhar/oh-my-pi secrets github:sjawhar/ctx-memory node npm:@openai/codex npm:basedpyright
-          binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright
-      # shims/tests/bounded_launch.py's BoundedTestCase.launch, which the shim tests that start a command under a task
-      # limit use, runs it in a transient scope of the user's systemd manager (`systemd-run --user --scope`) under a
-      # task limit.
+          binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright yq
       - name: a scope of the user manager
         run: systemd-run --user --scope --quiet --collect -p TasksMax=64 -- true
-      # A python3 shim in mise's shims dir, as sami-devbox has one (~/.mise/shims/python3, a link to mise): mise makes it
-      # for an install of python, here the 3.13.9 sami-devbox holds. The global config pins no python, so the shim runs
-      # the next python3 on PATH, with the env of the config of the directory it runs in.
-      # test_git_worktree_shim.py's test_git_alias_read_runs_no_mise_config_of_the_checkout needs that shim on PATH, and
-      # skips without it. The shims dir goes last on the tests' PATH (path-after), so no command the tests run by name
-      # resolves to it.
       - name: mise's python3 shim
         id: python-shim
         env:

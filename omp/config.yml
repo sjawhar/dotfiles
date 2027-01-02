@@ -1,142 +1,40 @@
-# shims/omp loads this file into every omp session as a PI_CONFIG_FILES overlay, on top of the profile's own
-# ~/.omp/agent/config.yml. omp never writes it, and its values win on every key both set: `/model` picks and TUI
-# toggles land in the profile's file and lose to this one at the next start, so a choice that should stick is an
-# edit here. Interactive and RPC sessions watch the file, so an edit saved in a machine's ~/.dotfiles is live at
-# once in every running session there. The machine's gitignored omp/config.local.yml (omp/config.<profile>.local.yml
-# for a named profile) loads after this file and wins on the keys it sets.
 modelRoles:
-  # Sami, 2026-11-01 22:30Z (dispatch://INFRA-26/ask/d42777be-b790-4abe-b540-9d77146f2ba2): "can we
-  # get all the agents that are running on the dev box switched over to Opus 5.5". This replaces
-  # his 2026-10-29 ~03:15Z direction to run on Opus 5 instead of 5.5 to balance load across the
-  # accounts. A brief cannot pin a model (the task tool takes one only for seance agents), so these
-  # roles are the lever; running sessions were moved with `/switch` the same night.
   default: anthropic/claude-opus-5-5:xhigh
   plan: anthropic/claude-fable-5-1:max
   smol: anthropic/claude-sonnet-5-5
-  # `slow` and `deep` run GPT-6.2 Sol, not GPT-6.1 Terra: on OpenAI API credits Terra's limit is 40M tokens a
-  # minute for the whole organisation, and Terra workers on sami-devbox got 429 "Limit 40000000, Used
-  # 40000000" through 2026-12-20/21 while the Codex window was spent. Sami, 2026-12-21 00:32Z
-  # (dispatch://INFRA-9221/comment/a9d5db37-007b-4704-9680-4e3afacbf2f2): "Gpt 6.1 terra has 40M TPM and 6.2 sol
-  # has 300M".
   slow:
     - openai/gpt-6.2-sol-daybreak:xhigh
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
+    - openai/gpt-6.1-sol-flex:xhigh
   task: anthropic/claude-opus-5-5:xhigh
   vision: google/gemini-3.7-flash:medium
-  # The review gates and the oracle advisors run cross-family on GPT-6.2 Sol, never on Claude, so a
-  # gate with no OpenAI route refuses: a gate that answers from Claude is a same-family read wearing
-  # a cross-family label.
-  #
-  # Each OpenAI role and agent runs its model's Daybreak name on the model gateway first, then the
-  # same model on Sami's Codex subscription, then the plain model on API credits (the gateway).
-  # Sami, 2026-12-21 02:51Z (dispatch://INFRA-3905/comment/b91a1fc2-cd68-4159-b920-4d931b445f31):
-  # "we have daybreak red now so we should be using the -cyber variants of all available GPT
-  # models". openai/gpt-6.2-sol-daybreak and openai/gpt-6.3-astra-daybreak are GPT-6.2 Sol and
-  # GPT-6.3 Astra in OpenAI project `astra-preview`, where Daybreak Red is on: the gateway adds
-  # access_programs.cyber daybreak_blue to each request, so OpenAI refuses less security work
-  # (dispatch://INFRA-9292). Same price and limits as the plain name: 300M tokens a minute for Sol,
-  # 500M for Astra (the gateway's x-ratelimit headers, 2026-12-21 02:57Z). The Codex subscription
-  # serves no Daybreak model (its model list, read before 02:58Z that day), so it is the second link.
-  # From 2026-12-18 to 2026-12-21 the subscription came first: Sami, 2026-12-18 20:16Z
-  # (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b, dispatch://SAMI-12): "use my codex
-  # subscription first and fallback on openai credits afterward (for openai models)". So every
-  # OpenAI call the gateway serves is billed PER TOKEN to team `box`, also after the subscription's
-  # window resets (about 2026-12-26 22:00Z). Measured 2026-11-04: one client on sami-devbox took
-  # gateway Sol from $14/h at 22Z to $973/h at 05:55Z, and two OpenAI auto top-ups of about $4k hit
-  # the card that night. Until 2026-11-03 they ran per-token openai/gpt-5.6-terra
-  # (dispatch://INFRA-165, Sami's Sol preference dispatch://BET-545); from 2026-11-04 to 2026-12-18 a
-  # gateway machine's omp/config.local.yml sent them to the gateway's Sol, Flex tier first, before
-  # the subscription.
-  #
-  # A top-level session uses a role's first entry. A subagent takes the later entries as its own
-  # fallbacks, and omp puts them BEFORE its model's chain key below: it pins each subagent to a
-  # `subagent:<id>` role, and a subagent of one model inherits the `default` chain there, which is
-  # Claude (omp's task/executor.ts installSubagentRetryFallbackChain; session/turn-recovery.ts
-  # routeCandidates). With one entry, every subagent on the Codex subscription in its usage reserve
-  # went to Claude, GPT-6.1 Sol and the review gates included: on 2026-12-20 a `sol` subagent asking
-  # for openai-codex/gpt-6.1-sol was served by anthropic/claude-opus-5-5 (14:36Z, omp
-  # 18.18.6-sami.20261219-064046), while a top-level session went to openai/gpt-6.1-terra. With
-  # the second entry, a `sol` subagent was served by openai/gpt-6.1-sol and a `deep` subagent by
-  # openai/gpt-6.1-terra (14:42Z, same release).
-  # Every OpenAI role and agent runs GPT-6.2 Sol, and Astra is GPT-6.3 Astra. Sami, 2026-12-21 00:46Z
-  # (dispatch://INFRA-9221/comment/e50d4540-6acd-4743-b54c-c7b03aad6253): "6.2 sol is just better and
-  # cheaper than 6.1, upgrade wherever you can. And 6.3 astra instead of 6.X".
   review:
     - openai/gpt-6.2-sol-daybreak:xhigh
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
-  # The Legion plugin's agents name these two roles: oracle for oracle and
-  # plan-gap-analyst, deep for deep-worker. Unmapped, those agents fail with
-  # "No model selected". Same models as omp/agents/oracle.md and deep.md (@slow).
-  #
-  # `oracle` is read-only advice, so it runs with the gates. `slow` and `deep` carry the fleet's
-  # implementation volume, in the same order. They share GPT-6.2 Sol with the gates, so they share
-  # its chain keys below, which name no Claude model: when every OpenAI route fails they refuse
-  # instead of answering from Claude.
+    - openai/gpt-6.1-sol-flex:xhigh
   oracle:
     - openai/gpt-6.2-sol-daybreak:high
     - openai-codex/gpt-6.2-sol:high
     - openai/gpt-6.2-sol:high
+    - openai/gpt-6.1-sol-flex:high
   deep:
     - openai/gpt-6.2-sol-daybreak:xhigh
     - openai-codex/gpt-6.2-sol:xhigh
     - openai/gpt-6.2-sol:xhigh
+    - openai/gpt-6.1-sol-flex:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
-  proactiveMemory: anthropic/claude-sonnet-5-5
   judgeLog: anthropic/claude-sonnet-5-5
-# What Sami's pause on the OpenAI API means, in his words, 2026-10-30 ~01:30Z
-# (goals-md v43): "I keep saying, 'Let's pause using the OpenAI API,' and you
-# guys turn this into, 'Let's disable the OpenAI API everywhere.' Can you
-# please just stop doing that?" So the pause is a default, not a prohibition:
-# agents default to Claude, and the provider stays reachable for the agents
-# that are named on it. His original words, 2026-10-26 02:47Z
-# (dispatch://OSSV-201/comment/1a304d1c-c8cf-4796-8e89-105cbef3357c): "let's
-# pause on using OpenAI API and just continue using Claude for everything
-# instead".
-#
-# `disabledProviders: [openai]` was this file reading that as a prohibition,
-# and it, not a wrong model id, was the whole reason astra-api and gpt-api
-# could not start. Measured 2026-10-30 01:00-01:12Z: both ids those two agents
-# name exist in omp's catalog and on the live API under this box's key (among
-# the 142 the key reaches), and with the provider reachable astra-api served
-# openai/gpt-6-astra and gpt-api served openai/gpt-5.6-terra, read back from
-# each subagent's own transcript.
-#
-# The boundary that comes with it. `openai/*: []` below stops every OpenAI API model from inheriting
-# the Anthropic `default` chain, and a plain `task` subagent serves Claude. Since 2026-12-21 each
-# OpenAI role and agent leads on an `openai/` Daybreak name, then the same model on `openai-codex/`,
-# then the plain `openai/` model (the note above `review`), and the exact chain keys below hold the
-# same order. On a machine whose built-in `openai` provider points at Theorem's model gateway
-# (sami-devbox, Sami's pods) each `openai/` link is the gateway, billed to team `box`; the Daybreak
-# names exist only there, and those rows are declared in the machine's own models.yml (omp/models.yml
-# says where). A stream that must stay off OpenAI entirely avoids every cross-family agent and
-# every agent on the `slow`, `deep`, `review` or `oracle` role by name.
-# The model-spend records (scripts/agent-spend-env.sh, one per model call) carry
-# the spend. openai-codex (the Codex subscription) is a separate provider and
-# was never paused.
 retry:
   modelFallback: true
+  rateLimitWalksChain: true
+  rateLimitFallbackMaxContextTokens: 922000
   usageAwareFallback: true
-  # The usage preflight sends a call off the Codex subscription only once the subscription's window
-  # is spent, not at omp's default 10% reserve: Sami, 2026-12-18 20:16Z
-  # (dispatch://SAMI-11/ask/823180dc-eb24-40ff-9b9b-af7d9a91fc6b): "use my codex subscription first
-  # and fallback on openai credits afterward (for openai models)". With the 10% reserve, on
-  # 2026-12-20 the 7-day window stood at 95.0% used (`omp usage`, 14:28Z) and every OpenAI call went
-  # to per-token credits while 5% of the subscription stayed unused; with 0 a call for
-  # openai-codex/gpt-6.1-terra was served by openai-codex (14:45Z). A spent window still moves the
-  # call: the preflight reads it as depleted, and a usage-limit answer walks the chain.
+  fallbackReturn: compaction
+  fallbackReturnMaxTokens: 20000
   usageReservePct: 0
   fallbackChains:
-    # 2026-11-12: every Opus 4.x entry names :high. Roles now run Opus 5.5 at :xhigh, and a fallback keeps the
-    # effort it walked from; Opus 4.6 refuses xhigh with a 400 and no further fallback (S2 on pbc/claude-opus-4-6,
-    # 2026-11-12 06:09-06:23Z, stuck until its effort was set by hand), so a walk past Opus 5 must drop to high.
-    # Every chain runs past claude-opus-4-8 to 4.7 and 4.6. A classifier refusal
-    # walks the chain, and in the 21 days to 2026-10-07 four of the six subagent
-    # turns that died stopped at 4.8 with nothing below it tried, though both
-    # older models answer the same request (dispatch://AGENTC-319). Anthropic
-    # refuses 4.7 and 4.6 as server-side `fallbacks` targets, so this chain is
-    # the only thing that reaches them.
     anthropic/claude-fable-5:
       - anthropic/claude-opus-5-5
       - anthropic/claude-opus-5
@@ -159,81 +57,20 @@ retry:
       - anthropic/claude-opus-4-8:high
       - anthropic/claude-opus-4-7:high
       - anthropic/claude-opus-4-6:high
-    # Codex (ChatGPT Pro subscription) falls first to the same model on OpenAI
-    # API credits, then to the Anthropic tier that matches the failing model.
-    # `openai/*` keeps the failing id and swaps the provider; an id the
-    # provider does not serve is skipped. Sami, 2026-12-18 (dispatch://SAMI-12),
-    # the order he first set on 2026-09-09 (d35eb7227). The usage preflight
-    # (`usageAwareFallback`, with `usageReservePct` above) moves a call off the
-    # subscription once its window is spent, and a session
-    # with no Codex login starts on the chain's first link that has a
-    # credential. A walk keeps the chain it started on, so Claude answers only
-    # after the `openai/` link fails too. Measured 2026-12-18 20:27-20:34Z in
-    # throwaway sessions on sami-devbox, window 96% used: before this order
-    # openai-codex/gpt-6.1-terra was served by anthropic/claude-opus-5-5, and
-    # after it by openai/gpt-6.1-terra through the gateway; with the reserve at
-    # 0 the subscription served it; with no Codex login a `deep` subagent
-    # started on openai/gpt-6.1-terra (anthropic/claude-opus-5-5 before).
-    # Exact keys beat the wildcard, model keys beat a top-level session's role
-    # chains, and an effort-suffixed key matches only that effort. A subagent's
-    # own `subagent:<id>` chain leads its model's key: the note above `review`
-    # says why each OpenAI role and agent lists its later links itself.
-    #
-    # The cross-family keys below (Codex Sol and Astra, and the `openai/` ones)
-    # are the exception, and none of them names an Anthropic model: a
-    # cross-family review answered by Claude is a same-family review wearing
-    # the wrong label, and it reads as a pass. Each degrades inside OpenAI
-    # models only -- the Daybreak name, the Codex subscription, then API credits -- and when no
-    # link is usable the spawn refuses, naming the chain key and every link it
-    # tried, instead of answering. The caller then runs a Claude reader that
-    # did not write the change.
-    #
-    # They were `[]` until 2026-10-29, which is why no cross-family review ran
-    # between the Codex usage limit of 2026-10-29 and its 2026-11-04 reset, and
-    # for one commit (b9cef6d) they ended on the Gemini of sami-devbox's custom
-    # `vertex` provider (omp's built-in `google-vertex` since 2026-12-05). Those
-    # Gemini entries are gone: no key owns a `google-vertex` model, so a walk
-    # that lands on one and then fails resolves `default` and answers from
-    # Claude — the single outcome these keys exist to prevent. Re-adding
-    # Gemini needs a `google-vertex/*` (or per-id) key of its own, and that also
-    # changes what the Verified Linux Gemini sessions fall back to, so it is
-    # theirs to call.
-    #
-    # `openai/*: []` is the boundary for every other OpenAI model: no chain, so
-    # no silent Anthropic answer and no unasked per-token spend. Exact keys beat
-    # it — measured 2026-10-30, astra-api on a typo'd id refused with
-    # `retry.fallbackChains["openai/*"] is empty`, and on its real id with both
-    # OpenAI providers disabled it refused naming all three of its own links.
-    # 2026-11-03 (INFRA cost cut, dispatch://INFRA-165): per-token
-    # openai/gpt-6-astra cost about $19.8k/day once the Codex window was spent
-    # (11-02 ~21:00Z), since it was the astra chain's first link. From then
-    # until 2026-12-21 every astra key went to Sol and never to a per-token
-    # Astra (Sami's Sol preference, dispatch://BET-545). Sami, 2026-12-21:
-    # at 01:14Z (dispatch://INFRA-3905), GPT-6.3 Astra wherever Astra runs and
-    # GPT-6.2 Sol wherever Sol or Terra runs; at 01:32Z
-    # (dispatch://INFRA-9191/ask/d7c79642-c539-4f6d-9693-d0c5e69138f0), that
-    # moves nothing that runs Sol to Astra; at 01:39Z
-    # (dispatch://INFRA-9191/comment/c3401a0b-9e5b-4852-9266-555eb0fe745e),
-    # Codex Astra does not fall straight to Sol. So each astra key and the
-    # `astra` agent go to GPT-6.3 Astra, and only then to GPT-6.2 Sol, each in
-    # the order the note above `review` gives: the Daybreak name, Codex, then
-    # the plain model on credits. The Daybreak link is per token at four times
-    # Sol's price (omp's price table: $8 in and $40 out per million tokens, Sol
-    # $2 and $10), and as the first link every astra call takes it. The
-    # gpt-6-astra, gpt-5.6-terra and gpt-6.1-sol keys stay for any brief or
-    # saved session that still names them.
     openai/gpt-6.3-astra-daybreak:
       - openai-codex/gpt-6.3-astra
       - openai/gpt-6.3-astra
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-6.3-astra:
       - openai/gpt-6.3-astra-daybreak
       - openai/gpt-6.3-astra
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-6-astra:
       - openai/gpt-6.3-astra-daybreak
       - openai-codex/gpt-6.3-astra
@@ -241,6 +78,7 @@ retry:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
+      - openai/gpt-6.1-sol-flex
     openai/*: []
     openai/gpt-6-astra:
       - openai/gpt-6.3-astra-daybreak
@@ -249,76 +87,42 @@ retry:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
+      - openai/gpt-6.1-sol-flex
     openai/gpt-5.6-terra:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
+      - openai/gpt-6.1-sol-flex
     openai/gpt-6.1-sol:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
-    # The `sol` agent (agents/sol.md), the default cross-family subagent since
-    # Sami's preference of 2026-11-02 (dispatch://BET-545), runs GPT-6.2 Sol in
-    # the same order: its Daybreak name, the Codex subscription, then the plain
-    # model on API credits (the two keys below). The gateway bills OpenAI under
-    # team `box`'s budget -- which is
-    # still PER TOKEN, not flat-rate (measured 2026-11-04, see the note at the
-    # top of this file). Reaching OpenAI through the gateway changes who is
-    # billed, not how. Measured 2026-11-03 03:42-03:45Z from scratch sessions:
-    # the gateway served `openai/gpt-6.1-sol` through a bash tool call; with
-    # the gateway unreachable, and on a machine without it, the spawn fell to
-    # Codex Sol and refused (`usage_limit_reached`) instead of answering. The
-    # keys below name no Claude model and keep Codex Sol off `openai-codex/*`,
-    # which ends on Claude, so a machine with no OpenAI route refuses.
-    #
-    # 2026-11-06 23:4xZ: the old OSS-named provider aliases and their mirror chains are
-    # GONE, with those aliases in each machine's models.local.yml, in one cutover (Sami,
-    # INFRA-481: the gateway is Theorem's, not OSS Verify's, and is not to carry that name).
-    # 2026-11-29: the custom ids `model-gateway` and `model-gateway-openai` went the same way
-    # (dispatch://INFRA-5923): the gateway is reached under omp's built-in provider ids, and
-    # sami-devbox's omp/config.local.yml keeps one migration key per retired selector.
-    #
-    # The aliases existed because the 14:55Z rename on 11-05 moved every chain key here to
-    # model-gateway* while the aliases still served live arms: a session on an alias matched NO
-    # key and NO guard, resolved `default` -- which is Claude -- and 64 turns of #18131 round 7
-    # were written by Anthropic under a Sol verdict. The lesson is kept as the rule below, not
-    # as a second set of names: NO chain key may resolve to `default`, and the cutover check is
-    # that every id named by an agent or a chain resolves to a declared provider.
+      - openai/gpt-6.1-sol-flex
     openai/gpt-6.2-sol-daybreak:
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-6.2-sol:
       - openai/gpt-6.2-sol-daybreak
       - openai/gpt-6.2-sol
-    # GPT-6.1 Sol, GPT-5.6 Sol and GPT-6.1 Terra keep their keys for any brief or saved session that
-    # still names them, and fall to GPT-6.2 Sol, Daybreak name first (dispatch://INFRA-3905). An
-    # `openai/*` step here would be the old model on API credits: the gateway allows gpt-6.1-terra 40M
-    # tokens a minute, where gpt-6.2-sol has 300M (Sami, 2026-12-21 00:33Z).
+      - openai/gpt-6.1-sol-flex
+    openai/gpt-6.2-sol:
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-6.1-sol:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
-    # openai-codex/gpt-5.5 was retired from the catalog; the resolver already
-    # matched it to gpt-5.6-terra, which has its own chain below.
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-5.6-sol:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
-      - anthropic/claude-opus-5-5
-      - anthropic/claude-opus-5
-      - anthropic/claude-opus-4-8:high
-      - anthropic/claude-opus-4-7:high
-      - anthropic/claude-opus-4-6:high
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-6.1-terra:
       - openai/gpt-6.2-sol-daybreak
       - openai-codex/gpt-6.2-sol
       - openai/gpt-6.2-sol
-      - anthropic/claude-opus-5-5
-      - anthropic/claude-opus-5
-      - anthropic/claude-opus-4-8:high
-      - anthropic/claude-opus-4-7:high
-      - anthropic/claude-opus-4-6:high
-      - anthropic/claude-sonnet-5-5
+      - openai/gpt-6.1-sol-flex
     openai-codex/gpt-5.6-luna:
       - openai/*
       - anthropic/claude-sonnet-5-5
@@ -344,40 +148,11 @@ retry:
       - anthropic/claude-opus-4-6:high
 task:
   maxRecursionDepth: 3
-  # The progress probe asks each running subagent of a top-level session for a percent and a
-  # line on what it does now, and each ask sends the agent's whole context. On 2026-11-16 those
-  # asks were 14% of sami-devbox's model usage, because they read only about 30% of that context
-  # from the prompt cache; Sami chose "Turn it off now" on
-  # dispatch://INFRA-4027/ask/e1be5d7e-c945-438b-b7aa-e1649ca8a9b4 (2026-11-16 19:41Z).
-  # The fix is in v18.18.6-sami.20261117-053702, and Sami said on 2026-11-17 to turn the probe on
-  # (dispatch://INFRA-4027/ask/32dc7c33-b1bd-49aa-9048-dd941ecb2b63). It is on in
-  # omp/config.probe.yml, which scripts/agent-session names only for a session of a release that
-  # holds the fix. It stays false in THIS file: a running session watches every PI_CONFIG_FILES
-  # entry and reads this key at each subagent start, so true here turns the unfixed probe on in
-  # every session that still runs an older release. Do not set it true here while a process of
-  # such a release runs on any machine.
   completionProbe: false
-  # task.softRequestBudget is deliberately ABSENT: the shipped default of 200 stands.
-  # Sami decided it on 2026-10-25 04:55Z, choosing "Keep 200" from options that
-  # included removing it and raising it to 1000, with the words "I do not care about
-  # 30 seconds" and "If you resume a subagent, it just continues"
-  # (dispatch://INFRA-315/ask/4e4326c7-be38-4b54-acc3-bdf525a9e662). The remedy for a
-  # stopped subagent is the PARENT RESUMING IT, which continues with its context --
-  # not a bigger budget.
-  #
-  # On 2026-11-04 this key was set to 0 at 09:38Z and to 5000 at 09:40Z, and removed
-  # again at 10:06Z, about half an hour in total. Both values reversed his written
-  # decision. The requesting lead cited a standing-rules line ("Never limit an agent's
-  # conversation") that carries no link to a decision, and then an issue's "Done means"
-  # line that is an agent's spec rather than his words; they found the real decision
-  # themselves and asked for the revert. Recorded here so nobody re-derives 0 or 5000
-  # from the same two sources: ask him instead.
+  capEffortAtParent: false
+  pendingJobs: block
+  crossInstance: false
   agentModelOverrides:
-    # These types named Opus 5.5 while the roles above ran on Opus 5 (2026-10-29 to 2026-11-01),
-    # because a lead measured that a weaker verdict changes the result: reviewer and the
-    # review-role types gate merges (Rocq speed's gates caught #1950's stale-cache key and #1958's
-    # box cap that night; task making's caught 4 defects in #1967 that tests missed), and a wrong
-    # pass there merges a defect. Every other agent type takes `task`, now Opus 5.5 as well.
     reviewer: anthropic/claude-opus-5-5:xhigh
     bug-finder: "@review"
     code-architect: anthropic/claude-opus-5-5:xhigh
@@ -390,82 +165,44 @@ task:
     test-analyzer: "@review"
     type-checker: anthropic/claude-opus-5-5:xhigh
     ux-designer: "@vision"
-    # 2026-11-17 — THE SECURITY REVIEW AGENT ALONE ON CLAUDE, UNTIL OPENAI APPROVES THEOREM'S
-    # ORGANIZATION FOR DAYBREAK RED (its cyber-access program). Sami, 07:07:07Z on
-    # dispatch://INFRA-3682/ask/69b3e36a-c5b4-411b-8e34-d79109f5cfb4: "Both, for a time". OpenAI
-    # refused nine of this agent's calls on cyber_policy from 05:46Z to 06:47Z, and repeated refusals
-    # can revoke the whole organization's access when no per-user safety_identifier is sent (the
-    # gateway sends none), which would take gpt-6.1-sol from every team. Every other role keeps its
-    # model. REVERT this line when Daybreak Red is approved: the agent's own frontmatter,
-    # model: ["@review"], then applies again.
     thermonuclear-deep-review: anthropic/claude-opus-5-5:xhigh
-    # 2026-11-12 — EVERY CLAUDE WORKLOAD ON OPUS 5.5 AT XHIGH. Sami, 2026-11-12T06:00:10Z
-    # (dispatch://INFRA-1393/comment/6d689bf2-526e-4224-86f6-56a585ce1267): "Unless we're actually running
-    # into rate limits, please just make sure that we bump everything up to the latest model version ...
-    # Essentially, just 5.5 and extra high reasoning." This replaces the 11-04 chore move below for
-    # task, scout, sonic and planner. Without a suffix omp runs `defaultThinkingLevel` (high), so each
-    # entry names :xhigh. The 11-04 note is kept as history.
-    # 2026-11-04 16:25Z — CHORE SUBAGENTS MOVE TO OPUS 5. This carries out Sami's own decision of
-    # 11-03 (dispatch://INFRA-481/ask/8af1836c): "Opus 5.5 only where the model is the point",
-    # with checks, bookkeeping, producers, routine ports and subagent chores on Opus 5 / 4.8.
-    # It is not a new decision and needed no new ask.
-    #
-    # Why now, measured by the infrastructure lead: the Opus 5.5 org limit (~20M uncached tokens
-    # a minute across both orgs) is saturated — last hour peaked at 48.2M, p50 16.5M, and 429s
-    # have run since 03:05Z. Team `box`, every omp agent on this devbox, is 25.1M of that peak
-    # and 3.5M of the p50, with 15,086 429s today. Opus 5 and 4.8 have 8-9.5M free per org.
-    #
-    # `task` is the default every agent type without its own entry inherits, so this one line
-    # moves the general subagent, scout, sonic and the rest. The entries above keep their models
-    # because a weaker verdict there changes the result.
     task: anthropic/claude-opus-5-5:xhigh
     scout: anthropic/claude-opus-5-5:xhigh
     sonic: anthropic/claude-opus-5-5:xhigh
-    # planner is listed ONLY to hold it where it was. Without this line it would inherit `task`
-    # and silently drop to Opus 5, which is not what the decision says: a plan is one of the places
-    # the model is the point. Anything else added to this file that must stay on 5.5 needs its
-    # own line for the same reason.
     planner: anthropic/claude-opus-5-5:xhigh
   isolation:
     merge: patch
     enabled: true
-# Shake runs first. With no model call, it swaps old tool output, and fenced or
-# XML blocks of 400+ tokens in any message, for recovery placeholders, so a paid
-# model-written summary runs only when shake cannot free enough (the shipped
-# default tries shake after handoff). A local method first also turns off
-# speculative background compaction, which speculates only on remote, handoff or
-# soft, so when shake cannot free enough a remote summary runs synchronously at
-# the threshold. AGENTC-1288, Sami, 2026-09-30.
 compaction:
-  methodOrder: [shake, remote, snapcompact, handoff, soft]
-  # No compaction.modelThresholds entry for GPT-6.1 Sol, removed at Sami's request on
-  # 2026-12-06. The fixed trigger "f250000" (2026-11-04) kept prompts under OpenAI's
-  # 272,000-token long-context price line, which bills the whole request at 2x input
-  # and 1.5x output. On a 1,050,000-token window it compacted Sol sessions at about
-  # 24%, and shake then freed only 60K-150K, so a session compacted again within
-  # minutes (dev-box transcripts of 2026-12-03 to 12-06, tokensBefore 251K-274K).
-  # Sol now compacts at the default, its window less the reserve, as Legion's pods do.
+  methodOrder: [remote, handoff, shake]
+  modelThresholds:
+    anthropic/*: f367000
+    anthropic/claude-opus-4-6*: f167000
+    anthropic/claude-sonnet-4-6*: f167000
+    openai/*: f244800
+    openai/gpt-6.2-sol*: f450000
+    openai/gpt-6.1-sol*: f450000
+    openai/gpt-6.1-terra*: f450000
+    openai-codex/*: f244800
+    openai-codex/gpt-6.2-sol*: f450000
+    openai-codex/gpt-6.1-sol*: f450000
+    openai-codex/gpt-6.1-terra*: f450000
+  idleEnabled: true
+  idleThresholdTokens: 200000
+  idleTimeoutSeconds: 3600
+  idleMethodOrder: [remote, handoff, shake]
 advisor:
   enabled: true
-# omp's own interceptor stays on in this shared file: a session that predates the experiments
-# extension's bash gate (experiments/bash-gate*.ts) has no other bash gate.
 bashInterceptor:
   enabled: true
-# The status-line git integration (branch, dirty counts, PR) re-runs
-# `git status --porcelain --untracked-files=normal` as a child process every
-# 2-3 s per session; in agent-c that is ~150k filesystem calls and 0.45 s per
-# run, and parsing its output churns the native allocator (AGENTC-814). Sami
-# does not read the footer's branch or counts.
+bash:
+  reapBackground: false
 git:
   enabled: false
 memory:
   backend: mnemopi
 mnemopi:
   scoping: per-project-tagged
-  # Only deliberate saves are stored: the retain and learn tools, and an explicit
-  # `/memory enqueue`. autoRetain would store a raw transcript slice every 4 user
-  # turns and at session exit; those slices outranked deliberate saves in recall
-  # (AGENTC-1305).
   autoRetain: false
   polyphonicRecall: true
   enhancedRecall: true
@@ -478,19 +215,7 @@ doubleEscapeAction: tree
 extendedContext: true
 dev:
   autoqaConsent: granted
-# omp's setup wizard shows every scene newer than this number at each interactive start that is
-# not a resume, and holds the session's first prompt until a person answers it. Its answer goes
-# only to the profile's own config.yml (setupVersion, update.auto), which this committed value
-# overrides, so the wizard came back at every start. The pinned releases since
-# v18.18.6-sami.20261110-032522 have setup version 3, whose one new scene is "Keep omp up to
-# date" (measured 2026-11-17 on that release and on v18.18.6-sami.20261117-053702: with 2 here a
-# fresh session, one started with a prompt included, stops at that scene; with 3 it does not).
-# Keep this equal to the pinned release's CURRENT_SETUP_VERSION
-# (packages/tui/src/setup/setup-version.ts in the fork).
 setupVersion: 3
-# The update check asks upstream (can1357/oh-my-pi) and `omp update` would
-# `mise upgrade github:can1357/oh-my-pi` - the fork's pin in mise.toml is the
-# only version of record; no banner steering a session toward upstream.
 startup:
   checkUpdate: false
 display:
@@ -500,200 +225,60 @@ display:
   collapseCompacted: false
 tui:
   resizeScrollback: preserve
-# No inline word predictions (dim ghost text after the cursor, accepted with
-# Tab). The default, auto, predicts from prompt history on every platform.
+  screen: fullscreen
 spelling:
   autocomplete: "off"
-# Ready sessions join the attention queue (omp/extensions/attention-queue.ts,
-# scripts/tmux-attention) instead of ringing the bell: under tmux each of these
-# writes an OSC 9 plus a BEL, Ghostty asks the desktop for attention, and
-# Pop!_OS moves focus to that window.
 completion:
   notify: "off"
 ask:
   notify: "off"
+  timeout: 300
 error:
   notify: "off"
-# Sami's rules (~/.omp/agent/SAMI-RULES.md, installers/omp.sh) must reach task subagents: AGENTS.md is dropped for them, CLAUDE.md refused here.
-contextFiles:
-  extra:
-    - SAMI-RULES.md
+pty:
+  notify: "off"
+features:
+  yieldToAsk: "off"
 skills:
-  ignoredSkills:
-    - ce-commit-push-pr
-    - ce-work
-    - ce-worktree
-    - lfg
-    # writing-agent-skills (plugins/sjawhar) is the one skill-writing skill.
-    # These three give other rules for the same work, so an agent that loads
-    # one beside it gets two procedures. writing-skills is superpowers'.
-    # skill-creator matches the dotfiles copy and Anthropic's plugin by name.
-    # The dotfiles copies of skill-creator and skill-evals also set
-    # disable-model-invocation, which hides them in Claude Code too.
-    - writing-skills
-    - skill-creator
-    - skill-evals
-    # Sami, 2026-11-02: he no longer uses the time-tracker tool this skill is
-    # built on, and its recaps were the ones he called garbage. Its replacement
-    # is plugins/sjawhar/skills/writing-a-standup-recap, which drafts from
-    # pull requests, Dispatch records and his own past feedback. The two load
-    # on the same words, so both cannot stay. time-tracker's other two skills
-    # (todo, weekly-review) are untouched.
-    - daily-standup
-    # Dropped because their live (shortened) descriptions, what a session
-    # actually sees in its skills list, trigger on work that doesn't need
-    # Pulumi: pulumi-overview fires on any cloud/SaaS task and can silently
-    # provision a Pulumi Cloud account (CLAUDE.md requires asking before
-    # creating an account on an outside platform); pulumi-esc leads with
-    # generic secrets/environments/OIDC triggers that overlap using-secrets,
-    # even though it also names Pulumi stack config; package-usage and
-    # pulumi-context-api fire on generic cross-stack/package-audit questions
-    # with no Pulumi mention at all.
-    - package-usage
-    - pulumi-context-api
-    - pulumi-esc
-    - pulumi-overview
-    - sentry-android-sdk
-    - sentry-browser-sdk
-    - sentry-cocoa-sdk
-    - sentry-code-review
-    - sentry-create-alert
-    - sentry-dotnet-sdk
-    - sentry-feature-setup
-    - sentry-fix-issues
-    - sentry-go-sdk
-    - sentry-nestjs-sdk
-    - sentry-nextjs-sdk
-    - sentry-node-sdk
-    - sentry-otel-exporter-setup
-    - sentry-php-sdk
-    - sentry-pr-code-review
-    - sentry-react-native-sdk
-    - sentry-react-sdk
-    - sentry-ruby-sdk
-    - sentry-sdk-setup
-    - sentry-sdk-skill-creator
-    - sentry-sdk-upgrade
-    - sentry-setup-ai-monitoring
-    - sentry-svelte-sdk
-    - sentry-workflow
-    # The ctx-memory plugin (omp/plugins/package.json) ships the ingest cycle's
-    # procedure beside the reading skill. Only the scheduled cycle runs it, in
-    # its own image; a session here reads the graph with ctx-memory.
-    - ctx-memory-ingest
-# 1-hour prompt-cache entries (dispatch://INFRA-1058). Without it omp writes 5-minute entries on an API key, so a
-# session idle 5-60 minutes (waiting on a reviewer, a job, a subagent) writes its whole context again. Here, not in
-# the machine-local config.local.yml: shims/omp loads that file for the default profile only, so `--profile pbc`
-# never had it, and two rewrites of it on 2026-11-03 dropped it. It reaches every provider: omp/models.yml turns off
-# the per-token OpenAI flags `long` would change (12h/24h retention at a higher write price); openai-codex and Google
-# ignore it, and on Anthropic it marks `ttl: 1h` only where the model's compat has supportsLongCacheRetention.
+  customDirectories:
+    - ~/src/dojo/skills
+    - ~/.dotfiles/plugins/sjawhar/skills
+    - ~/.dotfiles/.secrets/dotfiles/skills
+    - ~/.dotfiles/vendor/gh-stack/skills
+    - ~/.dotfiles/vendor/pup/skills
+    - ~/.dotfiles/plugins/cursor-harvest/skills
+    - ~/.dotfiles/vendor/sentry-for-ai/skills
+    - ~/.dotfiles/vendor/sentry-cli/plugins/sentry-cli/skills
+    - ~/src/core-context/skills
+    - ~/.omp/skill-farms/agent-c
+    - ~/.dotfiles/vendor/compound-engineering/skills
+    - ~/.dotfiles/vendor/compound-writing/skills
+    - ~/.dotfiles/vendor/typesafe-ai/skills
+    - ~/.dotfiles/vendor/pulumi-agent-skills/pulumi/skills
+    - ~/.dotfiles/vendor/pulumi-agent-skills/migration/skills
+    - ~/.dotfiles/vendor/pulumi-agent-skills/delegation/skills
 providers:
   cacheRetention: long
+  cacheWarmingStrategy: keepalive
+  streamIdleTimeoutSeconds: 300
+  streamFirstEventTimeoutSeconds: 300
   anthropic:
     serverSideFallback: true
-    # Sent only when the primary is Fable/Mythos. Every entry must be in that
-    # primary's allowed_fallback_models (GET /v1/models/<id> with the
-    # server-side-fallback-2026-06-01 beta), or the whole request 400s. On
-    # 2026-09-22 both Fable 5 and 5.1 allow only claude-opus-5 and claude-opus-4-8;
-    # claude-opus-5-5 is not a valid target. At most three entries; order = preference.
-    # Bare model ids only: this list is sent to Anthropic as is, and an effort suffix
-    # (`claude-opus-4-8:high`) is no model id, so the whole request 400s and every
-    # Fable call walks the client chain instead (2026-11-12 to 2026-11-14, measured
-    # on claude-fable-5, 5-1 and 5-2).
     serverSideFallbackModels:
       - claude-opus-5
       - claude-opus-4-8
 composer:
   shape: box
+  predictions: false
 isolation:
   backend: auto
-# Off (omp's default is on, dispatch://INFRA-3990). On, the bash tool runs every `git worktree add`
-# as `omp worktree add`, which reflink-copies the whole source checkout: each other session's tree
-# under `.worktrees/` too, its `.git` file still naming that tree's admin directory, so git in the
-# copy works on the original's index and HEAD. The call never reaches shims/git, so the new tree
-# gets no AGENTC-431 lock, and a copy the bash timeout cuts short stays as a partial tree with no
-# `.git` (78 GB at one path on 2026-11-16). Off, `git worktree add` reaches git as typed, and
-# `github pr_checkout` and `/wt` check out plainly.
 worktree:
   clone: false
 codexResets:
   autoRedeem: "yes"
-# dispatch://INFRA-339: pi-envoy exports DISPATCH_HOST, DISPATCH_SESSION_ID and
-# ENVOY_CONFIG_FILE for the session, and Legion panes get DISPATCH_URL; the
-# Python eval kernel drops every variable outside its allowlist, so `dispatch`
-# from an eval cell failed with "DISPATCH_HOST is not set". This admits them.
-# Read by omp v18.12.2-sami.20261025-065250 and later; older builds load the
-# file and leave the key unread.
-# extensions/session-env.ts exports the session's identity for child processes:
-# OMP_SESSION_ID (agent-secrets, scripts/envoy, nested omp, shims/git's
-# Omp-Session trailer) and JJ_CONFIG (jj's Omp-Session trailer and the
-# cross-session immutable_heads() guard); PI_COMMIT_TRAILERS passes already as
-# a PI_ variable. Admitting both names gives a command run from an eval cell
-# the identity it gets from bash. omp sets neither variable itself, so this
-# belongs here, not in omp's built-in allowlist. GH_CONFIG_DIR (session-env.ts,
-# scripts/agent-session) is the gh config directory with no login of the user's:
-# without it a kernel's gh reads ~/.config/gh, and on 2026-11-02T00:07Z an eval
-# cell's `gh pr review --approve` approved a pull request as the user that way.
-# GOOGLE_APPLICATION_CREDENTIALS (same two places) names the machine's own
-# Google identity: without it a kernel's google.auth.default() reads the
-# well-known ADC file, which is the user's own login on sami-rocqperf.
-# The cache directories scripts/agent-session and .bashrc set on the big disk
-# (dispatch://INFRA-613) did not reach a kernel either. On 2026-11-21 a fresh
-# kernel had none of the eight below while its omp parent had them all, and its
-# CARGO_HOME was mise's ~/.cargo default. `go test` runs from eval cells used
-# Go's default ~/.cache/go-build, which grew to 475 GB with no cap. Each name is
-# a cache path, not a secret. UV_LINK_MODE goes with UV_CACHE_DIR (agent-session
-# says why). mise's python3 shim keeps a CARGO_HOME it is given and sets
-# ~/.cargo only when there is none.
-# The rest of the session environment those two set, for the same reason: the
-# session's own TMPDIR root and Go build tree (AGENT_SESSION_SCRATCH, GOTMPDIR,
-# which session-scratch-reap removes with the session), mise's store and cache
-# (MISE_DATA_DIR, MISE_CACHE_DIR), the browser downloads (PLAYWRIGHT_BROWSERS_PATH,
-# PUPPETEER_CACHE_DIR) and npm's global prefix (NPM_CONFIG_PREFIX). Without
-# PLAYWRIGHT_SKIP_BROWSER_GC a `playwright install` from an eval cell deletes
-# every browser whose links it cannot read in the browsers directory agent boxes
-# share (.bashrc says why); on 2026-11-21 a fresh kernel had none of the eight.
-# dispatch://INFRA-7414: an Envoy or Dispatch call from an eval cell through
-# `dispatch envoy-credential`, or any client that takes the broker route from
-# its environment, carries a broker token only when that client reaches the
-# secrets broker. The route to it is named here variable by variable: every
-# variable the broker client reads (BROKER_VARIABLES in legion
-# packages/cipher-client/src/environment.ts; the agent-secrets CLI for the helper
-# socket) except the github-actions pair below and HOME and XDG_STATE_HOME, which
-# the kernel has already. They are the broker URL; the machine's identity kind,
-# audience, token file, pool audience and account and device-login file; the
-# sign-in client's id and secret file, sign-in directory, issuer and person; the
-# helper socket; a box's or pod's key directory; the session's name and
-# projects; PERSON_SIGNIN_TRADE; and DOTFILES_AGENT_SECRETS_URL, broker-url.sh's
-# record that lets a changed broker.env replace an inherited URL. Legion sets
-# PERSON_SIGNIN_TRADE=off on each pane and its controller. The controller and a
-# pane that runs as the operator share the operator's HOME, where the sign-in
-# record lives (a pane that runs as its own user has that user's HOME), and the
-# setting makes them trade this machine's identity and not the operator's
-# sign-in; without it an eval cell there would act in Dispatch as the operator
-# while the bash tool would not. None of them holds a secret: a secret stays in
-# the file a path names. No AGENT_SECRETS_ prefix, so
-# AGENT_SECRETS_SIGNIN_CLIENT_SECRET, the one name that does hold a secret (set
-# only in the broker server's own container), stays out, as does the
-# github-actions kind's ACTIONS_ID_TOKEN_REQUEST_TOKEN. On 2026-12-20 eight
-# Python runners on sami-devbox had none of the six AGENT_SECRETS_ variables
-# their omp parent had, so those calls went with no credential.
-# DOTFILES_DIR (same issue) names the dotfiles checkout where it is not
-# ~/.dotfiles: a pod of Sami's image keeps it at /opt/sami/dotfiles, and its omp
-# gets DOTFILES_DIR from the image's launcher (devpods/omp-real in
-# theorem-labs/sami). The broker credential commands of gws/accounts.json and
-# mailbox.toml load "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh":
-# from an eval cell with no DOTFILES_DIR, where there is no ~/.dotfiles, they
-# would stop at that line before they ask the broker.
-# GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP (same issue) name
-# Google's metadata server through the host's relay: an agent box on a Google
-# VM gets them (scripts/agentbox), and so does the host once
-# installers/agent-identity.sh switches it. The broker client's metadata
-# identity reads GCE_METADATA_HOST (outside its BROKER_VARIABLES list), gcloud
-# GCE_METADATA_ROOT and google-auth all three; without them a client in an eval
-# cell asks metadata.google.internal directly, for the VM's attached account,
-# where the bash tool gets the relay's.
 eval:
+  tools:
+    enabled: true
   envPassthrough:
     names:
       - OMP_SESSION_ID
@@ -712,6 +297,10 @@ eval:
       - GOTMPDIR
       - MISE_DATA_DIR
       - MISE_CACHE_DIR
+      - MISE_GLOBAL_CONFIG_FILE
+      - MISE_CARGO_HOME
+      - MISE_RUSTUP_HOME
+      - RUSTUP_HOME
       - PLAYWRIGHT_BROWSERS_PATH
       - PLAYWRIGHT_SKIP_BROWSER_GC
       - PUPPETEER_CACHE_DIR
@@ -742,3 +331,13 @@ eval:
     prefixes:
       - DISPATCH_
       - ENVOY_
+
+grep:
+  contextBefore: 1
+  contextAfter: 3
+async:
+  printWake: false
+tools:
+  commands: false
+session:
+  captureProviderRequests: true

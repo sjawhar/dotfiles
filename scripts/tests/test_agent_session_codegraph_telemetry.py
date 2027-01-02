@@ -80,7 +80,7 @@ class Listener:
         posts = self.posts
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802 (the http.server name)
+            def do_POST(self) -> None:  # noqa: N802
                 posts.append(self.rfile.read(int(self.headers.get("content-length", "0"))))
                 self.send_response(204)
                 self.end_headers()
@@ -156,7 +156,6 @@ class AgentSessionCodegraphTelemetry(unittest.TestCase):
         self.assertEqual(listener.posts, [], "codegraph sent telemetry from an agent session")
         self.assertFalse((self.root / ".codegraph").exists(), "codegraph recorded usage in an agent session")
 
-        # The control: the same index, another HOME with no stored choice, no agent-session.
         shutil.rmtree(project / ".codegraph", ignore_errors=True)
         other_home = self.root / "control-home"
         other_home.mkdir()

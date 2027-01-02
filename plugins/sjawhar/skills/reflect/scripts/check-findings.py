@@ -32,8 +32,6 @@ import re
 import sys
 from pathlib import Path
 
-# The headings build-records.py writes. A section of his words runs to the next one of these, so a
-# heading inside a message of his (pasted markdown) does not cut it short.
 SECTION = r"^## (?:SAMI'S MESSAGE|His message|Sami's previous message|Before:|After:|The issue thread)"
 SAMI_SECTION = re.compile(rf"^## (?:SAMI'S MESSAGE|His message)[^\n]*\n(.*?)(?={SECTION}|\Z)", re.M | re.S)
 SAMI_LINE = re.compile(rf"^\[L\d+ [^\]]*\] SAMI:\n(.*?)(?=^\[L\d+|{SECTION}|\Z)", re.M | re.S)
@@ -43,9 +41,6 @@ ESCAPED = {"\\n": " ", "\\t": " ", "\\r": " ", '\\"': '"', "\\'": "'", "\\\\": "
 
 def norm(s: str) -> str:
     s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
-    # A quote he or a reader copied carries shapes the record writes differently: a non-breaking
-    # or typographic hyphen, markdown bold around a phrase, a shell-escaped single quote, and a
-    # second round of JSON escaping. 86% of the 2026-11-08 run's 404 flags were these, not misquotes.
     s = s.replace("\u2011", "-").replace("\u2010", "-").replace("\u2013", "-").replace("\u2014", "-")
     s = s.replace("**", "").replace("'\\''", "'").replace("\\\\n", " ").replace('\\\\"', '"')
     return re.sub(r"\s+", " ", s).strip().strip('"').strip()

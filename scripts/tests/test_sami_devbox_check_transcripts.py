@@ -27,9 +27,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "devbox" / "sami-devbox-check"
 LAG = timedelta(seconds=30000)
 
-# The store: one id per line in $STORE. The id query is answered with each of those ids that the
-# query text names, under the header TSVWithNames writes. Any other query is the newest-start
-# query. $TQ_FAIL makes every call fail as tq does when the store cannot be reached.
 TQ = r"""#!/bin/bash
 [[ "$1" == sql ]] || exit 2
 echo "tq: warning: last load from machcsl-gcp-1 14 days ago" >&2
@@ -97,7 +94,7 @@ class OwnSessionsTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("ok "), lines)
         self.assertIn("holds each of the 5 newest", lines[0])
-        self.assertIn(max(names), lines[0])  # the newest probe: the latest start
+        self.assertIn(max(names), lines[0])
 
     def test_a_store_behind_this_machine_fails_and_names_what_it_lacks(self) -> None:
         old = self.add(LAG + timedelta(days=15), 1)
@@ -114,7 +111,7 @@ class OwnSessionsTest(unittest.TestCase):
 
     def test_a_session_younger_than_the_bar_is_not_asked_for(self) -> None:
         held = self.add(LAG + timedelta(hours=1), 1)
-        self.add(LAG - timedelta(minutes=30), 2)  # not in the store yet, and need not be
+        self.add(LAG - timedelta(minutes=30), 2)
         self.hold(held)
         lines, fails = self.run_line()
         self.assertEqual(fails, 0, lines)
@@ -122,7 +119,7 @@ class OwnSessionsTest(unittest.TestCase):
 
     def test_only_the_newest_probes_are_asked_for(self) -> None:
         names = [self.add(LAG + timedelta(minutes=10 * i), i) for i in range(1, 61)]
-        self.hold(*names[:50])  # the 50 youngest starts
+        self.hold(*names[:50])
         lines, fails = self.run_line()
         self.assertEqual(fails, 0, lines)
         self.assertIn("holds each of the 50 newest", lines[0])
@@ -134,7 +131,7 @@ class OwnSessionsTest(unittest.TestCase):
         held = self.add(LAG + timedelta(hours=3), 1)
         parent = self.sessions / "-src" / held.removesuffix(".jsonl")
         parent.mkdir()
-        (parent / session_name(self.now - LAG - timedelta(hours=1), 2)).write_text("{}\n")  # depth 3: a subagent
+        (parent / session_name(self.now - LAG - timedelta(hours=1), 2)).write_text("{}\n")
         (self.sessions / "-src" / "notes.jsonl").write_text("{}\n")
         (self.sessions / "-src" / "2026-11-20T16-55-50-382Z_not-an-id.jsonl").write_text("{}\n")
         self.hold(held)

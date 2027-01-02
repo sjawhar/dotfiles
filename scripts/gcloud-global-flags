@@ -1,33 +1,5 @@
 #!/usr/bin/python3
 ''''exec python3 "$0" "$@" # '''
-# The line above is a shell command and a Python string at once. Started as
-# "bash gcloud-global-flags" or "sh gcloud-global-flags", a shell reads it as
-# "exec python3 <this file> <args>" and hands the file to Python before it can
-# read the next line; Python reads it as a string and moves on. Nothing below
-# may be shell syntax a shell would run: a shell once read this file's old
-# docstring, ran the command quoted in it, and started an SDK update that
-# broke the shared install. Keep backticks and dollar-paren out of this file.
-#
-# Print the global-flag table of shims/gcloud, read from an installed Cloud SDK.
-#
-# The shim has to classify a gcloud command path the way gcloud does, consuming
-# each global flag's value wherever it appears, or a flag's value poses as a
-# command word and the box-identity protections miss the command. That table is
-# the SDK's, so it is generated from the SDK's own root parser rather than from
-# its documentation: "gcloud --help" omits the hidden globals (--assert,
-# --http-timeout, --universe-domain) and every generated --no- form.
-#
-#     python3 scripts/gcloud-global-flags [--sdk-root DIR] [--check | --json]
-#
-# With no flag it prints the two bash arrays to paste into shims/gcloud.
-# --check compares them with the arrays the shim declares now and exits 1 on any
-# difference, naming it: run it after any SDK components update. --json prints
-# every flag with its value count, the form of the offline test fixture
-# shims/tests/gcloud_global_flags_<version>.json.
-#
-# It loads the SDK in-process through the SDK's own bundled interpreter, so it
-# reads the real parser rather than re-implementing it, and it needs no
-# credentials: building the CLI touches no configuration and makes no request.
 
 import argparse
 import json
@@ -44,7 +16,6 @@ SHIM = pathlib.Path(__file__).resolve().parent.parent / "shims" / "gcloud"
 VALUE_ARRAY = "GCLOUD_GLOBAL_VALUE_FLAGS"
 BOOLEAN_ARRAY = "GCLOUD_GLOBAL_BOOLEAN_FLAGS"
 
-# Runs under the SDK's bundled interpreter, inside its own lib/ import root.
 _EXTRACT = """
 import json, os, sys
 lib = os.path.join(sys.argv[1], "lib")
@@ -74,8 +45,6 @@ def sdk_flags(sdk_root: pathlib.Path) -> dict[str, object]:
     with tempfile.TemporaryDirectory() as scratch:
         script = pathlib.Path(scratch) / "extract.py"
         script.write_text(_EXTRACT, encoding="utf-8")
-        # A private HOME and CLOUDSDK_CONFIG: building the CLI must not read or
-        # create anything in the caller's real gcloud configuration directory.
         result = subprocess.run(
             [str(python), str(script), str(sdk_root)],
             env={

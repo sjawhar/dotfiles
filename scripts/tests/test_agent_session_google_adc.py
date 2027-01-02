@@ -135,7 +135,6 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_CACHE_HOME": str(self.root / "cache"),
             "CLOUDSDK_CONFIG": str(self.gcloud),
-            # Not a Google VM unless a case says so: a closed port (scripts/on-google-vm).
             "GCE_METADATA_HOST": "127.0.0.1:9",
             "GCE_METADATA_IP": "127.0.0.1:9",
             "GCE_METADATA_TIMEOUT": "1",
@@ -151,7 +150,6 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
         return json.loads(result.stdout.splitlines()[-1])
 
     def test_without_the_session_the_well_known_file_is_the_users_login(self) -> None:
-        # Control: what an agent process got before this change.
         self.assertEqual(self.agent({}, through_session=False)["kind"], USER)
 
     def test_a_session_acts_as_the_box_identity(self) -> None:
@@ -193,7 +191,7 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
         """After the switch the metadata server a session reads is the box's relay, which serves dev-box@ with tokens
         it mints (scripts/agentbox-gce-metadata-relay, installers/agent-identity.sh). google-auth's metadata-server
         credential, refreshed, names dev-box@ and carries the relay's minted token, not the VM's own."""
-        metadata = MetadataStub.start()  # the VM's own account, dev-sjawhar@
+        metadata = MetadataStub.start()
         self.addCleanup(metadata.stop)
         iam = IamCredentialsStub.start()
         self.addCleanup(iam.stop)
@@ -233,7 +231,6 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
 
     @unittest.skipUnless((LIVE_GCLOUD / "box_credential_config.json").is_file(), "this machine has no box identity")
     def test_live_this_machines_session_mints_as_the_box_account(self) -> None:
-        # The machine's own gcloud config dir, read only: google-auth writes nothing there.
         out = self.agent({"CLOUDSDK_CONFIG": str(LIVE_GCLOUD)}, "--refresh")
         self.assertEqual(out["kind"], EXTERNAL)
         self.assertEqual((out["service_account_email"], out["tokeninfo_email"]), (LIVE_ACCOUNT, LIVE_ACCOUNT))

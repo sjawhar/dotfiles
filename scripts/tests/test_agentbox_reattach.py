@@ -42,21 +42,6 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# One container, whose state is $STUB_STATE: `running`, `exited N` or `gone`. Every call is logged
-# to $STUB_LOG. Docker does not answer a read (`ps`, `inspect`: exit 1, no output) while STUB_DOWN
-# is set, and for the first $STUB_DOWN_READS reads.
-#   run      notes the box's name; with STUB_RUN_UNTIL set it waits (60 s at most) until that file
-#            exists; then ends as STUB_RUN_END says: `eof` (the client loses dockerd: status 125,
-#            the container runs on), `eof-stopped N` (status 125, and the container is `exited N`,
-#            as when dockerd stops it), or `exit N` (the box's command ended with N).
-#   attach   logs whether the box's directory and runtime directory exist, then ends as
-#            STUB_ATTACH_END says: `exit N` (the box ends with N while attached) or `eof` (status 1,
-#            the container runs on).
-#   ps       `--format {{.State}}` prints the container's state word, `{{.Names}}` its name;
-#            nothing for a container that is gone.
-#   rm       forgets the container. kill, with STUB_KILL_RELEASES set, makes STUB_RUN_UNTIL.
-# With STUB_LAST_READ_GATE set, the first `ps` after box_client said it gives up (the launcher's own
-# last read) logs `last read waits` and waits (60 s at most) until that file exists.
 DOCKER_STUB = r'''
 echo "docker $*" >>"$STUB_LOG"
 state="$(cat "$STUB_STATE")"
@@ -122,8 +107,6 @@ esac
 exit 0
 '''
 
-# The steps of `new` that need a real host are no-ops; mount_args makes the key dir and the box's
-# runtime dir; the host has no broker. close_box is the real one.
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_network() { :; }\n"
     "ensure_forwarders() { :; }; check_box_disk_space() { :; }\n"
@@ -151,17 +134,12 @@ class Fixture(unittest.TestCase):
         self.state.write_text("running\n", encoding="utf-8")
         stubs = self.root / "bin"
         write_stub(stubs, "docker", DOCKER_STUB)
-        # A real pause, short: the launcher's own polls sleep while the client lives. With
-        # STUB_PAUSE_GATE set, box_client's pause before an attach (`sleep 5`) logs `pause waits`
-        # and lasts until that file exists (60 s at most).
         write_stub(stubs, "sleep", 'echo "sleep $*" >>"$STUB_LOG"\n'
                    'if [[ -n "${STUB_PAUSE_GATE:-}" && "$*" == 5 ]]; then\n'
                    '    echo "pause waits" >>"$STUB_LOG"\n'
                    '    for _ in $(seq 600); do [[ -e "$STUB_PAUSE_GATE" ]] && break; /bin/sleep 0.1; done\n'
                    'fi\n'
                    'exec /bin/sleep 0.02')
-        # With STUB_DATE_GATE set, the first `date -u +%FT%TZ` after box_client's first state read
-        # (the time of its first log line) logs `date waits` and waits (60 s at most) for that file.
         write_stub(stubs, "date", 'if [[ -n "${STUB_DATE_GATE:-}" && "$*" == "-u +%FT%TZ" ]] \\\n'
                    '    && grep -q "^docker ps " "$STUB_LOG" && ! grep -qx "date waits" "$STUB_LOG"; then\n'
                    '    echo "date waits" >>"$STUB_LOG"\n'
@@ -174,8 +152,6 @@ class Fixture(unittest.TestCase):
         write_stub(stubs, "git", "exit 0")
         write_stub(stubs, "agent-secrets", "exit 1")
         self.env = {
-            # These tests can run INSIDE a box, and the script takes its in-box paths when it
-            # finds the box identity file; pointed at a path that does not exist.
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
             "HOME": str(self.home),

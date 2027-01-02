@@ -1,53 +1,16 @@
 #!/bin/bash
 # git-worktree-shim: locate Git 2.56 global options and expand its non-shell aliases before
-# dispatching; in an agent session, refuse a bare `git worktree prune` outside a
-# throwaway repository, lock every `git worktree add`, let `git worktree remove` past a
-# lock of ours and no further, give every commit an omp session makes its Omp-Session trailer
-# where it does now, refuse every `git push`, the one jj runs included, that would create on the
-# remote a branch whose name starts with a person token (scripts/person-branch-guard), and keep
-# a pruning `git fetch` from deleting the destination of a short-named refspec.
-# From inside an agent box every other box's worktree path looks missing, so a
-# prune there deletes live sessions' registrations in the shared store
-# (AGENTC-431: 17 bare prunes on 2026-09-26, from five boxes). A locked
-# registration survives a prune. Everything else goes straight to the real git.
-# A git that hands a call back to this shim by exec (a test's fake that runs it again by its path)
-# is not chosen again, and a chain of passes, a fake that runs it as a child included, is refused
-# past 8 hops with a named error. DOTFILES_GIT_SHIM may change which git the shim picks, never
-# which checks run.
 set -euo pipefail
 
-# This shim's own directory, through a link to it: a caller may run the shim by a link in a
-# directory of its own, and scripts/ and git-hooks/ are beside the shim, not beside the link
-# (shims/tests/test_shim_moved_home.py).
 _shim_dir="${BASH_SOURCE[0]}"
 [[ ! -L "$_shim_dir" ]] || _shim_dir="$(command -p readlink -f -- "$_shim_dir")"
 _shim_dir="${_shim_dir%/*}"
 
-# The Python this shim runs, by path and in isolated mode (-I), never a python3 on PATH: that is mise's shim, and
-# under CI=true (omp's bash tool) mise trusts the checkout's `.mise.toml`, whose `[env]` ran its `_.source` script and
-# the sitecustomize.py its PYTHONPATH names inside this shim (measured 2026-11-23). It needs only the standard library.
 _py=/usr/bin/python3
 
 LOCK_REASON="agent session: locked on add (AGENTC-431)"
-# The lock shims/jj puts on a workspace's git worktree when this shim did not lock it
-# already (a `jj workspace add` outside an agent session). Ours as well.
 JJ_LOCK_REASON="jj shim: locked on add (AGENTC-431)"
 
-# A git that hands the call back to this shim re-enters it: in the same pid, a test's fake git
-# that execs, by its path, the git it found on PATH, which is this shim where the shim comes
-# first, run with a PATH that holds the fake and not this shim (a Legion test's fake old git and
-# this shim exec'd each other about 120 times in one pid until the test's 30 s limit killed it,
-# 2026-11-21); in a new pid each time, a fake that runs that git as a child. DOTFILES_GIT_SHIM
-# ("<pid> <hops> <git>:<git>…", as DOTFILES_GH_SHIM in shims/gh) names every git this shim has
-# handed the call to in that pid, and how many passes through this shim the chain of processes
-# above has made. A pass in that pid skips each git named, and any path to the same file, so the
-# call reaches the git past them or fails. The hop count stops the loop the skip cannot see, a new
-# pid each time: the pass past _max_hops refuses with exit 127 and one line. The deepest chain that
-# is no loop has about four (a wrapper's hand-off, the pass it hands back, jj's git, a nested test
-# suite's git); 8 leaves room for that, as in shims/gh.
-# The marker changes only which git a pass hands the call to. It never turns a check off: every
-# pass, the first or one a git handed back, runs every check below on the call it got (a set
-# marker is the caller's to set, so it must give nothing a caller could not get otherwise).
 _max_hops=8
 _handed=""
 read -r _marker_pid _marker_hops _marker_handed <<< "${DOTFILES_GIT_SHIM:-}"
@@ -66,11 +29,6 @@ handed_back() {
     return 1
 }
 
-# The first git on PATH past this shim, judged by content like shims/gh, and not one that handed
-# the call back. Entries before the shim's own (`-ef`: its directory however PATH spells it)
-# already had their turn: a wrapper there that hands off positionally (knives gh's jj-bookmark
-# wrapper) would otherwise be chosen again and the two exec each other forever.
-# A PATH that does not carry this shim is scanned whole, then the system dirs.
 real_git() {
     local IFS=':'
     local dir candidate header seen_self=0 first_above=""
@@ -95,7 +53,6 @@ real_git() {
         echo "$first_above"
         return
     fi
-    # A caller that builds its own PATH may leave the real binary off it.
     for candidate in /usr/bin/git /usr/local/bin/git /bin/git; do
         [[ -f "$candidate" && -x "$candidate" ]] || continue
         header=""
@@ -113,12 +70,8 @@ if ! _real="$(real_git)"; then
 fi
 _handed="${_handed:+$_handed:}$_real"
 export DOTFILES_GIT_SHIM="$$ $((_marker_hops + 1)) $_handed"
-# The shim's own tools (cat, awk, realpath, mktemp) must exist even when the
-# caller's PATH omits the system dirs; appending keeps the caller's dirs first.
 PATH="$PATH:/usr/bin:/bin"
 
-# Same test as shims/gh: an omp session, an agentbox session, or anything
-# launched with the gh-app routing include.
 agent_context() {
     [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
@@ -126,23 +79,6 @@ agent_context() {
         v="GIT_CONFIG_VALUE_$i"
         [[ "${!v:-}" == *gh-app-routes.gitconfig ]] && return 0
     done
-    # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
-    # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
-    # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
-    # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
-    # account show`) is an agent's, not a person's. The session's terminal decides, not this
-    # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive
-    # login, tmux's for every pane) and every process of it shares it, so a pipe into one command of
-    # it (`echo x | az …`, git handing its credential helper the request) is still the person's,
-    # where testing this command's own stdin made it an agent's. A tmux server started before
-    # .tmux.conf carried SSH_TTY gives its panes SSH_CONNECTION without SSH_TTY, and on that alone
-    # Sami's own pane was taken for an agent's (INFRA-4089). /dev/tty opens only in a session with
-    # a terminal; `true`, not `:`, since a failed redirection of a special builtin ends a
-    # POSIX-mode bash. AGENT_SHIM_PERSON=1 is the person's escape for a deliberate
-    # non-interactive SSH command of their own (INFRA-1538).
     if [[ -n "${SSH_CONNECTION:-}" && -z "${SSH_TTY:-}" && "${AGENT_SHIM_PERSON:-}" != 1 ]] &&
         ! { true < /dev/tty; } 2> /dev/null; then
         AGENT_CONTEXT_VIA_SSH=1
@@ -150,9 +86,6 @@ agent_context() {
     fi
     return 1
 }
-# Git 2.56's handle_options() globals, the release installers/git.sh installs (its GIT_LINE). Each
-# value is value syntax|changes environment|value collection. The reader below is the one place that
-# applies this grammar before a subcommand.
 declare -A git_global_options=(
     [-p]='no-value|0|'
     [--paginate]='no-value|0|'
@@ -187,10 +120,6 @@ declare -A git_global_options=(
     [--version]='stop|0|'
 )
 
-# Read Git 2.56's global options from the array named by $1. It leaves i at the subcommand,
-# records the effective configuration entries and -C directories in their order, and says whether
-# an alias changed Git's environment. A query, an unknown option, or a missing value has no
-# subcommand; help and version retain Git's historical index for their caller.
 git_read_global_options() {
     local -n read_args="$1"
     local option entry name syntax changes collection value config_name environment
@@ -278,8 +207,6 @@ git_read_global_options() {
     return 0
 }
 
-# Git v2.56's commands[] table in git.c, as `git --list-cmds=builtins` lists it. Builtins run before
-# aliases, and avoiding the alias lookup keeps ordinary commands at their existing process cost.
 git_builtin() {
     case "$1" in
         --help | -h | --version | -v | add | am | annotate | apply | archive | backfill | bisect | blame | branch | bugreport | \
@@ -303,8 +230,6 @@ git_builtin() {
     return 1
 }
 
-# The builtins of that table marked DEPRECATED, as `git --list-cmds=deprecated` lists them. Git
-# 2.56's run_argv reads an alias of such a name before it runs the builtin.
 git_deprecated_builtin() {
     case "$1" in
         pack-redundant | whatchanged) return 0 ;;
@@ -312,11 +237,9 @@ git_deprecated_builtin() {
     return 1
 }
 
-# Use the shared reader on alias words too: Git leaves an alias whose global
-# option changes its environment, help or version to the real binary.
 git_alias_changes_environment() {
     local saved_i=$i changed stopped
-    # shellcheck disable=SC2034 # The reader takes this array's name.
+    # shellcheck disable=SC2034
     local -a alias_options=("$@")
     git_read_global_options alias_options
     changed=$git_global_environment_changed
@@ -325,11 +248,6 @@ git_alias_changes_environment() {
     ((changed || stopped))
 }
 
-# Expand ordinary aliases with Git's split_cmdline rules. A shell alias starts with `!`; Git
-# delegates it to a shell, so it stays outside this shim's commit and push dispatch. Git 2.56's
-# run_argv (git.c) reads the alias of a deprecated builtin first; for any other name it tries a
-# builtin, then an external `git-<name>` from its exec path or PATH, and reads the alias only when
-# neither exists, so a name that is an external command is left to git unexpanded.
 git_external_command() {
     local exec_path
     exec_path="$("$_real" "${args[@]:0:i}" --exec-path 2> /dev/null)" || exec_path="$("$_real" --exec-path 2> /dev/null)" || exec_path=""
@@ -484,16 +402,6 @@ fi
 git_expand_aliases
 git_read_global_options args
 
-# A pass a git handed the call back to gets it as the pass before rewrote it: with a last
-# `-c core.hooksPath=` at the git-hooks/ of this shim. Read as the caller's choice, that hooks path
-# turned off the trailer hook of a merge, pull, cherry-pick or revert, and its second copy kept the
-# hook from finding the hook git would otherwise run. Such a hooks path, a git-hooks/ beside a copy
-# of this shim (its git carries the marker), is a shim's own and never the caller's: an entry
-# spelled as this shim writes it, `-c core.hooksPath=<dir>`, is dropped here, and this pass adds
-# its own again wherever it adds one. A caller that names one that way gets this shim's checks, as
-# with no hooks path at all; another spelling (`--config-env`, another case of the key) stays the
-# caller's hooks path, as any hooks path the caller sets is.
-# Bash alone reads it, so an ordinary call pays one loop over its -c entries.
 shim_hooks_dir() {
     local header=""
     [[ "$1" == */git-hooks ]] && [[ -f "${1%/*}/git" ]] || return 1
@@ -523,9 +431,6 @@ for config in "${git_global_configs[@]}"; do
 done
 set -- "${args[@]}"
 
-# A caller who selects a hooks path owns that command, and the trailer hook does not run. The shared
-# reader gives this loop only complete -c and --config-env entries, after it has skipped every
-# other global option's separate value.
 caller_hooks_path=0
 for config in "${git_global_configs[@]}"; do
     [[ "${config%%=*}" != [Cc][Oo][Rr][Ee].[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh] ]] || {
@@ -534,37 +439,55 @@ for config in "${git_global_configs[@]}"; do
     }
 done
 
+from_jj() {
+    local exe
+    exe="$(readlink "/proc/$PPID/exe" 2> /dev/null)" || return 1
+    exe="${exe% (deleted)}"
+    [[ "${exe##*/}" == jj ]]
+}
+
+push_scan() {
+    local k a c options=1
+    push_help=0 push_dry=0
+    for ((k = i + 1; k < ${#args[@]}; k++)); do
+        a="${args[k]}"
+        if ((options)); then
+            case "$a" in
+                -- | --end-of-options) options=0; continue ;;
+                -h | --help) push_help=1; return 0 ;;
+                --*=*) continue ;;
+                -n) push_dry=1; continue ;;
+                --dr*) if [[ --dry-run == "$a"* ]]; then push_dry=1; fi; continue ;;
+                --no-dr*) if [[ --no-dry-run == "$a"* ]]; then push_dry=0; fi; continue ;;
+                --rep* | --rece* | --recu* | --e* | --pu*)
+                    if [[ --repo == "$a"* || --receive-pack == "$a"* || --recurse-submodules == "$a"* || --exec == "$a"* ||
+                        --push-option == "$a"* ]]; then
+                        k=$((k + 1))
+                    fi
+                    continue
+                    ;;
+                --*) continue ;;
+                -?*)
+                    c="${a#-}"
+                    [[ "${c%%o*}" != *h* ]] || { push_help=1; return 0; }
+                    [[ "${c%%o*}" != *n* ]] || push_dry=1
+                    [[ "${c%%o*}o" != "$c" ]] || k=$((k + 1))
+                    continue
+                    ;;
+            esac
+        fi
+        ((options)) || return 0
+    done
+}
+
 is_agent=0
 if agent_context; then
     is_agent=1
 fi
-# Say so when the SSH rule, and not a session marker, made this an agent's call: the agent-session
-# rules below (the session trailer, the worktree lock, the prune refusal, the branch-name refusal)
-# are otherwise silent about why, and a person whose own non-interactive ssh command this is needs
-# the escape named.
 if [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
     echo "git shim: non-interactive SSH, so an agent's call, under the agent-session rules (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
 
-# A commit made from an omp session carries `Omp-Session: <id>`, the trailer
-# session attribution reads; omp/extensions/session-env.ts exports the id, and
-# jj commits get the same trailer from its JJ_CONFIG overlay. A missing or
-# malformed id adds nothing: attribution may be absent, never wrong.
-# scripts/omp-session-trailer says yes everywhere unless the checkout sets
-# `git config omp.sessionTrailer false`, or the repository is a throwaway one (its
-# common directory under a temporary root, such as a test's mkdtemp, and no remote but
-# local paths under one: scripts/throwaway-repository.sh).
-# - `git commit`: git's own --trailer adds it, so the repository's hooks and
-#   commit signing run exactly as they would without it, and
-#   `ifexists=addIfDifferent` keeps an amend from repeating it.
-# - `git merge`, `pull`, `cherry-pick`, `revert` take no --trailer, so they run
-#   with `core.hooksPath` at shims/git-hooks/, whose prepare-commit-msg adds the
-#   same line; then every hook name there runs the hook git would have run
-#   without that override (git-hooks/hook). A rebase (`pull --rebase`) keeps each
-#   replayed commit's message as it was. A caller's own `-c core.hooksPath`
-#   stands, and that command gets no trailer.
-# An ordinary alias is expanded first, so it gets the trailer of the command it names. A commit
-# made through a shell alias (`!…`), `git rebase`, `git am` or `git commit-tree` carries none.
 session_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 ((is_agent)) || exec "$_real" "$@"
 case "${args[i]:-}" in
@@ -578,17 +501,6 @@ case "${args[i]:-}" in
         fi
         ;;
 esac
-# A fetch with pruning on (`fetch.prune`, set in this repo's .gitconfig, or --prune)
-# deletes the destination of a command-line refspec whose source is not a full ref
-# name, such as `git fetch origin b:refs/remotes/origin/b`, instead of updating it,
-# whenever that destination already exists, and exits 0: every second run leaves it
-# missing (git 2.43.0, 2026-11-02, and 2.56.1, 2026-12-17; `+b:…`, tags, `HEAD:…` and a
-# refs/heads/ destination too). Prune never deletes anything else for refspecs without a `*`:
-# a source the remote lacks fails the fetch first. So when every command-line
-# refspec is such a one and one of them has that form, the fetch runs with a last
-# --no-prune, and no refspec changes. A glob or negative refspec beside it, refspecs
-# on stdin (--stdin) or `--multiple` leave the fetch as it was, as does a fetch from
-# a URL with fetch.pruneTags, whose tag pruning --no-prune would also stop.
 if [[ "${args[i]:-}" == fetch ]]; then
     fetch_fix=0 positional=0 opts=1 end=${#args[@]}
     for ((k = i + 1; k < ${#args[@]}; k++)); do
@@ -619,58 +531,13 @@ if [[ "${args[i]:-}" == fetch ]]; then
     exec "$_real" "${args[@]:0:end}" --no-prune "${args[@]:end}"
 fi
 
-# Only `worktree` and `push` read on: the push gate below sits past this exec,
-# so every other command runs without bash parsing it.
 [[ "${args[i]:-}" == worktree || "${args[i]:-}" == push ]] || exec "$_real" "$@"
 
-from_jj() { # true when the process that ran this git is jj, also a jj binary replaced since it started
-    local exe
-    exe="$(readlink "/proc/$PPID/exe" 2> /dev/null)" || return 1
-    exe="${exe% (deleted)}"
-    [[ "${exe##*/}" == jj ]]
-}
-# person_branch_gate TOOL: refuses a push that would create on the remote a branch whose name starts with a
-# person token. scripts/person-branch-guard decides, from the push's own arguments and the remote's answer
-# to a dry run of it, and prints the refusal with TOOL's prefix and hint: `jj` for the push jj runs, else
-# `git`. Its exit 3 refuses; any other failure of it, or a missing guard, lets the push go on with one notice.
-# A request for help pushes nothing and is not checked: `-h`, alone or in a short-option cluster before any
-# `o` (`-uh`, `-hv`, not `-oh`, whose `h` is the value of `-o`), or `--help`, before the first `--` or
-# `--end-of-options`, either of which ends git's options, returns at once, since git then prints its usage or
-# opens the push help. A dry run creates nothing and is not checked either; that is also how the guard's own
-# dry run, which reaches this shim on jj's path, passes. Before that first `--` or `--end-of-options`, `-n`
-# and `--dry-run` set it, `--no-dry-run` clears it, and the last one wins. git takes a long option from each
-# prefix it finds unambiguous, so `--dr` to `--dry-run` set it too and `--no-dr` to `--no-dry-run` clear it.
-# A short-option cluster (`-un`) sets it when it holds `n` before any `o`, whose value is the rest
-# of the cluster, or the next argument when `o` ends it. The argument after --repo, --receive-pack,
-# --recurse-submodules, --exec and --push-option, each also from its shortest prefix git takes (`--rep`,
-# `--rece`, `--recu`, `--e`, `--pu`), and after a lone `-o` is a value and is skipped.
 person_branch_gate() {
-    local tool="$1" k a c dry=0 rc=0
+    local tool="$1" rc=0
     local helper="$_shim_dir/../scripts/person-branch-guard"
-    for ((k = i + 1; k < ${#args[@]}; k++)); do
-        a="${args[k]}"
-        case "$a" in
-            -- | --end-of-options) break ;;
-            -h | --help) return 0 ;;
-            -n) dry=1 ;;
-            --dr*) if [[ --dry-run == "$a"* ]]; then dry=1; fi ;;
-            --no-dr*) if [[ --no-dry-run == "$a"* ]]; then dry=0; fi ;;
-            --rep* | --rece* | --recu* | --e* | --pu*)
-                if [[ --repo == "$a"* || --receive-pack == "$a"* || --recurse-submodules == "$a"* ||
-                    --exec == "$a"* || --push-option == "$a"* ]]; then
-                    k=$((k + 1))
-                fi
-                ;;
-            --*) ;;
-            -?*)
-                c="${a#-}"
-                [[ "${c%%o*}" != *h* ]] || return 0
-                [[ "${c%%o*}" != *n* ]] || dry=1
-                [[ "${c%%o*}o" != "$c" ]] || k=$((k + 1))
-                ;;
-        esac
-    done
-    ((!dry)) || return 0
+    push_scan
+    ((!push_help && !push_dry)) || return 0
     if [[ ! -x "$helper" ]]; then
         printf 'error: git shim: the branch-name check is missing (%s); the push goes on.\n' "$helper" >&2
         return 0
@@ -683,7 +550,6 @@ person_branch_gate() {
     esac
 }
 if [[ "${args[i]}" == push ]]; then
-    # The branch-name refusal is an agent session's alone: a person's push went to git above.
     if from_jj; then person_branch_gate jj; else person_branch_gate git; fi
     exec "$_real" "$@"
 fi
@@ -691,13 +557,6 @@ fi
 verb="${args[i + 1]:-}"
 rest=("${args[@]:i+2}")
 
-# Exits as `git worktree remove` without --force would refuse the tree at $1 (spelled $2 by
-# the caller), returns 0 when it would go on, 1 when it cannot tell. git's own check
-# (check_clean_worktree in builtin/worktree.c) refuses a tree holding a checked-out
-# submodule, or anything `git status --porcelain --ignore-submodules=none` lists there. The
-# double --force a lock of ours takes skips that check too, so this runs it first, each git
-# with the GIT_DIR and GIT_WORK_TREE git's check gives its own `git status`, so a GIT_DIR or
-# index the caller exported cannot point it at another repository.
 tree_git() {
     (
         unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE
@@ -706,15 +565,14 @@ tree_git() {
 }
 git_would_remove() {
     local tree="$1" given="$2" gd gitlinks path status populated=0
-    [[ -e "$tree" ]] || return 0 # git checks only a tree that is still there
+    [[ -e "$tree" ]] || return 0
     gd="$(tree_git "$tree" rev-parse --absolute-git-dir 2> /dev/null)" || return 1
     if [[ -d "$gd/modules" ]]; then populated=1; fi
-    # Read to EOF, as the lookup below does; a failed listing means "cannot tell".
     gitlinks="$(tree_git "$tree" -c core.quotePath=false ls-files --stage | awk '$1 == "160000"')" || return 1
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue
         path="${path#*$'\t'}"
-        if [[ "$path" == \"* ]]; then return 1; fi # a name git had to quote: cannot tell
+        if [[ "$path" == \"* ]]; then return 1; fi
         if [[ -e "$tree/$path/.git" ]]; then populated=1; fi
     done <<< "$gitlinks"
     if ((populated)); then
@@ -728,12 +586,6 @@ git_would_remove() {
     fi
 }
 
-# Succeeds when the repository's common directory (its store of worktree registrations) lies
-# under a temporary root of this session, where no other session or box can register a
-# worktree: a throwaway repository a test made with mkdtemp. Both sides are resolved through
-# symlinks (git 2.43 already prints the common directory resolved; realpath keeps that true
-# for a git that does not) and compared by whole path components, so /tmpfoo is not under
-# /tmp. A root that resolves to / would allow everything and is skipped.
 prune_common=""
 prune_is_safe() {
     local root user
@@ -776,15 +628,6 @@ EOF
         exec "$_real" "${args[@]:0:i+2}" --lock --reason "$LOCK_REASON" "${rest[@]}"
         ;;
     remove)
-        # A tree carrying an agent add-lock (this shim's, or shims/jj's, exactly) is removed with
-        # the lock on: two --force is git's own way past a lock, and git then deletes the lock
-        # with the registration, while every refusal leaves it where it was. Taking the lock off
-        # first, as this shim used to, left the tree unlocked whenever git refused, as it does
-        # for uncommitted work. Any other lock stands.
-        #
-        # The worktree is the last non-option argument; options end at `--`. The --force count
-        # is git's: one skips git's clean check, two its lock check too, `--no-force` starts
-        # again. A count this misses only adds a check.
         force=0 target="" opts=1
         for a in "${rest[@]}"; do
             if ((opts)); then
@@ -799,24 +642,6 @@ EOF
         done
         ((force < 2)) && [[ -n "$target" ]] || exec "$_real" "$@"
 
-        # Which registration git will remove, found as git's find_worktree finds it: first a
-        # trailing part of a registered path, at a directory boundary, that names one tree only
-        # (`remove wt`, `remove nest/wt`); else the path read from where every `-C` leaves git,
-        # in order (an empty one changes nothing), compared with each registered path after
-        # both are resolved. Read from the shim's own directory instead, a tree named by its
-        # name or from another directory carried a lock the shim never saw.
-        #
-        # The listing is read whole, into a variable. A reader that stops early (an awk `exit`
-        # on its first match, as an earlier version had) closes the pipe while git is still
-        # writing; once the porcelain outgrows the pipe (121 worktrees give 19 KB, and this
-        # box's pipes drop to 8 KiB past pipe-user-pages-soft) git dies of SIGPIPE and
-        # `set -o pipefail` kills the shim before git runs. That was observed once on the shared
-        # legion store (2026-09-30), and left a half-registered worktree.
-        #
-        # The `|| true` is the guard that matters: this lookup only DECIDES whether to let git
-        # past the lock, so any failure of it (a git that cannot read the store, a locked
-        # `packed-refs`, a cause nobody found) must degrade to "leave the lock alone" and let the
-        # real git run, never to a shim that exits before the user's own command runs.
         listing="$("$_real" "${args[@]:0:i}" worktree list --porcelain || true)"
         paths=() locks=()
         while IFS= read -r line; do

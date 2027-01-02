@@ -27,8 +27,6 @@ class RunUserMode(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             run_base = root / "run"
-            # mount_args stops at the first host thing a test machine need not have (the
-            # secretsd socket); the runtime dir is made before that, which is what is asserted.
             script = ('umask 002\nsource "%s"\nRUN_BASE="%s"\ndie() { exit 0; }\n'
                       'mount_args agentbox-modetest >/dev/null 2>&1 || true\n' % (AGENTBOX, run_base))
             done = subprocess.run(
@@ -40,8 +38,6 @@ class RunUserMode(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             run_user = run_base / "agentbox-modetest/run-user"
             self.assertTrue(run_user.is_dir(), f"mount_args made no runtime dir: {done.stderr}")
-            # The box's key dir is beside run-user/ and bound on its own (box_keydir); the
-            # run-user/agent-secrets mount point stays private too.
             keydir = run_base / "agentbox-modetest/agent-secrets"
             for path in (run_user, run_user / "secretsd", run_user / "agent-secrets", keydir):
                 self.assertEqual(oct(path.stat().st_mode & 0o777), "0o700", path)

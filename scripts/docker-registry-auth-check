@@ -52,7 +52,6 @@ def main() -> int:
     if not isinstance(helpers, dict) or not isinstance(auths, dict):
         return report(f"Docker configuration {config} has invalid credential maps")
 
-    # A present empty per-registry helper selects file auth, not the global store.
     helper = helpers[args.registry] if args.registry in helpers else data.get("credsStore", "")
     if helper is None:
         helper = ""

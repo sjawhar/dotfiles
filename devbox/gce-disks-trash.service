@@ -1,0 +1,15 @@
+[Unit]
+Description=Delete the scratch /tmp and /var/tmp of earlier boots, which devbox/gce-disks moved aside
+After=multi-user.target gce-disks.service
+ConditionPathIsMountPoint=/mnt/scratch
+ConditionPathIsDirectory=/mnt/scratch/.gce-disks-trash
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/rm -rf --one-file-system -- /mnt/scratch/.gce-disks-trash
+
+[Install]
+WantedBy=multi-user.target

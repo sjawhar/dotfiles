@@ -1,6 +1,6 @@
 ---
 name: resolve-conflicts
-description: "Use when a rebase, merge or branch integration leaves conflicts, before you merge main into a branch, when moves or renames conflict, or when you check a rebuilt PR head that has no conflict markers."
+description: "Use when a rebase, merge or branch integration leaves conflicts, when moves or renames conflict, or when you check a rebuilt PR head that has no conflict markers."
 ---
 
 # Resolve conflicts

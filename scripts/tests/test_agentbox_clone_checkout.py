@@ -113,7 +113,6 @@ def test_the_first_launch_makes_the_template_and_a_box_clone_with_its_working_tr
     assert repo.git(clone, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert repo.git(clone, "rev-parse", "HEAD") == upstream
     assert repo.git(clone, "status", "--porcelain") == ""
-    # The clone is a repository of its own, not a worktree of the template.
     own = repo.git(clone, "rev-parse", "--path-format=absolute", "--git-common-dir")
     assert Path(own).resolve() == (clone / ".git").resolve()
 
@@ -131,7 +130,6 @@ def test_a_second_launch_fetches_a_new_upstream_commit_and_its_box_clone_has_it(
     assert repo.git(second, "rev-parse", "HEAD") == new
     assert (second / "f").read_text(encoding="utf-8") == "y\n"
     assert repo.git(second, "status", "--porcelain") == ""
-    # The first box's clone is its own repository: the template's refresh leaves it where it was.
     assert repo.git(first, "rev-parse", "HEAD") == old
     assert (first / "f").read_text(encoding="utf-8") == "x\n"
 

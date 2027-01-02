@@ -64,7 +64,6 @@ class PasteTarget(unittest.TestCase):
             stubs / "wl-paste",
             'if [ "${1:-}" = --list-types ]; then echo image/png; else printf PNGDATA; fi',
         )
-        # The upload lands in a per-host directory, so a test sees which machine got the file.
         write_executable(
             stubs / "ssh",
             f'host="${{@: -2:1}}"; echo "ssh $host" >> "{self.log}"\n'

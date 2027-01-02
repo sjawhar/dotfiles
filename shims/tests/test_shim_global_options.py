@@ -13,7 +13,6 @@ from test_jj_lock_shim import real_jj
 REAL_GIT = "/usr/bin/git"
 SHIMS = Path(__file__).resolve().parents[1]
 
-# name, accepted argv before the command, result kind, command arguments, working directory
 GLOBAL_OPTIONS = (
     ("-p", ("-p",), "top", ("rev-parse", "--show-toplevel"), "repo"),
     ("--paginate", ("--paginate",), "top", ("rev-parse", "--show-toplevel"), "repo"),
@@ -54,8 +53,6 @@ GLOBAL_OPTIONS = (
     ("--version", ("--version",), "stop", ("rev-parse", "--show-toplevel"), "repo"),
 )
 
-# Every Git global option appears here. The expected alias behavior comes from
-# real Git; this list only says which option forms Git accepts.
 ALIAS_GLOBAL_OPTIONS = (
     ("-p", (("-p",),)),
     ("--paginate", (("--paginate",),)),
@@ -96,8 +93,6 @@ ALIAS_GLOBAL_OPTIONS = (
     ("--version", (("--version",),)),
 )
 
-# Rejected forms are as important as accepted forms: a future permissive reader must not move the
-# command past an option Git itself rejects.
 REJECTED_OPTIONS = (
     ("-C attached", ("-C.", "rev-parse", "--show-toplevel"), "repo", "rejected"),
     ("-c attached", ("-ctest.probe=value", "config", "--get", "test.probe"), "repo", "rejected"),
@@ -278,9 +273,6 @@ class GitGlobalOptions(unittest.TestCase):
         return {word.strip() for word in pattern.replace("\\\n", " ").split("|")}
 
     def test_the_builtin_tables_are_the_installed_gits(self) -> None:
-        # Git reads an alias only for a name that is no builtin, or a deprecated one (run_argv), so a table that misses
-        # a builtin expands an alias git never reads, and one that misses a deprecated builtin leaves an alias git
-        # expands to git unread. The help and version options are the shim's own entries.
         for function, listing in (("git_builtin", "builtins"), ("git_deprecated_builtin", "deprecated")):
             with self.subTest(listing=listing):
                 real = self.real(f"--list-cmds={listing}", cwd=self.repo, check=True)
@@ -313,8 +305,6 @@ JJ_FLAG_GLOBAL_OPTIONS = (
 
 JJ_STOP_GLOBAL_OPTIONS = ("-h", "--help", "-V", "--version")
 
-# The last row is a valid Clap option parse whose value fails jj's config
-# validation. The reader still identifies root and does not read --dry-run.
 JJ_REJECTED_GLOBAL_OPTIONS = (
     ("long value attached without equals", ("--repository{other}", "root"), ""),
     ("boolean with equals", ("--quiet=true", "root"), ""),

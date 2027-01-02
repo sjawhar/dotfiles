@@ -1,0 +1,94 @@
+#!/bin/bash
+set -euo pipefail
+
+NMRS_REMOTE=https://github.com/freedesktop-rs/nmrs
+NMRS_REV=2e4e53282d8ad915175bfa4c16880d81a8bff88b
+APPLETS=$HOME/Code/cosmic-applets
+BIN=$HOME/.local/libexec/cosmic-applets
+CMD=$HOME/.local/libexec/cosmic-applet-network
+DESKTOP_ID=com.system76.CosmicAppletNetwork.desktop
+DESKTOP_DIR=$HOME/.local/share/applications
+
+error() {
+    printf 'build-cosmic-applet-network: %s\n' "$*" >&2
+    exit 1
+}
+
+write_desktop_entry() {
+    local src=/usr/share/applications/$DESKTOP_ID dst=$DESKTOP_DIR/$DESKTOP_ID tmp
+    grep -q '^Exec=' "$src" || error "$src has no Exec line"
+    mkdir -p "$DESKTOP_DIR"
+    tmp=$(mktemp "$dst.XXXXXX")
+    {
+        printf '# Written by build-cosmic-applet-network from %s: Exec runs the patched build.\n' "$src"
+        sed "s|^Exec=.*|Exec=$CMD|" "$src"
+    } >"$tmp"
+    if cmp -s "$tmp" "$dst"; then
+        rm -f "$tmp"
+    else
+        mv "$tmp" "$dst"
+        echo "Wrote $dst"
+    fi
+}
+
+force=false
+[[ ${1:-} == --force ]] && force=true
+
+status=$(dpkg-query -W -f='${db:Status-Status} ${Version}' cosmic-applets)
+if [[ $status != "installed "* ]]; then
+    echo "cosmic-applets is ${status%% *}; building once dpkg has configured it"
+    exit 0
+fi
+pkgver=${status#installed }
+rev=${pkgver##*~}
+
+if ! $force && [[ -x $BIN && "$(cat "$BIN.pkgver" 2>/dev/null)" == "$pkgver" ]]; then
+    ln -sfn cosmic-applets "$CMD"
+    write_desktop_entry
+    echo "The patched build matches cosmic-applets $pkgver"
+    exit 0
+fi
+if ! $force && [[ "$(cat "$BIN.failed" 2>/dev/null)" == "$pkgver" ]]; then
+    error "the build for cosmic-applets $pkgver failed before; run with --force to try again"
+fi
+
+on_exit() {
+    local status=$1
+    ((status == 0)) && return
+    printf '%s\n' "$pkgver" >"$BIN.failed"
+    notify-send -u critical "cosmic-applet-network build failed" \
+        "No patched build for cosmic-applets $pkgver; the panel keeps the older one. See: journalctl --user -u cosmic-applet-network-rebuild" \
+        2>/dev/null || true
+}
+trap 'on_exit $?' EXIT
+
+[[ -d $APPLETS ]] || git clone -q https://github.com/pop-os/cosmic-applets "$APPLETS"
+git -C "$APPLETS" fetch -q origin
+git -C "$APPLETS" checkout -q -- Cargo.lock
+git -C "$APPLETS" checkout -q --detach "$rev"
+
+nmrs_ver=$(sed -n '/^name = "nmrs"$/{n;s/^version = "\(.*\)"$/\1/p;}' "$APPLETS/Cargo.lock")
+[[ $nmrs_ver == 3.5.13 ]] \
+    || error "cosmic-applets $rev locks nmrs ${nmrs_ver:-(none)}, not 3.5.13; check whether it has freedesktop-rs/nmrs#635"
+
+mkdir -p "$APPLETS/.cargo"
+cat >"$APPLETS/.cargo/config.toml" <<EOF
+# Written by build-cosmic-applet-network: nmrs with freedesktop-rs/nmrs#635.
+[patch.crates-io]
+nmrs = { git = "$NMRS_REMOTE", rev = "$NMRS_REV" }
+EOF
+grep -qx '/.cargo/' "$APPLETS/.git/info/exclude" || echo '/.cargo/' >>"$APPLETS/.git/info/exclude"
+
+(cd "$APPLETS" && nice -n 19 cargo build --release -p cosmic-applets)
+grep -qF "source = \"git+$NMRS_REMOTE?rev=$NMRS_REV#$NMRS_REV\"" "$APPLETS/Cargo.lock" \
+    || error "the build's Cargo.lock does not take nmrs from $NMRS_REV"
+install -D -m 755 "$APPLETS/target/release/cosmic-applets" "$BIN"
+printf '%s\n' "$pkgver" >"$BIN.pkgver"
+rm -f "$BIN.failed"
+ln -sfn cosmic-applets "$CMD"
+write_desktop_entry
+echo "Installed $BIN for cosmic-applets $pkgver"
+
+for pid in $(pgrep -u "$(id -u)" -fx "($CMD|cosmic-applet-network)" || true); do
+    kill "$pid"
+done

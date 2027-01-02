@@ -25,10 +25,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # git as installers/git.sh installs it on sami-devbox: ppa:git-core/ppa at its GIT_LINE, the release
-    # shims/git reads as. The runner's own git comes from that PPA, at the release its image was built
-    # with (1:2.56.1-0ppa1~ubuntu24.04.1 in run 44964156792); installers/git.sh upgrades an older one and
-    # fails on a newer one, as it would on a dev box.
     - name: git as installers/git.sh installs it, and the suite's Ubuntu packages
       shell: bash
       env:
@@ -46,10 +42,6 @@ runs:
           sudo apt-get update -q
           sudo apt-get install -y -q "${packages[@]}"
         fi
-    # mise as installers/mise.sh installs it on a dev box: at the version it pins, into bin/, with
-    # mise.toml linked as its global configuration, so a test that resolves a pin from outside the
-    # checkout finds it. --skip-mise: the next step installs only the pins the suite calls. MISE_DATA_DIR
-    # is the absolute path .bashrc sets, so a test that moves HOME keeps mise's installs.
     - name: mise, as installers/mise.sh installs it
       shell: bash
       run: |
@@ -64,10 +56,6 @@ runs:
         [[ "$(readlink "$HOME/.config/mise/config.toml")" == "$GITHUB_WORKSPACE/mise.toml" ]] ||
           { echo "mise's global configuration is not mise.toml" >&2; exit 1; }
         echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
-    # The pins, each command's directory on PATH ahead of the runner's own, as .bashrc's
-    # `mise activate` puts it. uv first: mise installs the pipx: pins with it. The token is for
-    # mise's release lookups (the shared anonymous rate limit is too low). It is in this step's
-    # environment alone, and this step runs mise alone (see the description for the caller's part).
     - name: mise's pins
       shell: bash
       env:
@@ -88,11 +76,6 @@ runs:
           [[ -x "$found" ]] || { echo "mise names no $binary: '$found'" >&2; exit 1; }
           printf '%s\n' "${found%/*}" >> "$GITHUB_PATH"
         done
-    # The Google Cloud SDK at ~/.gcloud/google-cloud-sdk, where sami-devbox installs it: the version
-    # and sha256 installers/gcloud-sdk.sh pins. That installer also sets the installation property
-    # core/disable_file_logging; this does not, so test_gcloud_reader.py's
-    # test_the_real_gcloud_writes_no_log_file sees what gcloud does without
-    # the property, which on sami-devbox would hide a caller that did not turn file logging off.
     - name: the Cloud SDK installers/gcloud-sdk.sh pins
       shell: bash
       run: |
@@ -109,9 +92,6 @@ runs:
         rm "$tarball"
         [[ "$(cat "$HOME/.gcloud/google-cloud-sdk/VERSION")" == "$version" ]] ||
           { echo "$HOME/.gcloud/google-cloud-sdk is not $version" >&2; exit 1; }
-    # No gh, az, gcloud, bq, gsutil or pulumi in the system directories, where sami-devbox has none:
-    # the runner's own copies answered there before the pinned ones (the moved-HOME panes of
-    # shims/tests/test_shim_moved_home.py search /usr/local/bin:/usr/bin:/bin).
     - name: no runner copy of a pinned command line
       shell: bash
       run: |

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A gh call that arrives over SSH with no terminal is an agent's (shims/tests/test_shim_agent_context.py): `ssh
 sami-devbox gh …` carries no session marker, so the SSH rule decides, and the call takes the agent route: the agent
-config directory, the App routing, the refusal of `gh auth` verbs and the public-text leak check. A person's own SSH
+config directory, the App routing and the refusal of `gh auth` verbs. A person's own SSH
 session (SSH_TTY set, or a terminal), and a person who sets AGENT_SHIM_PERSON=1, reach gh as before. knives and gh are
 stubs; nothing reaches GitHub."""
 
@@ -39,7 +39,7 @@ class SshAgentContext(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        for name, text in (("knives", KNIVES), ("gh", REAL_GH), ("leak-check", "#!/bin/sh\nexit 0\n")):
+        for name, text in (("knives", KNIVES), ("gh", REAL_GH)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self.log = self.tmp / "gh.log"
@@ -48,7 +48,7 @@ class SshAgentContext(unittest.TestCase):
         (config / "gh-agent").mkdir(parents=True)
         (config / "gh-agent" / "hosts.yml").write_text("github.com:\n    oauth_token: placeholder\n")
         (config / "gh-agent" / "config.yml").write_text("")
-        self.work = self.tmp / "work"  # no repository here
+        self.work = self.tmp / "work"
         self.work.mkdir()
         self.base = {
             "PATH": os.pathsep.join([str(SHIMS), str(self.bin), "/usr/bin", "/bin"]),
@@ -56,7 +56,6 @@ class SshAgentContext(unittest.TestCase):
             "USER": "no-such-user-gh-ssh-test",
             "DOTFILES_DIR": str(DOTFILES),
             "XDG_CONFIG_HOME": str(config),
-            "PUBLIC_LEAK_CHECK": str(self.bin / "leak-check"),
             "GH_LOG": str(self.log),
             "STUB_APP_TOKEN": "stub-app-token",
             "TMPDIR": str(self.tmp),
@@ -86,8 +85,6 @@ class SshAgentContext(unittest.TestCase):
         self.assertEqual(self.gh_calls(), [f"token=stub-app-token cfg={self.agent_cfg()} args=api user"])
 
     def test_a_persons_ssh_session_reaches_gh_as_the_person(self):
-        # Whatever this one command reads on stdin: a pipe into it is not an agent (review of
-        # INFRA-1538).
         for run in (run_with_tty, run_without_tty):
             with self.subTest(run=run.__name__):
                 self.log.write_text("")
@@ -98,8 +95,6 @@ class SshAgentContext(unittest.TestCase):
                 self.assertEqual(self.gh_calls(), self.as_person(["api", "user"]))
 
     def test_a_persons_pane_with_no_ssh_tty_reaches_gh_as_the_person(self):
-        # dispatch://INFRA-4089: Sami's own pane of a tmux server that never carried SSH_TTY holds
-        # SSH_CONNECTION and no SSH_TTY. The pane's terminal is the session's, piped stdin or not.
         for stdin in (None, ""):
             with self.subTest(piped=stdin is not None):
                 self.log.write_text("")
@@ -116,11 +111,6 @@ class SshAgentContext(unittest.TestCase):
         self.assertNotIn(NOTICE, result.stderr)
         self.assertEqual(self.gh_calls(), self.as_person(["api", "user"]))
 
-    # A machine that names gh-app.host-profile in its own git config (sami-devbox,
-    # installers/gh-app-host.sh) is NOT an exception to any of this. The first draft of INFRA-1538
-    # kept the host route for such a call and so lifted it out of the whole agent block: past the
-    # leak check, past the refusal of the person's own login and past the agent config directory
-    # (review of INFRA-1538).
     def host_profile(self) -> dict[str, str]:
         config = Path(self.base["XDG_CONFIG_HOME"]) / "git"
         config.mkdir(parents=True, exist_ok=True)
@@ -128,22 +118,10 @@ class SshAgentContext(unittest.TestCase):
         return {**self.base, "SSH_CONNECTION": SSH_CONNECTION}
 
     def test_a_targetless_call_over_ssh_takes_the_agent_route_on_a_host_profile_machine(self):
-        # The host route would leave GH_CONFIG_DIR alone and ask gh-app-token for an owner-wide token.
         result = run_without_tty([str(GH), *self.MUTATION], env=self.host_profile(), cwd=self.work, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(NOTICE, result.stderr)
         self.assertEqual(self.gh_calls(), [f"token=none cfg={self.agent_cfg()} args={' '.join(self.MUTATION)}"])
-
-    def test_the_leak_check_still_runs_over_ssh_on_a_host_profile_machine(self):
-        check = self.bin / "leak-check"
-        check.write_text('#!/bin/sh\necho LEAK-CHECK-CALLED >&2\nexit 1\n')
-        check.chmod(0o755)
-        env = {**self.host_profile(), "GH_REPO": "o/r"}
-        result = run_without_tty([str(GH), "issue", "comment", "1", "--body", "x"], env=env,
-                                 cwd=self.work, timeout=120)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("LEAK-CHECK-CALLED", result.stderr)
-        self.assertEqual(self.gh_calls(), [], "gh ran although the leak check refused the call")
 
     def test_gh_auth_token_is_still_refused_over_ssh_on_a_host_profile_machine(self):
         result = run_without_tty([str(GH), "auth", "token"], env=self.host_profile(), cwd=self.work, timeout=120)

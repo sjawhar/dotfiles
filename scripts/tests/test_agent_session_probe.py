@@ -53,7 +53,6 @@ class AgentSessionProbeTest(unittest.TestCase):
         for path in (self.config, self.probe, self.local):
             path.write_text("task: {}\n", encoding="utf-8")
         self.caller = self.root / "caller.yml"
-        # What shims/omp hands agent-session: config.yml, the machine's file, a caller's own overlay.
         self.built = [str(self.config), str(self.local), str(self.caller)]
         self.installs = self.root / "installs" / "github-sjawhar-oh-my-pi"
         self.env = {
@@ -95,7 +94,6 @@ class AgentSessionProbeTest(unittest.TestCase):
                 self.assertEqual(self.launch(self.agent(version), self.built), self.built)
 
     def test_an_inherited_entry_is_dropped_for_an_older_release_and_named_once_for_a_fixed_one(self) -> None:
-        # A nested launch inherits its parent's list, which names the file when the parent holds the fix.
         inherited = [str(self.config), str(self.probe), str(self.local)]
         self.assertEqual(self.launch(self.agent("18.18.6-sami.20261110-032522"), inherited),
                          [str(self.config), str(self.local)])
@@ -103,7 +101,6 @@ class AgentSessionProbeTest(unittest.TestCase):
 
     def test_a_link_counts_by_the_release_it_points_at(self) -> None:
         fixed, old = self.agent(FIXED).parent.parent, self.agent("18.18.6-sami.20261110-032522").parent.parent
-        # mise's own aliases (18.18, latest) are links to the version directory.
         (self.installs / "18.18").symlink_to(fixed.name)
         (self.installs / "18.18.6-sami.20991231-000000").symlink_to(old.name)
         self.assertEqual(self.launch(self.installs / "18.18" / "bin" / "omp", self.built),

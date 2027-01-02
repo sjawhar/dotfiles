@@ -80,7 +80,7 @@ Everything else in `/tmp` — 17,428 entries of this user — is held by nothing
 
 ## The decision: liveness first, age only as a backstop
 
-`skill://disk-hygiene`: age may keep a path longer, never mark one dead. An entry is removed only
+Age may keep a path longer, never mark one dead. An entry is removed only
 when **all** of these hold, and survives whenever any one of them is merely unsure:
 
 1. **This user owns it.** Never another user's, so never root's and never a daemon's.
@@ -293,9 +293,5 @@ keeps a complaint is ever about (live, keep list), so the hourly journal stays r
 
 ## Rollback
 
-```sh
-systemctl --user disable --now tmp-stale-reap.timer
-```
-
-Nothing else changes: the script is the only thing that removes anything, the units are links
-from `~/.dotfiles/devbox`, and `devbox/install.sh` arms the timer again on the next run.
+It runs as the `tmp-stale-reap` step of `devbox/box-cleanup`'s `STEPS`; delete that step to stop
+it. Nothing else changes: the script is the only thing that removes anything.

@@ -29,18 +29,55 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   nested containers work without host privileges.
 - A box's `/proc` lists only the box's processes. A tool in a box that sweeps scratch by testing pids in its own
   `/proc` reads every host run as dead, so a sweeper keeps what it cannot prove dead, and an in-box tool's `TMPDIR` never points at a host run's, or the reverse.
-- Each box has its own cpu, memory, pids and disk limit. When the session ends, everything in the box is deleted:
-  its clones (uncommitted changes and commits no remote has too), its home, `/tmp` and its inner Docker store.
-  Push what you want kept before the session ends. A box whose launcher died is deleted later by the collector
-  that every `agentbox new` starts.
-  `scripts/path-outlives-box <path>…` says whether a write there outlives the box.
-- A box ends when its container stops, not when the launcher's Docker client ends. When dockerd restarts (an
-  upgrade, a crash) with `live-restore` on, the container runs on, and the launcher attaches to it again in the
-  same pane. When Docker does not answer within `AGENTBOX_REATTACH_WAIT`, the launcher leaves the box
-  running, removes nothing, and prints the commands that attach to it or stop it. A launcher keeps the code it
-  started with: `agentbox adopt <box>` puts a box started by an older launcher under this one in its own pane,
-  stopping nothing in the box.
-- The box gets no route to omp's session database, so a box resumes a session only from its transcript file.
+- Each box has its own CPU, memory, process and disk limits. When it ends, its private files are deleted,
+  including uncommitted changes and commits no remote has. Push or copy what you want to keep into a host
+  directory before the session ends. The collector removes boxes whose launchers died.
+  Run [`path-outlives-box`](../scripts/path-outlives-box) on an existing path to check its backing mount.
+  `BOX` means the path survives an in-place session restart but is deleted with the box.
+- When a container stops, its launcher normally closes the box. If the Docker daemon restarts with
+  `live-restore` on, the container keeps running and the launcher attaches again in the same pane.
+  If Docker does not answer within `AGENTBOX_REATTACH_WAIT`, the launcher leaves the box running
+  and prints the commands to attach or stop it. A launcher keeps the code it started with.
+  `agentbox adopt <box>` can put a running box under the current launcher in its own pane.
+- A named resume checks whether the session's box lost `docker exec` after a Sysbox restart.
+  For that failure, recovery checks the saved session and shuts it down gracefully. It starts the
+  same container again with its files and mounts, then resumes the saved session ID. The container
+  stop ends background processes and nested containers. If a stopped box's final report is missing
+  or identifies a different session or transcript, recovery preserves the box and reports the
+  saved session and recovery record path. Leave the old launcher's Docker waiter paused to keep
+  the box's private files. For other interrupted recoveries, retry on the host with
+  `agentbox recover-exec <box|session-id>`.
+- When the host has the session database route, a new box uses the host's Cloud SQL Auth Proxy and
+  writes omp transcripts directly to `omp_sessions`, including with `--no-host-writes`. Otherwise
+  it uses file storage. An in-place restart or same-host re-box keeps the stored path and session
+  ID. `agentbox move --to` refuses SQL-backed sessions before stopping them: that move copies
+  transcript files, which may be absent or stale. Use `theorem-session launch --move store:<session-id>`
+  to move a SQL-backed session into a pod from `omp_sessions` under the same ID. See
+  [the session store guide](../README.md#omp-session-store) for adoption, when an implicit resume
+  starts a new ID, and how to import or resume the original session by name.
+- A box made without the route (before the host had one, or by
+  `agentbox new -e OMP_SESSION_STORAGE=file`) keeps its session on file storage. `agentbox restart` in the box,
+  `agentbox restart <box>` on the host and `agentbox move --self` resume it on file storage, as they
+  resume a SQL-backed session on SQL; `move --self` gives the new box `-e OMP_SESSION_STORAGE=file`.
+  Before an in-place restart, the runner checks that it can read the transcript. A runner with
+  `launcherRefusal` also asks `scripts/agent-session` whether it would start the relaunch.
+  Either refusal leaves omp running and says why.
+- An in-place restart keeps the box's key, under which the listener knows the session, and its Envoy
+  registration proof in `~/.omp/agent/envoy-proofs/<session id>` (part of `~/.omp`, which the host
+  and every box share), so the session registers again by itself. A new box registers it under
+  another key, which the listener takes only with that proof, so `agentbox move --self` refuses a
+  session with no proof before it hangs omp up: run `agentbox restart` first, which records one.
+- Any other omp launch in a box without the route refuses and prints a host command. Run it after
+  that box exits: it starts a replacement with the route and the recorded transcript. A box-owned
+  repository gets a new clone, not the old box's uncommitted changes.
+  Replace any marked field with the original workspace or transcript. A named resume refuses
+  a second copy of a session that is still running, even if PostgreSQL already has a copy.
+- Use the installed `~/.dotfiles/scripts/agentbox` with the machine's home. `agentbox new` refuses
+  an alternate checkout with that home before starting a container, because boxes share the
+  host's writable omp configuration. Use a separate home to test an alternate checkout.
+- The Omp shim in the pod image delegates to the installed host shim in new boxes. It cannot
+  regenerate the host's Omp settings from the image checkout. Boxes already running on an old
+  image need to be re-created to pick up this mount; `agentbox restart` does not replace mounts.
 
 This is part of Sami's dotfiles, not a stand-alone tool. It expects a host set up by this repository's
 `install.sh`. (`devbox/gce-host.sh` is for Sami's own Google Cloud devbox only: it needs its disks and must run
@@ -148,21 +185,34 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
 
 ## What it assumes about the host
 
-- **Where boxes live.** `scripts/agentbox`'s header says where `<boxes>` is. Each box's disk limit is a sparse ext4
-  image loop-mounted at `<boxes>/<box>`; it holds the clones, the box's `$HOME` and its `/tmp`.
-- **Build caches.** Each box has a build cache directory of its own, outside its disk image (`BOX_CACHE_ROOT` in
-  `scripts/agentbox` says where; `AGENTBOX_CACHE_ROOT` changes the parent on the launcher).
-  The launcher creates and binds the directory read-write before starting the box,
-  and removes it once docker confirms the box's container is gone.
-  The language and package caches point there (`scripts/agentbox` lists them). Project-local `target/` directories
-  stay in place.
-- **Mounts.** A box gets `~/src`, `~/.dotfiles`, and the shared home paths in `mounts`, all at their own paths.
-  Shared configuration and SSH state are writable. `/mnt/durable/<host-user>` is bound when present;
-  other host paths (trees under `/mnt/nvme/<host-user>`) only through a named or inferred `--dir`. The box keeps its own home and `/tmp`.
-  Docker state is a complete host snapshot in that private home. A later host Docker login needs a new box.
-  A shared home path that is a link into `~/.dotfiles` (`~/.gitconfig`) is the same link in the box, so the box
-  reads the live file: each move of the checkout and each `git config --global` replaces that file.
+- **Box disk.** A sparse ext4 image mounted at `<boxes>/<box>` holds the box's clones, private home,
+  `/tmp`, `/work` and `/mnt/scratch/<host-user>`. The last two paths bind the `work` and `scratch` directories
+  on that box's disk; they do not mount the host's scratch disk or another box's files.
+  Build caches, including the Go build and module caches, live under `/mnt/scratch/<host-user>/cache`;
+  Go's build temporary files and other temporary files default to `/tmp`.
+  With `--disk 0` or `--disk none`, the launcher keeps scratch, work and the caches in a private directory beside
+  the images instead, without a disk limit. The launcher removes that directory when the box is deleted.
+  The launch and resume checks are `test_new_box_binds_only_its_own_scratch_and_work` and
+  `test_resumed_box_binds_only_its_own_scratch_and_work` in `scripts/tests/test_agentbox_dirs.py`.
+- **Host mounts.** `~/src`, `~/.dotfiles`, the home paths in `mounts`, `/mnt/durable/<host-user>` when present,
+  and paths named or inferred with `--dir` are host files. Some services also get specific host binds, such as
+  the compute inventory under `/mnt/nvme/<host-user>`. The whole `/mnt/nvme/<host-user>` directory is not mounted.
+  Shared configuration and SSH state are writable. Docker state is a complete host snapshot in the private
+  home. A later host Docker login needs a new box.
+  In a box, `agent-workspace` uses a named host directory for kept worktrees, not the private `/work`.
+  If a saved launch named host scratch, `/work` or another box's directory, the new launcher refuses that
+  bind. Resume with `agentbox new --dir <host-directory> -- omp --resume <session-id>` from a directory
+  that outlives the box.
+  For `agentbox move --self --dir`, use the resolved host path: a box cannot resolve a host symlink
+  that has not been mounted into it.
+  The launcher preserves home symlinks that point into `~/.dotfiles` instead of binding their
+  target files. The session image can replace `~/.gitconfig` with its own configuration on startup.
   Own-host GitHub and Azure configuration is visible. App/machine defaults and existing login approvals stay unchanged.
+  The host's `~/.config/gitleaks` is mounted read-only if it exists when a box starts.
+  Install the Legion push rules there before launching the box.
+- **Container writable layer.** Files not covered by a bind or a runtime mount, such as `/mnt/nvme/<host-user>/session-tmp`
+  when it has not been named with `--dir`, land in the container's writable layer. On the dev box this uses the
+  host's `/mnt/nvme`, outside the box disk limit. The inner Docker store is a separate disposable volume.
 - **The user.** The session runs as `ubuntu` (uid 1000). To host daemons a box process is a subordinate uid,
   not yours, which is why the session bus, tmux and the metadata service reach the box through relays.
 - **Metadata service.** A relay on the box network's gateway reaches `169.254.169.254`. On a Google
@@ -183,16 +233,28 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   machine provisioning writes and which only a login shell reads (`agent-secrets/machine-route.sh`).
   A session there can trade the relay's identity at the secrets broker. A box gets no route if the host has
   no route, a route of another kind, or no metadata relay. The host's sign-in client never goes into a box.
-  A running box keeps the environment it started with. A box enrolled under its omp session's id is the
-  exception: the broker holds that session's name for the person whose machine login enrolled the box and
-  refuses the machine identity's trade under it, so the launcher writes the id to the key dir's
-  `enrollment-session` and that session's `scripts/agent-session` drops the route and sets `NATS_AUTH=none`
-  (no broker credential, as boxes ran before the route reached them).
+  A running box keeps the environment it started with. A box enrolled under its omp session's id keeps the
+  route too: the broker holds that session's name for the person whose machine login enrolled the box, and
+  admits the machine identity's trade under it when the trade proves the key that enrollment holds, the
+  key in the box's key dir, which the Envoy plugin's client proves (cybermonklabs/legion#10711). So such a
+  box's Envoy connection depends on that enrollment being live and on Dispatch not holding the person: if
+  the enrollment lapses, the box drops out of Envoy at its next token renewal until it is enrolled again,
+  which the box's launcher does while it runs. A launcher that adopts a box enrolled through the
+  `ALREADY_ENROLLED` fallback finds no host `enrollment-session` record and does not enroll it again, so
+  that box stays out of Envoy after its lease lapses until it is moved into a new box. The plugin's client
+  waits up to 20 s (`AGENT_SECRETS_ENROLL_WAIT`) while the launcher's `enrollment.pending` is fresh for the
+  key and the enrollment, then tries again at its next call, so `agentbox` writes that marker before it
+  starts the box. A box whose key dir holds neither its enrollment (`key.pem` beside a non-empty
+  `enrollment`) nor a fresh `enrollment.pending` (no broker identity, a failed first enrollment, a launcher
+  that died while enrolling) takes no other identity: `scripts/agent-secrets-session` starts its omp with
+  `AGENT_SECRETS_URL` and the route unset and `NATS_AUTH=broker`, so Envoy refuses to connect, and starts no
+  pod helper. The box image carries this checkout's `scripts/agent-secrets-session` in place of the pod
+  image's own copy (`agentbox/Dockerfile`), so both copies a box's omp runs through decide the same way.
 - **Envoy.** The host API is relayed into the box. `ENVOY_MACHINE_ID` is the physical host's short name,
   not the container name. Profile connection settings still come from `envoy.json` without launcher overrides.
   See [the access audit](access-audit.md) for the restriction history and authorization.
 - **Sandbox namespaces.** A setuid network-namespace sandbox runs in a box. A sandbox that needs another user
   namespace with its own `/proc` cannot run under this Sysbox version. Such tests report their skips.
 
-Running boxes are not restarted for these changes. Their cache environment and mounts change at their next re-box.
-`agentbox restart` restarts only omp and does not replace the container's environment or mounts.
+A change to the box's cache environment or mounts takes effect at the next re-box. On a healthy
+container, `agentbox restart` relaunches omp in place with its existing environment and mounts.

@@ -84,27 +84,37 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/knives",
-        "ref": "v7.5.2"
+        "ref": "v7.9.5"
       }
     },
     "gws-accounts": {
       "source": {
         "source": "github",
         "repo": "sjawhar/gws-accounts",
-        "ref": "v0.1.12"
+        "ref": "v0.2.2"
       }
     },
     "legion-plugins": {
       "source": {
-        "source": "github",
-        "repo": "sjawhar/legion"
+        "source": "settings",
+        "name": "legion-plugins",
+        "plugins": [
+          {
+            "name": "claude-envoy",
+            "source": {
+              "source": "npm",
+              "package": "@sjawhar/claude-envoy",
+              "version": "35.2.0"
+            }
+          }
+        ]
       }
     },
     "ctx-memory": {
       "source": {
         "source": "github",
         "repo": "sjawhar/ctx-memory",
-        "ref": "v0.4.22"
+        "ref": "v0.4.26"
       }
     }
   },

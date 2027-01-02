@@ -1,27 +1,7 @@
 #!/bin/bash
 # knives-gh-shim: thin dispatcher. The brain lives in `knives gh`.
-# Docs: knives repo, docs/superpowers/specs/2026-08-05-release-correctness-and-knives-gh-design.md
-# KNIVES_GH_BYPASS=1 skips knives entirely (emergency hatch if knives gh misbehaves).
 set -euo pipefail
 
-# Agent context: an omp session (its bash tool carries OMP_SESSION_ID, its
-# eval kernel PI_SESSION_FILE with an allow-listed environment that drops
-# GIT_CONFIG_*), an agentbox session, or anything launched with the gh-app
-# routing include (shims/omp, scripts/cld). Two guarantees there:
-# the routing include is present even when the caller's environment was
-# scrubbed; and gh sees the agent config directory of scripts/gh-agent-config,
-# whose placeholder login stands where the user's would be, so a call with no
-# target owner to route fails on GitHub's 401 and never reaches the user's own
-# login in hosts.yml or the keyring (an owner the App does not cover gets the
-# upstream token from the secrets store).
-# On 2026-09-14 an agent's `gh api -X POST …/reviews` from omp's eval kernel in
-# /tmp ran on the user's keyring and approved a pull request as him. On
-# 2026-11-02T00:07Z a Python eval kernel's `gh pr review --approve` did it
-# again without reaching this shim at all: mise's python3 shim had put mise's
-# own gh ahead of this directory on the kernel's PATH. mise.toml's `_.path`
-# now puts this directory first in every mise-run process, and
-# scripts/agent-session and omp/extensions/session-env.ts export the agent
-# GH_CONFIG_DIR, so a gh that still runs past this shim finds no user login.
 agent_context() {
     [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
@@ -29,23 +9,6 @@ agent_context() {
         v="GIT_CONFIG_VALUE_$i"
         [[ "${!v:-}" == *gh-app-routes.gitconfig ]] && return 0
     done
-    # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
-    # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
-    # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
-    # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
-    # account show`) is an agent's, not a person's. The session's terminal decides, not this
-    # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive
-    # login, tmux's for every pane) and every process of it shares it, so a pipe into one command of
-    # it (`echo x | az …`, git handing its credential helper the request) is still the person's,
-    # where testing this command's own stdin made it an agent's. A tmux server started before
-    # .tmux.conf carried SSH_TTY gives its panes SSH_CONNECTION without SSH_TTY, and on that alone
-    # Sami's own pane was taken for an agent's (INFRA-4089). /dev/tty opens only in a session with
-    # a terminal; `true`, not `:`, since a failed redirection of a special builtin ends a
-    # POSIX-mode bash. AGENT_SHIM_PERSON=1 is the person's escape for a deliberate
-    # non-interactive SSH command of their own (INFRA-1538).
     if [[ -n "${SSH_CONNECTION:-}" && -z "${SSH_TTY:-}" && "${AGENT_SHIM_PERSON:-}" != 1 ]] &&
         ! { true < /dev/tty; } 2> /dev/null; then
         AGENT_CONTEXT_VIA_SSH=1
@@ -54,32 +17,36 @@ agent_context() {
     return 1
 }
 
-# Say so when the SSH rule above, and not a session marker, made this an agent's call: nothing
-# else in the output names the identity, and a person whose own non-interactive ssh command this
-# is needs to see the escape. Once per call: knives' own queries re-enter this shim.
 if [[ -z "${KNIVES_GH_SHIM_DEPTH:-}" ]] &&
     agent_context && [[ -n "${AGENT_CONTEXT_VIA_SSH:-}" ]]; then
     echo "gh shim: non-interactive SSH, so an agent's call: using the agent credential route (set AGENT_SHIM_PERSON=1 for your own)" >&2
 fi
 
-# There is no exception here for a machine that names gh-app.host-profile in its own git config
-# (sami-devbox, installers/gh-app-host.sh). An earlier draft kept the HOST route for a call whose
-# only agent evidence was the SSH rule, on the grounds that the agent route needs a broker session
-# an ssh command has not got. It does not: the agent-secrets client that gh-app-token runs acts
-# as the person signed in on the machine, or as the machine, outside a session, and that profile
-# IS `agent`, so both routes mint the same App token. The exception only lifted such a call out
-# of the whole agent block below — past the public-text leak check, past the refusal of `gh auth
-# token`, and past the agent GH_CONFIG_DIR
-# (review of INFRA-1538).
-
-# gh_shim_quote ARGV…: the call as a shell reads it, for the refusal of `gh auth` below.
-gh_shim_quote() {
-    local out="gh" a
-    for a in "$@"; do out+=" $(printf '%q' "$a")"; done
-    printf '%s' "$out"
+# A refusal names the call by gh and at most $1 of its leading words that are plain command names, then … for the
+# rest: never an argument value, which can carry a credential (gh api -H 'Authorization: token …', or
+# gh --repo=https://user:secret@github.com/o/r pr list).
+gh_shim_label() {
+    local max="$1"
+    shift
+    _label="gh"
+    while ((max-- > 0 && $# > 0)) && [[ "$1" =~ ^[a-z][a-z0-9-]*$ ]]; do
+        _label+=" $1"
+        shift
+    done
+    (($# == 0)) || _label+=" …"
 }
-# gh_shim_origin_slug: sets _slug to OWNER/REPO of this directory's origin remote on github.com,
-# else empty.
+gh_shim_refuse() {
+    {
+        echo "gh shim: REFUSED: \`$1\`"
+        echo "  Why: $2"
+        echo "  Instead: $3"
+    } >&2
+    exit 1
+}
+# The placeholder login that scripts/gh-agent-config writes into an agent's gh config: an account name and a token that
+# GitHub does not know. Keep both the same as there.
+_gh_placeholder_user=no-user-login-in-agent-sessions
+_gh_placeholder_token=agent-session-placeholder-not-a-token.gh-must-run-through-dotfiles-shims-gh
 gh_shim_origin_slug() {
     local remote
     remote="$(git remote get-url origin 2> /dev/null || true)"
@@ -89,8 +56,6 @@ gh_shim_origin_slug() {
     esac
     [[ "$_slug" =~ ^[^/]+/[^/]+$ ]] || _slug=""
 }
-# gh_shim_target_owner ARGV…: sets _owner to the GitHub owner the call targets: -R/--repo, then
-# GH_REPO, then a `repos/OWNER/…` path of `gh api`, then the origin remote, else theorem-labs.
 gh_shim_target_owner() {
     local a prev="" repo="" path=""
     for a in "$@"; do
@@ -113,120 +78,190 @@ gh_shim_target_owner() {
     fi
     [[ -n "$_owner" ]] || _owner=theorem-labs
 }
-# gh_shim_call_digest ARGV…: sets _digest to the SHA-256 of ARGV, each argument ended by a NUL (no argument
-# can hold one), so one digest names one exact call; empty when it cannot be computed.
+# gh's command words, found as cobra finds them past the options ahead of them (its stripFlags): -- ends the search;
+# --x=v, --help, --version, -h and a cluster such as -abc are one word each; any other --x or -x takes the next word
+# as its value (gh --help=false api …, gh -R o/r pr view). _words gets the first two command words.
+gh_shim_words() {
+    local -a args=("$@")
+    local i
+    _words=()
+    for ((i = 0; i < $# && ${#_words[@]} < 2; i++)); do
+        case "${args[i]}" in
+            --) break ;;
+            --*=* | --help | --version | -h | "") ;;
+            --?* | -?) ((++i)) ;;
+            -*) ;;
+            *) _words+=("${args[i]}") ;;
+        esac
+    done
+}
+gh_shim_leaf() {
+    gh_shim_words "$@"
+    _leaf=""
+    case "${_words[0]:-}" in
+        api) _leaf=api ;;
+        pr | run) [[ -z "${_words[1]:-}" ]] || _leaf="${_words[0]} ${_words[1]}" ;;
+    esac
+}
+# Whether gh answers the call itself, with no request to GitHub, by a conservative rule: gh alone, help, version,
+# completion, config or alias, or a call whose last word is --help, -h or --version, right after a word that is not an
+# option, and with no -- ahead of it. A word after -- is an operand, and a word right after an option may be that
+# option's value (gh pr list --search --help searches for "--help"), so neither counts. The rule does not know each
+# command's options. In gh repo edit and gh repo create, -h is --homepage: gh repo edit o/r -h counts as local, and gh
+# answers it with an error for the flag's missing value, not with help, and with no request either; gh repo edit o/r
+# -h https://… is an edit, and counts as a request, since -h is not its last word. The rule also counts as requests some
+# calls that gh answers with help: gh pr list --draft --help is one; gh help pr list prints the same help.
+gh_shim_local_command() {
+    local -a args=("$@")
+    local a
+    (($#)) || return 0
+    case "$1" in version | help | completion | config | alias) return 0 ;; esac
+    case "${args[$# - 1]}" in --help | -h | --version) ;; *) return 1 ;; esac
+    (($# < 2)) || [[ "${args[$# - 2]}" != -* ]] || return 1
+    for a in "${args[@]:0:$# - 1}"; do
+        [[ "$a" != -- ]] || return 1
+    done
+    return 0
+}
 gh_shim_call_digest() {
     _digest="$(printf '%s\0' "$@" | sha256sum 2> /dev/null)" || _digest=""
     _digest="${_digest%% *}"
 }
-# The text of a call that reads stdin (`--input -`, `--body-file -`, `-F name=@-`, …) is read by the public text gate
-# before gh runs, and gh then gets the same bytes. gh_shim_buffer_stdin reads all of stdin (at most 64 MiB), once a
-# call, into a private file (mktemp, mode 0600), opened once to write and then twice more through that descriptor
-# (/dev/fd/N, so all three are the same file whatever its pathname names by then), and unlinked BEFORE any byte is
-# written: no pathname holds the bytes, so no kill (SIGKILL included) leaves them on disk, and nothing can swap the
-# file after the gate. The gate reads that open file as /dev/fd/$_stdin_g, and gh_shim_stdin_to_gh gives gh the same
-# file as its stdin once the gate passed. A read or write error, or more than 64 MiB, refuses the call. Measured
-# 2026-11-01 21-23Z: 122 agent calls piped their text.
-_stdin_g=""
-_stdin_h=""
-gh_shim_buffer_stdin() {
-    local max=$((64 * 1024 * 1024)) buffer size
-    buffer="$(mktemp "${TMPDIR:-/tmp}/gh-shim-stdin.XXXXXX")" || {
-        echo "gh shim: refusing: cannot make a private file to hold stdin for the leak check" >&2
-        exit 1
-    }
-    if ! exec {_stdin_w}> "$buffer" || ! exec {_stdin_g}< "/dev/fd/$_stdin_w" {_stdin_h}< "/dev/fd/$_stdin_w"; then
-        rm -f "$buffer"
-        echo "gh shim: refusing: cannot open the private file that holds stdin for the leak check" >&2
-        exit 1
-    fi
-    rm -f "$buffer" || {
-        echo "gh shim: refusing: cannot unlink the private file that holds stdin for the leak check" >&2
-        exit 1
-    }
-    head -c "$((max + 1))" >&"$_stdin_w" || {
-        echo "gh shim: refusing: cannot read stdin into a file for the leak check" >&2
-        exit 1
-    }
-    exec {_stdin_w}>&-
-    size="$(stat -L -c %s "/dev/fd/$_stdin_g")" || exit 1
-    if ((size > max)); then
-        echo "gh shim: refusing: stdin is over 64 MiB, more than the leak check reads; pass the text in a file" >&2
-        exit 1
-    fi
+
+gh_shim_alias_helper() {
+    local src="${BASH_SOURCE[0]}"
+    [[ ! -L "$src" ]] || src="$(command -p readlink -f -- "$src")"
+    _alias_helper="${src%/*}/../scripts/gh-expand-aliases"
 }
-# gh_shim_stdin_to_gh: when stdin was buffered, gh gets the buffer as its stdin and the gate's descriptors close.
-gh_shim_stdin_to_gh() {
-    [[ -n "$_stdin_g" ]] || return 0
-    exec 0<&"$_stdin_h" {_stdin_g}<&- {_stdin_h}<&-
-    _stdin_g=""
-    _stdin_h=""
+
+gh_shim_may_hold_aliases() {
+    local text=""
+    [[ -s "$1" ]] || return 1
+    { IFS= read -r -d '' text < "$1"; } 2> /dev/null && return 0
+    [[ "$text" == *aliases* || "$text" == *\\* ]]
 }
-# A text file a call names by its descriptor (`--body-file <(…)`, which bash passes as /dev/fd/63, `-F body=@/dev/fd/N`,
-# `--input /dev/stdin`) is a stream when that descriptor is a pipe or a socket, and a gate that read it would take the
-# bytes gh reads after it. So until 2026-11-23 the public text gate refused such a call, and a builder's
-# `gh pr edit --body-file <(…)` never reached GitHub. gh_shim_buffer_fds ARGV… reads each such stream, before the gate,
-# into a private file made and unlinked as gh_shim_buffer_stdin makes its own, and points the same descriptor at that
-# file: the argument stays as written, and the gate, then gh, opens /dev/fd/N anew and reads every byte from the start.
-# Only a descriptor open for reading is read (`gh release download -O >(…)` names one gh writes), never 1 or 2; a FIFO
-# named by a path of its own (mkfifo) is left to the gate. A read or write error, or more than 64 MiB, refuses the call.
-gh_shim_buffer_fds() {
-    local max=$((64 * 1024 * 1024)) option fd_path stdin_path a name fd key value flags buffer w size
-    # The path is the whole argument, or follows a short option (`-F/dev/fd/63`), a long one's `=`, or a field's `=@`.
-    option='^(-[A-Za-z]+|--[A-Za-z][A-Za-z0-9-]*=|.*=@)?'
-    fd_path="$option"'(/dev/fd/|/proc/self/fd/)(0|[1-9][0-9]*)$'
-    stdin_path="$option"'/dev/stdin$'
-    for a in "$@"; do
-        if [[ "$a" =~ $fd_path ]]; then
-            name="${BASH_REMATCH[2]}${BASH_REMATCH[3]}" fd="${BASH_REMATCH[3]}"
-        elif [[ "$a" =~ $stdin_path ]]; then
-            name=/dev/stdin fd=0
-        else
+
+# Whether the gh config.yml at $1 may give gh a top-level hosts key. gh reads the logins of config.yml's hosts in place of
+# those of hosts.yml (go-gh adds hosts.yml under a second hosts key, and reads the first), and scripts/gh-agent-config
+# links the agent config's config.yml to the person's own: gh 2.106.1 sent the token of a login there on an agent's call
+# that knives did not route, and read an empty hosts as no login, which leaves gh to the keyring. A file with no "hosts",
+# no backslash (a YAML escape spells the key: "\x68osts") and no NUL byte (UTF-16, which gh reads too) has no such key.
+# Any other is read by PyYAML, else by yq, as scripts/gh-expand-aliases reads it, and exit status 3 alone says the key is
+# not there. A file that neither reads counts as having the key, and so does one with a YAML anchor, alias or complex
+# key anywhere: gh took the name of an alias as the key (*hosts : with &hosts on another value), where PyYAML and yq
+# take the value it stands for, and yq reads a complex key as an empty one. The shim does not try to read such a file as
+# gh does. PyYAML gives the name of each anchor and alias on its parse events, and refuses a complex key, which it cannot
+# hash; for yq, the file holds no * or & (UTF-16 holds the same byte), and no key that yq reads as empty.
+gh_shim_config_has_hosts() {
+    local text="" status=0
+    [[ -s "$1" ]] || return 1
+    if ! { IFS= read -r -d '' text < "$1"; } 2> /dev/null && [[ "$text" != *hosts* && "$text" != *\\* ]]; then
+        return 1
+    fi
+    /usr/bin/python3 -I -c '
+import json
+import subprocess
+import sys
+
+data = sys.stdin.buffer.read()
+try:
+    import yaml
+except ImportError:
+    if b"*" in data or b"&" in data:
+        sys.exit(4)
+    yq = subprocess.run(["yq", "-o=json", ".", "-"], input=data, capture_output=True, check=True, timeout=60)
+    document = json.loads(yq.stdout)
+    nodes = [document]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, dict):
+            if "" in node:
+                sys.exit(4)
+            nodes.extend(node.values())
+        elif isinstance(node, list):
+            nodes.extend(node)
+else:
+    if any(getattr(event, "anchor", None) is not None for event in yaml.parse(data)):
+        sys.exit(4)
+    document = yaml.load(data, Loader=yaml.BaseLoader)
+if not (isinstance(document, dict) and "hosts" in document):
+    sys.exit(3)
+' < "$1" > /dev/null 2>&1 || status=$?
+    ((status != 3))
+}
+
+# Whether knives gh mints the call's token from profile agent of gh-app-token. This shim reads the values of
+# credential.https://github.com/.helper by `git config --get-all` in its directory and environment, without GIT_CONFIG,
+# as knives 7.9.3 and later reads them: GIT_CONFIG steers the git config command alone, not the helpers git runs. The
+# first `!gh-app-token <profile>` among them, and the first after the last empty value (git runs the helpers after it),
+# must both be profile agent. An earlier profile hands the call that profile's token. A route that is missing (an
+# inherited include of a gh-app-routes.gitconfig that is not there) or a list that is not strict UTF-8 text (a byte
+# 0xff in any value) does not resolve: knives mints nothing there, and refuses an agent's call that would reach GitHub.
+# The system python3 decodes the list strictly, as knives does: iconv took a code point past U+10FFFF (f4 90 80 80)
+# and a five-byte sequence (f8 88 80 80 80), which knives rejects. Where python3 cannot run, the check fails, and the
+# route counts as not resolved. The values are never printed: a helper can hold a credential. The check is this
+# shim's own and stricter than how knives 7.9.5 picks the helper: knives takes the first helper git runs after the last
+# empty value, reads credential.helper and the other credential keys too, and refuses where one of them could reset or
+# replace that list. So the shim declines a call whose check fails even where knives would route it to profile agent
+# (an earlier profile that the empty value of gh-app-routes.gitconfig clears), and knives refuses some calls the check
+# passes; where the check passes, knives mints from no profile but agent.
+gh_shim_agent_route() {
+    local helpers line first="" effective=""
+    helpers="$(unset GIT_CONFIG; git config --get-all credential.https://github.com/.helper 2> /dev/null && echo .)" ||
+        return 1
+    helpers="${helpers%.}"
+    printf '%s' "$helpers" | /usr/bin/python3 -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8", "strict")' \
+        > /dev/null 2>&1 || return 1
+    helpers="${helpers%$'\n'}"
+    while IFS= read -r line; do
+        if [[ -z "$line" ]]; then
+            effective=""
             continue
         fi
-        [[ "$fd" != [12] && ( -p "/dev/fd/$fd" || -S "/dev/fd/$fd" ) ]] || continue
-        flags=""
-        while read -r key value; do
-            [[ "$key" != flags: ]] || flags="$value"
-        done 2> /dev/null < "/proc/$$/fdinfo/$fd" || continue
-        [[ "$flags" =~ ^[0-7]+$ ]] || continue
-        (((8#$flags & 3) != 1)) || continue
-        buffer="$(mktemp "${TMPDIR:-/tmp}/gh-shim-fd.XXXXXX")" || {
-            echo "gh shim: refusing: cannot make a private file to hold $name for the leak check" >&2
-            exit 1
-        }
-        if ! exec {w}> "$buffer"; then
-            rm -f "$buffer"
-            echo "gh shim: refusing: cannot open the private file that holds $name for the leak check" >&2
-            exit 1
-        fi
-        rm -f "$buffer" || {
-            echo "gh shim: refusing: cannot unlink the private file that holds $name for the leak check" >&2
-            exit 1
-        }
-        head -c "$((max + 1))" <&"$fd" >&"$w" || {
-            echo "gh shim: refusing: cannot read $name into a file for the leak check" >&2
-            exit 1
-        }
-        # A redirection takes no variable for its own descriptor, so eval names it; $fd and $w are digits.
-        eval "exec $fd< /dev/fd/$w" || {
-            echo "gh shim: refusing: cannot point $name at the private file that holds its text" >&2
-            exit 1
-        }
-        exec {w}>&-
-        size="$(stat -L -c %s "/dev/fd/$fd")" || {
-            echo "gh shim: refusing: cannot read the size of the private file that holds $name" >&2
-            exit 1
-        }
-        if ((size > max)); then
-            echo "gh shim: refusing: $name is over 64 MiB, more than the leak check reads; pass the text in a file" >&2
-            exit 1
-        fi
-    done
+        [[ "$line" == '!gh-app-token '* ]] || continue
+        : "${first:=$line}" "${effective:=$line}"
+    done <<< "$helpers"
+    [[ "$first" == '!gh-app-token agent' && "$effective" == '!gh-app-token agent' ]]
 }
+
+# The agent config's hosts.yml as scripts/gh-agent-config writes it, the placeholder login alone (keep this the same as
+# its `want`). gh_shim_hosts_held: whether the file at $1 is, byte for byte, this one. read -d '' stops at a NUL byte
+# with status 0, and reads to the end with status 1: only the second is the file.
+_gh_shim_hosts="github.com:
+    users:
+        $_gh_placeholder_user:
+            oauth_token: $_gh_placeholder_token
+    git_protocol: https
+    user: $_gh_placeholder_user
+    oauth_token: $_gh_placeholder_token
+"
+gh_shim_hosts_held() {
+    local text=""
+    [[ -f "$1" && -r "$1" ]] && ! { IFS= read -r -d '' text < "$1"; } 2> /dev/null && [[ "$text" == "$_gh_shim_hosts" ]]
+}
+
+# gh auth status for an agent's call that brings no token: gh would ask GitHub about the agent config's placeholder
+# login, which GitHub answers with 401. The shim answers itself, on stdout as gh does, without running gh, and the
+# caller exits 1, gh's status for a login it cannot use. The answer names the placeholder account: the shim gets here
+# only where hosts.yml is, byte for byte, the file scripts/gh-agent-config writes and config.yml has no hosts entry,
+# which gh reads in place of hosts.yml (below); for any other hosts.yml gh answers, as on main.
+gh_shim_auth_status() {
+    echo "github.com"
+    echo "  X Logged in to github.com account $_gh_placeholder_user ($GH_CONFIG_DIR/hosts.yml): a placeholder that scripts/gh-agent-config writes, not a GitHub account. GitHub answers it with 401, so this shim runs no gh for it."
+    if [[ -n "${KNIVES_GH_BYPASS:-}" ]]; then
+        echo "  - KNIVES_GH_BYPASS is set, so knives gh routes no call to a GitHub App token, and this shim refuses each call that brings no token of its own."
+    elif ! command -v knives > /dev/null 2>&1; then
+        echo "  - No knives is on PATH to route a call to a GitHub App token, so this shim refuses each call that brings no token of its own."
+    elif ! gh_shim_agent_route; then
+        echo "  - git config's credential.https://github.com/.helper does not resolve to !gh-app-token agent (env -u GIT_CONFIG git config --show-origin --get-all credential.https://github.com/.helper lists each helper and its file), so knives gh would mint no App token, and this shim refuses each call that brings no token of its own."
+    else
+        echo "  - An agent's gh call runs through knives gh, which gives it the GitHub App token of the owner the call names (gh pr … -R <owner>/<repo>, gh api repos/<owner>/<repo>/…); for an owner the App does not cover, a token that reads public repositories and writes nothing."
+    fi
+    echo "  - A call that brings its own token in GH_TOKEN or GITHUB_TOKEN runs on that token; gh auth status then reports that token's account alone (this shim runs it with a new private gh config directory, which holds no login, so that gh does not also check the placeholder)."
+}
+
+_gh_agent=0 _gh_status_cfg=""
 if agent_context; then
-    # The dotfiles checkout this file is in, through a link to it, not the one under HOME: a
-    # caller may give gh a HOME of its own (shims/tests/test_shim_moved_home.py).
     _gh_src="${BASH_SOURCE[0]}"
     [[ ! -L "$_gh_src" ]] || _gh_src="$(command -p readlink -f -- "$_gh_src")"
     case "$_gh_src" in
@@ -243,73 +278,154 @@ if agent_context; then
         _i="${GIT_CONFIG_COUNT:-0}"
         export "GIT_CONFIG_KEY_${_i}=include.path" "GIT_CONFIG_VALUE_${_i}=${_dotfiles}/gh-app-routes.gitconfig" GIT_CONFIG_COUNT="$((_i + 1))"
     fi
+    # The placeholder token of the agent config, brought in GH_TOKEN or GITHUB_TOKEN, is no token of the caller's: gh
+    # would send it to GitHub, which answers it with 401, and knives would route nothing. Drop it, also with white space
+    # around it, which gh's request does not carry (a review saw the placeholder arrive with a trailing space or tab
+    # trimmed).
+    for _v in GH_TOKEN GITHUB_TOKEN; do
+        _t="${!_v:-}"
+        _t="${_t#"${_t%%[![:space:]]*}"}"
+        _t="${_t%"${_t##*[![:space:]]}"}"
+        [[ "$_t" != "$_gh_placeholder_token" ]] || unset "$_v"
+    done
+    unset _v _t
+    # knives reads any GH_TOKEN, an empty one too, as the caller's own token and routes nothing, while gh reads an
+    # empty one as unset and falls back to GITHUB_TOKEN, else to the agent config's placeholder login, which GitHub
+    # answers with 401. Where neither holds a token, drop both, so that knives routes the call; an empty GH_TOKEN
+    # beside a GITHUB_TOKEN stays, so that the call keeps the caller's token.
+    [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] || unset GH_TOKEN GITHUB_TOKEN
+    # git's own credential request (the shipped .gitconfig's !gh auth git-credential) goes to gh-app-token, after the
+    # drop of the placeholder token above (gh-app-token took it for the caller's and gave it to git), and before the
+    # shim reads gh's config: a refusal below exits 1 with no quit=1, and git then asks the helper named after this one.
+    # It runs without GH_APP_TOKEN_PUBLIC_READ, also where a caller exported it, so that a request for an owner the App
+    # does not cover gets the refusal, never the public-read token: only an agent's own gh call sets the variable.
+    if [[ "${1:-}" == auth && "${2:-}" == git-credential ]]; then
+        unset GH_APP_TOKEN_PUBLIC_READ
+        [[ "${3:-}" == get ]] && exec gh-app-token agent get
+        exit 0
+    fi
     _agent_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh-agent"
-    [[ -f "$_agent_cfg/hosts.yml" && -e "$_agent_cfg/config.yml" ]] || _agent_cfg="$("$_dotfiles/scripts/gh-agent-config")"
+    # scripts/gh-agent-config writes the agent config where hosts.yml or config.yml is missing, and only there, as on
+    # main: the shim leaves a hosts.yml it finds as it is, so a launcher that exports a GH_CONFIG_DIR of its own and links
+    # gh-agent to it keeps its login. scripts/agent-session and session-env.ts run it at each session start where no
+    # launcher chose a GH_CONFIG_DIR, and it writes any other hosts.yml again then. It writes no file into a directory,
+    # none where the agent config is the person's gh config directory, as a file read or as gh finds it, and none where
+    # its physical path holds a newline, and says why.
+    if [[ ! -f "$_agent_cfg/hosts.yml" || ! -e "$_agent_cfg/config.yml" ]]; then
+        "$_dotfiles/scripts/gh-agent-config" > /dev/null || true
+    fi
+    # gh cleans GH_CONFIG_DIR as text, so other/link/../gh-agent is other/gh-agent to gh, while each file read, this
+    # shim's checks too, follows the link and goes up from its target: a review had gh read a login in other/gh-agent
+    # while the shim checked the gh-agent beside the link's target. gh gets the physical path, which both read alike.
+    # The x keeps a newline at the end of the name, which $(...) drops, so that gh gets no directory but the one checked
+    # (scripts/gh-agent-config writes none whose path holds a newline).
+    _gh_cfg_dir="$(CDPATH='' cd -P -- "$_agent_cfg" 2> /dev/null && pwd -P && printf x)" || _gh_cfg_dir=""
+    _gh_cfg_dir="${_gh_cfg_dir%$'\n'x}"
+    [[ "$_gh_cfg_dir" != *$'\n'* ]] || _gh_cfg_dir=""
+    # Where there is still no hosts.yml file (scripts/gh-agent-config refused, and said why, or hosts.yml is a
+    # directory), there is no agent login for gh to read: the call is refused with the reason, not run on that config.
+    if [[ -z "$_gh_cfg_dir" || ! -f "$_gh_cfg_dir/hosts.yml" ]]; then
+        gh_shim_label 1 "$@"
+        gh_shim_refuse "$_label" \
+            "$_agent_cfg has no hosts.yml, and scripts/gh-agent-config did not write one (where it refused, it said why above). Without an agent config gh reads the person's gh config, so the call could go out on a person's GitHub login." \
+            "make $_agent_cfg a directory of the agent's own, neither a link to the person's gh config directory nor its target, whose path holds no newline, with no directory named hosts.yml in it, then run the call again: the call writes the placeholder file."
+    fi
+    _agent_cfg="$_gh_cfg_dir"
     export GH_CONFIG_DIR="$_agent_cfg"
-    # Every `gh auth` verb except status is about the user's own login; none
-    # belongs to an agent, and status goes to gh, which names the agent directory's
-    # placeholder login. (Without the agent directory's placeholder hosts.yml,
-    # `gh auth token` and `gh auth git-credential` read the user's token from
-    # the OS keyring: measured, a gho_ token with hosts.yml absent.)
-    # git-credential is what ~/.gitconfig names as the user's helper for
-    # github.com, so a git process whose environment lost the routing include
-    # (omp's eval kernel) lands here: answer with the App helper on the same
-    # request. It mints for an owner the App covers, answers the profile's
-    # fallback secret (the user's upstream token) for one it does not, and
-    # stops git with its own quit=1 when it can do neither.
-    if [[ "${1:-}" == auth && "${2:-}" != status ]]; then
+    _gh_agent=1
+    # A login in a hosts entry of config.yml would carry the call in place of the placeholder of hosts.yml, and gh auth
+    # status, which this shim answers from hosts.yml, would not show it.
+    if gh_shim_config_has_hosts "$_agent_cfg/config.yml"; then
+        gh_shim_label 1 "$@"
+        gh_shim_refuse "$_label" \
+            "$_agent_cfg/config.yml has a hosts entry, or holds a YAML anchor, alias or complex key, which gh does not read as this shim's YAML readers do (gh took the name of an alias as a key), or this shim could not read the file to tell (it reads it with PyYAML, else yq). gh reads the logins of a hosts entry in config.yml in place of those of hosts.yml, so the call could go out on a person's GitHub login. scripts/gh-agent-config makes that file a link to the person's own gh config.yml." \
+            "move the hosts entry out of the file $_agent_cfg/config.yml is or links to (ls -l shows which; gh keeps its logins in hosts.yml), and write any anchor, alias or complex key out in full, then run the call again."
+    fi
+fi
+
+# The rules below, and the choice of owner whose App token a call gets, read the command an alias
+# stands for, not the alias's name.
+if gh_shim_may_hold_aliases "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml"; then
+    gh_shim_alias_helper
+    exec {_alias_fd}< <("$_alias_helper" "$@")
+    _alias_pid=$!
+    mapfile -d '' -t _expanded <&"$_alias_fd"
+    exec {_alias_fd}<&-
+    wait "$_alias_pid" || exit 1
+    set -- "${_expanded[@]}"
+fi
+
+if [[ "${1:-}" == auth && "${2:-}" == git-credential ]]; then
+    # git's credential request gets the refusal for an owner the App does not cover, never the public-read token,
+    # also where a caller exported the variable that asks for it: only an agent's own gh call sets it (below).
+    unset GH_APP_TOKEN_PUBLIC_READ
+fi
+
+if ((_gh_agent)); then
+    if [[ "${1:-}" == auth ]]; then
         if [[ "${2:-}" == git-credential ]]; then
             [[ "${3:-}" == get ]] && exec gh-app-token agent get
             exit 0
         fi
-        {
-            echo "gh shim: REFUSED: \`$(gh_shim_quote "$@")\`"
-            echo "  Why: gh auth ${2:-} reads or changes the user's own GitHub login (gh's hosts.yml and keyring). A call that acts as that login is Sami's own signature on GitHub; no agent process may use it."
-            echo "  Instead: run the call itself (gh pr …, gh api repos/<owner>/<repo>/…) with -R <owner>/<repo>: it is routed to the GitHub App for that owner, or to the upstream token for an owner the App is not installed on. Do not look for another credential."
-        } >&2
-        exit 1
-    fi
-    # Refuse a credential in any gh call, and the customer's name or private code in a write to a repository that is
-    # not private or internal, before gh sends it, where the shared leak check is installed. It is found as
-    # scripts/public-text-gate finds it: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the machine
-    # pointer. Where none of them names an executable file, nothing below runs, and the call reaches gh unchanged: no
-    # descriptor or stdin is buffered, so no size limit applies.
-    # A call that reads text from stdin (`--input -`, `--body-file -`, `-F name=@-`, …) makes the check exit 4: it
-    # cannot read those bytes without taking them from gh. The shim then buffers stdin (gh_shim_buffer_stdin) and runs
-    # the check again on the buffer; which forms read stdin is the check's decision (gh-guard), not a list kept here.
-    # PUBLIC_LEAK_CHECK_STDIN_BUFFERS tells it this caller buffers, so its exit 4 prints nothing.
-    # PUBLIC_LEAK_CHECK_STDIN is this block's alone: a value the caller set made gh send stdin the check never read
-    # (re-check, 2026-11-02), so it is cleared first. The call's descriptors are read first (gh_shim_buffer_fds).
-    _leak_check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-    _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
-    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
-        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
-    fi
-    if [[ -x "$_leak_check" ]]; then
-        gh_shim_buffer_fds "$@"
-        unset PUBLIC_LEAK_CHECK_STDIN
-        _gate_rc=0
-        PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
-        if ((_gate_rc == 4)); then
-            gh_shim_buffer_stdin
-            PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
-        elif ((_gate_rc != 0)); then
-            exit 1
+        if [[ "${2:-}" == status ]]; then
+            if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+                # With a caller's token, gh auth status also checks each login of the agent config, and so sends the
+                # placeholder to GitHub (GET /). gh runs with the call's words as given (an added --active was undone by
+                # --active=false after it, taken as the value of --template, and taken as an operand after --) and a new
+                # private directory as its config, which holds no login, so that gh checks the caller's token alone. A
+                # fixed directory (gh-agent/no-login) could hold a login, or be a link to a person's gh config: gh
+                # checked that login too, sent its token to GitHub, and printed it for --show-token. The shim removes the
+                # directory on each exit after it makes it, the ones ahead of gh too (no real gh, a loop through knives
+                # gh, the hop limit of DOTFILES_GH_SHIM), and on SIGINT, SIGTERM and SIGHUP, on which bash runs the trap
+                # as well; gh runs as a child of this shell for that (below).
+                _gh_status_cfg="$(mktemp -d)" || gh_shim_refuse "gh auth status" \
+                    "with a caller's token, this shim runs gh auth status with a new private directory as gh's config, so that gh checks that token alone, and mktemp -d could not make one." \
+                    "set TMPDIR to a directory you can write, then run the call again."
+                trap 'rm -rf -- "$_gh_status_cfg"' EXIT
+                export GH_CONFIG_DIR="$_gh_status_cfg"
+            elif ! gh_shim_local_command "$@" && gh_shim_hosts_held "$GH_CONFIG_DIR/hosts.yml"; then
+                # gh auth status --help runs gh, which prints the help (through knives, only on the agent route: see
+                # below). gh auth status --json gets this answer and exit 1 too: an answer in gh's JSON would tie this
+                # shim to gh's format, and exit 1 is the true status of the placeholder login.
+                gh_shim_auth_status
+                exit 1
+            fi
+        else
+            gh_shim_label 2 "$@"
+            gh_shim_refuse "$_label" \
+                "gh auth reads or changes the user's own GitHub login (gh's hosts.yml and keyring). A call that acts as that login is Sami's own signature on GitHub; no agent process may use it." \
+                "run the call itself (gh pr … -R <owner>/<repo>, or gh api repos/<owner>/<repo>/…): it is routed to the GitHub App for that owner; for an owner the App is not installed on, it gets a token that reads public repositories and writes nothing. Do not look for another credential."
         fi
     fi
-    unset _leak_check _leak_pointer
+    gh_shim_leaf "$@"
+    if [[ "$_leaf" == "run watch" ]]; then
+        gh_shim_label 2 "$@"
+        gh_shim_refuse "$_label" \
+            "gh run watch reads the run and its jobs from GitHub every few seconds until the run ends (--interval only spaces the reads out). Every agent session spends one shared GitHub App hourly budget, and watches made about half of all agent calls in one hour (INFRA-3663)." \
+            "wait on Envoy (skill://envoy) for notifications.github.<owner>.<repo>.job.<run_id>.completed (each job of a default-branch run), notifications.github.<owner>.<repo>.workflow.<file>.completed (a run with no pull request), or notifications.github.<owner>.<repo>.pr.<n>.> (the checks of a pull request). Write each dot in the owner, the repository and the file name as _ (ci.yaml is workflow.ci_yaml.completed). Then read the run once: gh run view <run_id> --json status,conclusion,jobs"
+    fi
+    # A git that gh runs inherits this variable. A git that inherits a caller's GH_TOKEN or GITHUB_TOKEN gets that token
+    # from gh-app-token first, for any owner (also the installation token knives exports to gh, which reaches gh's
+    # child git). Without a caller's token, gh-app-token answers a call for an owner the App does not cover with the
+    # read-only token of the agent profile's public-read-repo, which reads public repositories and writes nothing
+    # (GitHub refuses a write on it), and so does a git that inherits this variable. `gh auth git-credential get` above
+    # runs without it, and so does any other git whose own environment holds neither: a request of theirs for such an
+    # owner that reaches the agent helper is refused.
+    export GH_APP_TOKEN_PUBLIC_READ=1
+    # knives 7.9.3 and later, as mise.toml pins it, reads this variable: it refuses a call it would run with no token,
+    # unless gh answers the call itself or the caller brings a token (an agent's gh has only the placeholder login), and
+    # it mints no App token for a call gh sends to a host other than github.com. An older knives ignores the variable.
+    # gh auth status goes without it, also where a caller exported it: knives would refuse it before gh checks any
+    # login, and where hosts.yml is not the file this shim answers for above, gh's own answer is what the agentbox
+    # doctor reads to tell a person's login from none. Only a call whose first two words are auth status counts: knives
+    # refuses gh --help=false auth status, which gh also reads as auth status, under the variable.
+    if [[ "${1:-}" == auth && "${2:-}" == status ]]; then
+        unset KNIVES_GH_REQUIRE_TOKEN
+    else
+        export KNIVES_GH_REQUIRE_TOKEN=1
+    fi
 fi
 
-# Outside an agent session, git's `gh auth git-credential` (the user's helper in ~/.gitconfig)
-# goes to the user's own login, except on a machine that holds no person's GitHub login
-# (sami-devbox, dispatch://INFRA-993), where nothing would answer it and every private clone
-# from an ssh shell failed with "could not read Username". Such a machine names a gh-app
-# profile in its own git config file, ~/.config/git/config (`gh-app.host-profile`, written by
-# installers/gh-app-host.sh), and the request goes to the App helper exactly as an agent's does
-# above. Only that file counts: not the shared ~/.gitconfig, not a repository's config, and not
-# `git config --global`, which git 2.43 answers from ~/.gitconfig alone when that file exists.
 if [[ "${1:-}" == auth && "${2:-}" == git-credential ]] &&
     _host_profile="$(git config --file "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" --get gh-app.host-profile 2> /dev/null)" &&
     [[ -n "$_host_profile" ]]; then
@@ -317,17 +433,6 @@ if [[ "${1:-}" == auth && "${2:-}" == git-credential ]] &&
     exit 0
 fi
 
-# The same machine's other gh calls from a host shell (an ssh command, a user unit, a git hook)
-# have no token of their own: no person's login exists there, and the App routing above is an
-# agent session's. So outside an agent session,
-# when the caller gives no GH_TOKEN or GITHUB_TOKEN, the call gets an installation token of the same
-# profile for its target owner, minted through the broker's machine login, as the git helper above
-# does. The owner comes from -R/--repo, GH_REPO, a `repos/OWNER/…` path of `gh api`, or this
-# directory's origin remote, else theorem-labs. Only an App installation token (ghs_) is used: for an
-# owner the App does not cover, gh-app-token answers the profile's personal fallback token, which is
-# refused here, and the call goes on with no token. `gh auth` verbs are left to the real gh.
-# GH_APP_TOKEN_MIN_LIFETIME: gh reads its token once per call; a cached token with under 30 minutes
-# left is replaced by a fresh one (`gh run watch` failed 401 on a 12-minute token, 2026-10-22).
 if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && "${1:-}" != auth ]] && ! agent_context &&
     _host_profile="$(git config --file "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" --get gh-app.host-profile 2> /dev/null)" &&
     [[ -n "$_host_profile" ]]; then
@@ -340,23 +445,7 @@ if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && "${1:-}" != auth ]] && ! agent_cont
     fi
     unset _host_token
 fi
-gh_shim_stdin_to_gh
 
-# mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
-# (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
-# temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
-# path under HOME names nothing. Sets, once per process:
-#   _mise_bin     mise on PATH, else the dotfiles checkout's bin/mise, else the
-#                 mise the shims in a data dir link to (a copy or a worktree of
-#                 the checkout has no bin/, which is not committed)
-#   _mise_config  mise's global configuration: MISE_GLOBAL_CONFIG_FILE, else the
-#                 file under HOME when it is readable, else the checkout's
-#                 mise.toml, which installers link that file to
-#   _mise_datas   the data dirs a tool may be installed in: MISE_DATA_DIR and mise's
-#                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
-#                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
-#   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
-# The checkout is DOTFILES_DIR, else the one this file's own path is in.
 mise_paths() {
     local IFS=$' \t\n'
     local self dotfiles home dir data seen=""
@@ -385,7 +474,6 @@ mise_paths() {
         all=("$MISE_DATA_DIR" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
     else
         all=("${HOME:-}/.mise" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
-        # With HOME unset, ~ is the uid's home in the passwd database, which HOME does not move.
         local HOME
         unset HOME
         home=~
@@ -412,9 +500,6 @@ mise_paths() {
     : "${_mise_data:=${_mise_datas[0]:-}}"
 }
 
-# is_mise_shim FILE: whether FILE is mise's own shim, a file in the shims dir of
-# one of mise's data dirs or a link to mise. It reaches its tool only where mise
-# reads its config and trust list under HOME, which a moved HOME hides.
 is_mise_shim() {
     local IFS=$' \t\n'
     local data
@@ -425,10 +510,6 @@ is_mise_shim() {
     [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
 }
 
-# mise_pinned BIN TOOL: sets _pinned to BIN in the install of TOOL at the exact
-# version mise's global configuration pins (a [tools] line), from mise's data
-# dirs, whatever HOME and PATH the caller set (mise_paths). Without one, _pinned
-# is empty and _pinned_searched says what was read, for the caller's refusal.
 mise_pinned() {
     local bin="$1" tool="$2"
     local IFS=$' \t\n'
@@ -439,9 +520,11 @@ mise_pinned() {
     mise_paths
     if [[ -r "$_mise_config" ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" == \#* ]] && continue
             if [[ "$line" =~ $section_re ]]; then
                 section="${BASH_REMATCH[1]}"
-            elif [[ "$section" == tools && "$line" =~ $pin_re && "${BASH_REMATCH[1]}" == "$tool" ]]; then
+            elif [[ ( "$section" == tools && "$line" =~ $pin_re && "${BASH_REMATCH[1]}" == "$tool" ) ||
+                    ( "$section" == "tools.\"$tool\"" && "$line" =~ $pin_re && "${BASH_REMATCH[1]}" == version ) ]]; then
                 pin="${BASH_REMATCH[2]}"
                 break
             fi
@@ -466,27 +549,6 @@ mise_pinned() {
     return 1
 }
 
-# A gh this shim hands the call to can hand it straight back. mise's shim does, in the same pid,
-# when mise has no gh version for the directory; a wrapper does when it runs this shim as its own
-# real gh. On 2026-11-18 a test of cybermonklabs/legion put a pane's `gh` wrapper (`exec
-# legion.test gh "$@"`) first on PATH and gave `legion gh` this shim, by its path, as the real gh,
-# which `legion gh` starts as a child: the shim took the wrapper for the real gh, and the chain of
-# wrapper, `legion gh` and shim grew about 2,000 processes deep (4,275 processes) until the user's
-# memory limit stopped it and two sessions' workers died. DOTFILES_GH_SHIM ("<pid> <hops> <call>
-# <gh>:<gh>…") names every gh this shim has handed the call to, the pid that handed it, how many
-# hand-offs to a gh the chain of processes above it has made, and the call (gh_shim_call_digest),
-# `-` where the only gh it names is the pinned install, which is gh itself and hands nothing back,
-# or where no digest could be made. A pass in that pid, or one below it given the same call, is
-# that call coming back: the lookup skips each gh named (and every path to the same file), taking
-# the next one, then the pinned install, or failing with exit 127 and one line naming PATH, instead
-# of looping. Any other call below the real gh (the git credential helper gh runs, knives' own
-# queries) is another call, and the marker skips nothing for it.
-# The hop count is the guard where that skip cannot see the call: with no sha256sum on PATH there
-# is no digest, and a wrapper that changes the argv on each pass makes a new call each time. Bash
-# keeps the count itself, so it holds whatever tool is missing: the hand-off past _max_hops is
-# refused with exit 127 and one line. The deepest chain that is no loop has about four (knives'
-# hand-off, its own gh query, the git credential helper the real gh runs, a hook's gh); 8 leaves
-# room for that and stops a loop at nine wrapper passes.
 _max_hops=8
 _handed="" _call=""
 read -r _marker_pid _marker_hops _marker_call _marker_handed <<< "${DOTFILES_GH_SHIM:-}"
@@ -502,7 +564,6 @@ elif [[ -n "$_marker_call" && "$_marker_call" != - ]]; then
     _call="$_digest"
     [[ "$_call" != "$_marker_call" ]] || _handed="$_marker_handed"
 fi
-# handed_back GH: whether GH, or any path to the same file, is a gh this call was handed to.
 handed_back() {
     local IFS=':'
     local gh
@@ -512,22 +573,6 @@ handed_back() {
     return 1
 }
 
-# real_gh: sets _real to the gh this shim hands the call to, and _real_pinned when that is the
-# pinned install: the first gh past this shim's own PATH entry (the first entry whose gh is this
-# file, through a link too), or, when the shim was run by a path outside PATH, the first from the
-# top. A gh above the shim's entry is never taken: one there can be a wrapper that runs this shim
-# again (above). Content decides what is a copy of this shim, never the path: any candidate
-# carrying the knives-gh-shim marker in its first 512 bytes is a shim. The old dir-string skip
-# broke whenever HOME or DOTFILES_DIR spelled this shim's directory differently from PATH, and
-# knives gh re-entered this shim in an unbounded fork chain (2026-08-27, ~300k processes). A gh
-# that handed the call back is skipped too. A variable, not output, so no subshell is forked.
-# mise's own shim gives way to the gh pinned exactly in mise's global config,
-# straight from its install dir, as shims/knives runs knives: mise's shim is
-# mise itself, which reads its config, then execs that gh, one more process on
-# every call (0.15 s p50, 0.51 s p90 over 20 calls at load ~290 on 2026-11-03),
-# and under load mise hung for minutes (2026-11-03 ~00:3x-01:00Z, shims/knives).
-# With no exact pin, or no install of it, _real stays mise's shim. Past PATH,
-# the pinned install.
 real_gh() {
     local IFS=':'
     local pass dir candidate header own=""
@@ -540,9 +585,6 @@ real_gh() {
                 continue
             fi
             [[ -f "$candidate" && -x "$candidate" ]] || continue
-            # Pure bash on purpose: this must work on a PATH too broken to find
-            # head or grep. read stops at the first NUL, so an ELF gh yields a
-            # short marker-free header and is accepted.
             header=""
             IFS= read -r -n 512 -d '' header < "$candidate" || true
             [[ "$header" == *knives-gh-shim* ]] && continue
@@ -558,9 +600,6 @@ real_gh() {
     mise_pinned gh gh && ! handed_back "$_pinned" && _real="$_pinned" _real_pinned=1
 }
 
-# Resolve the real gh FIRST and refuse to proceed without it (a bare `gh`
-# fallback would re-enter this shim and recurse), and honor the bypass before
-# involving knives at all.
 if ! real_gh; then
     echo "gh shim: no real gh found on PATH ($PATH), and ${_pinned_searched:-the pinned install handed the call back}${_handed:+; ${_handed//:/, } handed the call back to this shim}" >&2
     exit 127
@@ -571,10 +610,8 @@ if [[ -z "$_call" && ( -z "$_real_pinned" || "$_handed" != "$_real" ) ]]; then
     _call="$_digest"
 fi
 export DOTFILES_GH_SHIM="$$ $((_marker_hops + 1)) ${_call:--} $_handed"
+_launch=("$_real")
 if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
-    # Backstop: a resolution bug must fail loudly here, never fork-bomb the
-    # machine. Legit flows re-enter this shim at most twice (knives runs bare
-    # `gh` for forge queries); depth 3 is a loop.
     _depth="${KNIVES_GH_SHIM_DEPTH:-0}"
     [[ "$_depth" =~ ^[0-9]+$ ]] || _depth=0
     if ((_depth >= 3)); then
@@ -582,6 +619,117 @@ if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
         echo "gh shim: refusing to recurse; KNIVES_GH_BYPASS=1 runs $_real directly" >&2
         exit 70
     fi
-    KNIVES_GH_SHIM_DEPTH=$((_depth + 1)) KNIVES_REAL_GH="$_real" exec knives gh -- "$@"
+    export KNIVES_GH_SHIM_DEPTH=$((_depth + 1)) KNIVES_REAL_GH="$_real"
+    _launch=(knives gh --)
 fi
-exec "$_real" "$@"
+
+# An agent's call that brings no token goes to GitHub only on the App token knives gh mints for it from profile agent of
+# gh-app-token; gh itself has only the placeholder login of scripts/gh-agent-config, which GitHub answers with 401.
+# Where the shim can tell that the call would get no such token, it refuses the call before gh runs. With no knives to
+# run, a command gh answers itself runs on gh alone. Through knives, every such call needs the route to profile agent,
+# a command gh answers itself too: a knives before 7.9.3 minted a token before gh ran, and an earlier profile's helper
+# hands gh that profile's token, whatever gh does with it. Such a call runs without GIT_CONFIG: knives reads the helper
+# list without it, as this shim's check does, and gh-app-token, the helper knives runs, reads its profile with git
+# config, so GIT_CONFIG naming another file would hide the profile (missing git config: gh-app.agent.app-id).
+if ((_gh_agent)) && [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+    gh_shim_label 1 "$@"
+    if [[ "${_launch[0]}" != knives ]]; then
+        if ! gh_shim_local_command "$@"; then
+            if [[ -n "${KNIVES_GH_BYPASS:-}" ]]; then
+                _why="KNIVES_GH_BYPASS is set, so knives gh does not route this call to a GitHub App token"
+                _instead="unset KNIVES_GH_BYPASS, or give the call its own token in GH_TOKEN"
+            else
+                _why="no knives is on PATH ($PATH) to route this call to a GitHub App token"
+                _instead="put the dotfiles' shims directory on PATH (its knives runs the pinned knives), or give the call its own token in GH_TOKEN"
+            fi
+            gh_shim_refuse "$_label" \
+                "$_why, and an agent's gh has only the placeholder login of scripts/gh-agent-config, which GitHub answers with 401." \
+                "$_instead. For a command's help, run gh help <command>: a --help or -h counts as help only as the last word, after a word that is not an option."
+        fi
+    elif ! gh_shim_agent_route; then
+        gh_shim_refuse "$_label" \
+            "knives gh mints this call's token from the !gh-app-token helper that git config names for https://github.com/ (credential.https://github.com/.helper), and here that list, read first to last and after its last empty value, does not resolve to !gh-app-token agent: the route of gh-app-routes.gitconfig is missing (an inherited include of a file that is not there), an earlier !gh-app-token helper comes first, or a value is not UTF-8 text, which knives cannot read. This shim's check is stricter than how knives picks the helper, and it declines the call whenever the check fails: the call could go out on another profile's token, or knives would mint nothing and refuse it. It declines a help or version call too, since a knives before 7.9.3 minted a token for it before gh ran." \
+            "drop the inherited GIT_CONFIG_* include of a missing gh-app-routes.gitconfig, and remove any earlier !gh-app-token helper or a value that is not UTF-8 (env -u GIT_CONFIG git config --show-origin --get-all credential.https://github.com/.helper lists each helper and its file); or give the call its own token in GH_TOKEN."
+    else
+        unset GIT_CONFIG
+    fi
+fi
+
+gh_shim_event_hint() {
+    # shellcheck disable=SC2016
+    exec /usr/bin/python3 -Iu -c '
+import re
+import sys
+
+pr = (b"this pull request to be reviewed, merged, or closed", b"review.submitted.v1,"
+      b"com.github.pull_request.state.changed.v1", b"Events carry no details; read the pull request to see what changed.",
+      b"the pull request")
+checks = (b"the checks of this pull request to finish", b"check_suite.status.changed.v1",
+          b"Each check suite, such as a workflow run, sends its own event with its conclusion when it completes; "
+          b"after each event, read the checks with `gh pr checks %s`, and if any are still pending, run the listener again.",
+          b"the checks")
+headers = {
+    b"hint: if you need to wait for %s before continuing, use this instead of polling:\n" % spec[0]: spec
+    for spec in (pr, checks)
+}
+command = re.compile(rb"    gh event listen --resource (https://github\.com/[^/\s]+/[^/\s]+/pull/[0-9]+) --event "
+                     rb"com\.github\.pull_request\.(\S+)\n")
+footer = b"  - See `gh event listen --help` for other event types.\n"
+preview = b"  - Event subscriptions are in preview and may not be enabled for your account.\n"
+replacement = (
+    b"hint: Use Envoy (skill://envoy): notifications.github.<owner>.<repo>.pr.<n>.> for pull requests "
+    b"(.pr.<n>.checks for CI), or notifications.github.<owner>.<repo>.workflow.<file>.completed with each dot "
+    b"in the file name written as _ (ci.yaml is workflow.ci_yaml.completed) for workflows without a pull request.\n"
+)
+out = sys.stdout.buffer
+pending = []
+after_footer = False
+for line in sys.stdin.buffer:
+    if after_footer:
+        after_footer = False
+        if line == preview:
+            continue
+    if len(pending) == 1:
+        spec = headers[pending[0]]
+        match = command.fullmatch(line)
+        if match and match[2] == spec[1]:
+            tail = iter((
+                b"  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n",
+                b"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n",
+                b"  - " + (spec[2] % match[1] if spec == checks else spec[2]) + b"\n",
+                b"  - It misses changes made before it starts, so read %s once it is running.\n" % spec[3],
+                footer,
+            ))
+            pending.append(line)
+            continue
+    elif pending and line == next(tail):
+        if line == footer:
+            out.write(replacement)
+            pending.clear()
+            after_footer = True
+        else:
+            pending.append(line)
+        continue
+    out.writelines(pending)
+    pending.clear()
+    if line in headers:
+        pending.append(line)
+    else:
+        out.write(line)
+out.writelines(pending)
+'
+}
+if ((_gh_agent)); then
+    case "$_leaf" in
+        api | "pr view" | "pr create" | "pr new" | "run view") exec 2> >(gh_shim_event_hint >&2) ;;
+    esac
+fi
+
+if [[ -n "$_gh_status_cfg" ]]; then
+    # gh runs as a child of this shell, so that the trap above removes the private config directory of a caller's gh
+    # auth status when gh exits.
+    _rc=0
+    "${_launch[@]}" "$@" || _rc=$?
+    exit "$_rc"
+fi
+exec "${_launch[@]}" "$@"

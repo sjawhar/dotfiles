@@ -1,18 +1,7 @@
-# Laptop role, sami-leanperf pair: run by forward-daemon@sami-leanperf.service.
-# Fields and URL policy are explained in config-daemon-oryx.toml. This legacy
-# pair is carried over an SSH tunnel to the VM, so the daemon listens on
-# loopback and forward-tunnel@sami-leanperf.service carries every channel (Host
-# sami-leanperf-tunnel in ~/.ssh/config.local). Oryx's tunnel pair holds the
-# laptop's 127.0.0.1 and default ports; this retained legacy config shares them
-# only until migration removes it.
-# Tunnelled connections arrive from 127.0.0.1, which any local process shares.
 listen = "127.0.0.1"
 peer = "127.0.0.1"
 bridge_port = 12801
 
-# Same policy as config-daemon-oryx.toml, except the preview host: this pair's is
-# the tunnelled 12802, pinned to that port because a bare loopback entry would
-# open any laptop-local URL.
 mode = "allowlist"
 opener = ["/usr/bin/xdg-open"]
 clipboard = ["wl-copy"]

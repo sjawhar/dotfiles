@@ -728,7 +728,6 @@ def main(argv=None, *, clock=time.monotonic, sleep=time.sleep) -> int:
             finally:
                 guard.disarm()
         except (Interrupted, KeyboardInterrupt):
-            # A signal that came after the result was known leaves that result.
             if result is None:
                 result = ("REFUSED: interrupted", 3) if not post_state.sent else unconfirmed(post_state)
         line, code = result

@@ -4,7 +4,7 @@
 Its steps are tmp-empty-prune, tmp-stale-reap and session-tmp-reap. Each is killed at its step limit
 with whatever it left running, a failing step is counted and the rest still run, the run appends one
 line to the log, and a day that freed nothing counts once per UTC day. Every other cleaning is an
-agent's, by hand (devbox/box-cleanup.md), so there is no other pass, unit or timer.
+agent's, by hand, so there is no other pass, unit or timer.
 
 Technique: the real script, with BOX_CLEANUP_STEPS set to stand-in steps named as the real ones, each
 appending its name to a calls file, BOX_CLEANUP_NOW setting a run's clock, and the state, log, df,
@@ -32,11 +32,9 @@ from gcloud_stub import gcloud_env, published, refusals
 DOTFILES = Path(__file__).resolve().parents[2]
 DEVBOX = DOTFILES / "devbox"
 SCRIPT = DEVBOX / "box-cleanup"
-# The real steps, in STEPS order.
 STEPS = ["tmp-empty-prune", "tmp-stale-reap", "session-tmp-reap"]
-START = 1797379200  # 2026-12-16T00:00:00Z
+START = 1797379200
 HOUR = 3600
-# A key names the host as `hostname -s` does.
 HOST = socket.gethostname().split(".")[0]
 
 
@@ -56,7 +54,6 @@ class DailySweeps(unittest.TestCase):
         self.calls = self.root / "calls"
         self.log = self.root / "log.jsonl"
         self.state_file = self.root / "xdg-state" / "box-cleanup" / "state.json"
-        # The stand-in gcloud fleet-alert publishes to, and its record of each call.
         self.gcloud = self.root / "gcloud"
 
     def steps(self, reclaimed: int = 1, body: dict[str, str] | None = None) -> list[str]:
@@ -134,9 +131,6 @@ class DailySweeps(unittest.TestCase):
         self.assertEqual(cast(dict[str, int], self.state()["step_last_exit"])["tmp-empty-prune"], 3)
 
     def test_no_process_a_step_started_outlives_its_limit(self) -> None:
-        # A cleaner's own `timeout` puts its command in a process group of its own, which a kill of the
-        # step's group misses. One step leaves such a command behind and ends at once; the other has one
-        # under it when its 3-second limit kills it. Neither command may outlive the run.
         left, hung = (f"sleep {900000 + os.getpid() % 10000 * 2 + i}" for i in (0, 1))
         self.addCleanup(subprocess.run, ["pkill", "-f", f"^({left}|{hung})$"], check=False)
         body = {"tmp-empty-prune": f"(timeout 120 {left} &);", "tmp-stale-reap": f"timeout 120 {hung} & wait;"}
@@ -153,9 +147,6 @@ class DailySweeps(unittest.TestCase):
             self.assertEqual(found.stdout, "", command)
 
     def test_a_step_session_keeps_its_leader_until_the_run_has_ended_it(self) -> None:
-        # The step ends at once while a child it started runs on. When the run signals the child, the
-        # session's leader must still exist, so its id, which names the session, cannot have gone to
-        # another; once the run has released it, nothing of the session is left.
         record = self.root / "child"
         child = self.root / "child.sh"
         _ = child.write_text(
@@ -205,8 +196,6 @@ class DailySweeps(unittest.TestCase):
         self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
 
     def test_freeing_nothing_counts_each_calendar_day_once_whatever_the_timer_jitter(self) -> None:
-        # The timer's runs land at 00:09, 00:01, 00:09, 00:01, 00:09 UTC on five days, a manual run
-        # follows the third at 15:00, and a run the next day frees something.
         day = 86400
         runs = [START + 9 * 60, START + day + 60, START + 2 * day + 9 * 60, START + 2 * day + 15 * HOUR,
                 START + 3 * day + 60, START + 4 * day + 9 * 60]
@@ -247,15 +236,13 @@ class DailySweeps(unittest.TestCase):
         self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 3)
 
     def test_a_notice_that_could_not_be_posted_is_said_and_said_again_the_next_day(self) -> None:
-        # gcloud refuses the publish: that is said with fleet-alert's last line, and it does not count
-        # as said, so the next day that frees nothing says it again.
         r = self.freed_nothing_for_three_days(STUB_GCLOUD_PUBLISH_EXIT="1")
         self.assertIn("box-cleanup: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
                       "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
                       f"the stand-in refused the publish (refusal 1 on this machine, counted in {self.gcloud}/refusals.log)"
                       ": THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS", r.stderr)
         self.assertNotIn("told #fleet-alerts", r.stdout)
-        self.assertEqual(len(published(self.gcloud)), 1)  # the one publish gcloud refused
+        self.assertEqual(len(published(self.gcloud)), 1)
         self.assertEqual(len(refusals(self.gcloud)), 1)
         self.assertEqual(self.state()["alerted_at_days"], 0)
         r = self.run_cleanup(steps=self.steps(reclaimed=0), alert=True, now=START + 3 * 86400 + 60)
@@ -280,10 +267,6 @@ class DailySweeps(unittest.TestCase):
         self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 4)
 
     def test_no_notice_reaches_envoy_whatever_it_answers(self) -> None:
-        # The control for the routes of before: an Envoy listener, which the Envoy CLI beside the
-        # script reached through ENVOY_URL, and an `envoy` on PATH that records its calls. Each is first
-        # shown to see a call made to it. Then, whatever the listener answers, a run that speaks posts
-        # once through fleet-alert, and neither of them gets anything.
         record = self.root / "envoy.calls"
         stubs = self.root / "envoy-bin"
         stubs.mkdir()
@@ -339,7 +322,6 @@ class DailyUnit(unittest.TestCase):
         self.assertRegex(service, r"(?m)^SyslogIdentifier=box-cleanup$")
         self.assertRegex(timer, r"(?m)^OnCalendar=daily$")
         self.assertRegex(install, r"(?m)^arm_user_timer devbox box-cleanup$")
-        # unit-health-watch's limit for one run is the unit's own.
         timeout = re.search(r"(?m)^TimeoutStartSec=(\d+)h$", service)
         listed = re.search(r"(?m)^box-cleanup\.timer\s+max_run=(\d+)h\b", expected)
         assert timeout is not None and listed is not None

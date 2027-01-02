@@ -5,15 +5,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
 
 LAPTOP_DIR="${DOTFILES_DIR}/laptop"
 
-# =============================================================================
-# Desktop packages (APT repos + install)
-# =============================================================================
 echo "--- Laptop packages ---"
 
-# --- Add missing APT repositories ---
 NEEDS_APT_UPDATE=false
 
-# 1Password
 if [ ! -f /etc/apt/sources.list.d/1password.list ]; then
     echo "Adding 1Password repo..."
     curl -fsSL https://downloads.1password.com/linux/keys/1password.asc \
@@ -23,7 +18,6 @@ if [ ! -f /etc/apt/sources.list.d/1password.list ]; then
     NEEDS_APT_UPDATE=true
 fi
 
-# Brave Browser
 if [ ! -f /etc/apt/sources.list.d/brave-browser-release.sources ]; then
     echo "Adding Brave repo..."
     curl -fsSL https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg \
@@ -39,7 +33,6 @@ REPO
     NEEDS_APT_UPDATE=true
 fi
 
-# Docker
 if [ ! -f /etc/apt/sources.list.d/docker.sources ]; then
     echo "Adding Docker repo..."
     sudo install -m 0755 -d /etc/apt/keyrings
@@ -57,7 +50,6 @@ REPO
     NEEDS_APT_UPDATE=true
 fi
 
-# Tailscale
 if [ ! -f /etc/apt/sources.list.d/tailscale.list ]; then
     echo "Adding Tailscale repo..."
     CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")
@@ -68,7 +60,6 @@ if [ ! -f /etc/apt/sources.list.d/tailscale.list ]; then
     NEEDS_APT_UPDATE=true
 fi
 
-# VS Code
 if [ ! -f /etc/apt/sources.list.d/vscode.sources ]; then
     echo "Adding VS Code repo..."
     curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
@@ -84,12 +75,6 @@ REPO
     NEEDS_APT_UPDATE=true
 fi
 
-# PipeWire/WirePlumber upgrade (Ubuntu only, not Pop!_OS)
-# Pop!_OS ships modern PipeWire (1.5+) and WirePlumber (0.5+) in its own repos.
-# Stock Ubuntu 24.04 ships PipeWire 1.0.5 + WirePlumber 0.4.17, which has a
-# completely broken bluez5 audio monitor — Bluetooth audio devices (e.g. DJI Mic
-# Mini over HFP) never appear in PipeWire. The savoury1 PPA provides PipeWire
-# 1.4.x + WirePlumber 0.5.x with working Bluetooth audio support.
 if [[ "$(. /etc/os-release && echo "${ID}")" == "ubuntu" ]] && ! grep -qi 'pop' /etc/os-release 2>/dev/null; then
     if ! grep -rq 'savoury1/pipewire' /etc/apt/sources.list.d/ 2>/dev/null; then
         echo "Adding savoury1/pipewire PPA (Ubuntu needs newer PipeWire for BT audio)..."
@@ -98,12 +83,10 @@ if [[ "$(. /etc/os-release && echo "${ID}")" == "ubuntu" ]] && ! grep -qi 'pop' 
     fi
 fi
 
-# --- Single apt update if any repos were added ---
 if $NEEDS_APT_UPDATE; then
     sudo apt-get update -qq
 fi
 
-# --- Install missing packages ---
 LAPTOP_PKGS=(
     1password
     brave-browser
@@ -114,10 +97,8 @@ LAPTOP_PKGS=(
     libnotify-bin
     tailscale
     v4l-utils
-    # build-xdg-desktop-portal-cosmic (debian/control Build-Depends)
-    libclang-dev libegl-dev libgbm-dev libglib2.0-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev pkg-config
-    # cosmic-greeter-fork.sh (debian/control Build-Depends)
-    libdav1d-dev libinput-dev libpam0g-dev
+    libclang-dev libdbus-1-dev libegl-dev libinput-dev libpipewire-0.3-dev libpulse-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config
+    libdav1d-dev libpam0g-dev
 )
 MISSING=()
 for pkg in "${LAPTOP_PKGS[@]}"; do
@@ -128,11 +109,6 @@ if [ ${#MISSING[@]} -gt 0 ]; then
     sudo apt-get install -y -qq "${MISSING[@]}" >/dev/null
 fi
 
-# --- Upgrade PipeWire/WirePlumber from savoury1 PPA (Ubuntu only) ---
-# The savoury1 PPA renames some transient packages (libopenfec, libwebrtc-audio-
-# processing1) which conflict with the stock Ubuntu versions. Remove the old ones
-# first, then install the full set. This is idempotent — on Pop!_OS or if already
-# upgraded, the PPA block above is skipped and these packages are already correct.
 if grep -rq 'savoury1/pipewire' /etc/apt/sources.list.d/ 2>/dev/null; then
     PIPEWIRE_PKGS=(
         pipewire pipewire-bin pipewire-pulse pipewire-alsa pipewire-audio
@@ -141,7 +117,6 @@ if grep -rq 'savoury1/pipewire' /etc/apt/sources.list.d/ 2>/dev/null; then
         libspa-0.2-bluetooth libspa-0.2-modules
         wireplumber libwireplumber-0.5-0
     )
-    # Remove conflicting transitional packages from stock Ubuntu if present
     for old_pkg in libpipewire-0.3-0 libwebrtc-audio-processing1 libopenfec; do
         if dpkg -s "$old_pkg" &>/dev/null 2>&1; then
             echo "Removing conflicting package: $old_pkg"
@@ -158,20 +133,15 @@ if grep -rq 'savoury1/pipewire' /etc/apt/sources.list.d/ 2>/dev/null; then
     fi
 fi
 
-# --- Post-install: Docker group ---
 if command -v docker &>/dev/null && ! id -nG "$USER" | grep -qw docker; then
     sudo usermod -aG docker "$USER"
     echo "NOTE: Added $USER to docker group. Log out/in for it to take effect."
 fi
 
-# --- Post-install: Tailscale service ---
 if command -v tailscale &>/dev/null; then
     sudo systemctl enable --now tailscaled 2>/dev/null || true
 fi
 
-# =============================================================================
-# Flatpak apps
-# =============================================================================
 if ! command -v flatpak &>/dev/null; then
     sudo apt-get install -y -qq flatpak >/dev/null
 fi
@@ -193,43 +163,28 @@ if command -v flatpak &>/dev/null; then
     done
 fi
 
-# =============================================================================
-# Config & symlinks
-# =============================================================================
-
-# --- SSH config ---
 mkdir -p ~/.ssh
 chmod 700 ~/.ssh
 ensure_link "${LAPTOP_DIR}/ssh-config" ~/.ssh/config
 chmod 600 ~/.ssh/config
 
-# --- PipeWire: default webcam to 1080p30 instead of 480p25 ---
 mkdir -p ~/.config/pipewire/pipewire.conf.d
 ensure_link "${DOTFILES_DIR}/pipewire/10-video-quality.conf" ~/.config/pipewire/pipewire.conf.d/10-video-quality.conf
 
-# --- WirePlumber: force MJPG passthrough for webcam (YUY2 raw caps at 640x480) ---
 mkdir -p ~/.config/wireplumber/wireplumber.conf.d
 ensure_link "${DOTFILES_DIR}/wireplumber/51-camera-mjpg.conf" ~/.config/wireplumber/wireplumber.conf.d/51-camera-mjpg.conf
 
-# --- COSMIC desk layouts and custom shortcuts ---
 chmod +x "${LAPTOP_DIR}/generate-shortcuts" "${LAPTOP_DIR}/apply-desk-layout"
 "${LAPTOP_DIR}/generate-shortcuts" --apply
-# Docks renumber connectors, so cosmic-comp's own per-connector layout memory misses;
-# workspace-shortcuts.service re-applies laptop/desks.conf when the outputs change.
-# Regenerate automatically on output changes: cosmic-comp rewrites outputs.ron
-# on every connect/disconnect/rotate/rescale, and the path unit reacts to it.
 mkdir -p ~/.config/systemd/user
 ensure_link "${LAPTOP_DIR}/workspace-shortcuts.service" ~/.config/systemd/user/workspace-shortcuts.service
 ensure_link "${LAPTOP_DIR}/workspace-shortcuts.path" ~/.config/systemd/user/workspace-shortcuts.path
 systemctl --user daemon-reload 2>/dev/null || true
 systemctl --user enable --now workspace-shortcuts.path 2>/dev/null \
     || echo "NOTE: could not enable workspace-shortcuts.path (no user systemd session here?) — enable it on the target machine."
-# The service also runs once per login: the boot-time outputs.ron write lands
-# before the path unit arms its watch, so the path unit alone misses it.
 systemctl --user enable workspace-shortcuts.service 2>/dev/null \
     || echo "NOTE: could not enable workspace-shortcuts.service (no user systemd session here?) — enable it on the target machine."
 
-# --- Sysctl: desktop performance tuning, container-safe IPv6 link-local ---
 for conf in performance network; do
     if ! diff -q "${LAPTOP_DIR}/sysctl-${conf}.conf" "/etc/sysctl.d/10-${conf}.conf" &>/dev/null; then
         echo "Installing sysctl ${conf} settings..."
@@ -241,12 +196,8 @@ done
 # shellcheck source=laptop/cosmic-settings.sh
 source "${LAPTOP_DIR}/cosmic-settings.sh"
 
-# The forward daemon serves each Tailscale VM and forward-oryx serves oryx.
 bash "${DOTFILES_DIR}/installers/forward.sh" daemon
 
-# =============================================================================
-# Desktop apps (separate installers)
-# =============================================================================
 source "${DOTFILES_DIR}/installers/ghostty.sh"
 source "${DOTFILES_DIR}/installers/voxtype.sh"
 # shellcheck source=laptop/drivers.sh
@@ -259,8 +210,8 @@ source "${LAPTOP_DIR}/pam-u2f.sh"
 source "${LAPTOP_DIR}/cosmic-greeter-fork.sh"
 # shellcheck source=laptop/cosmic-comp-fork.sh
 source "${LAPTOP_DIR}/cosmic-comp-fork.sh"
-# shellcheck source=laptop/xdg-desktop-portal-cosmic-fork.sh
-source "${LAPTOP_DIR}/xdg-desktop-portal-cosmic-fork.sh"
+# shellcheck source=laptop/cosmic-applet-network-fork.sh
+source "${LAPTOP_DIR}/cosmic-applet-network-fork.sh"
 # shellcheck source=laptop/local-kernel.sh
 source "${LAPTOP_DIR}/local-kernel.sh"
 

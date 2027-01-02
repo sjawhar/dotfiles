@@ -1,24 +1,8 @@
 #!/bin/bash
-# Tailscale on a Google VM devbox (sami-devbox), joined as Sami's own node: `tailscale up` prints
-# a login URL, and Sami signs in there with his own account, as on his other devices. The node
-# carries no tag, so it reaches what his login reaches through the tailnet policy's members'
-# grants (dispatch://INFRA-1099; agent-infra bootstrap/README.md, "sami-devbox", "The tailnet").
-# No auth key and no client id is stored anywhere.
-#
-# Root-level role installer: devbox/gce-host.sh sources it with sudo. TAILSCALE_HOSTNAME defaults
-# to this machine's short host name, the name the tailnet policy's hosts entries give sami-devbox.
-#
-# Idempotent: installs unless the pinned version is fully installed (dpkg status `installed`; a
-# held package counts), and `tailscale up` runs only when the node is not already up, untagged,
-# under that name. A node still tagged from an earlier join signs in again (--force-reauth) and
-# drops its tags (--advertise-tags=).
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# The .deb from Tailscale's own Ubuntu pool, pinned.
-# The sha256 is the one Tailscale's signed apt index (dists/noble/main/binary-amd64/Packages)
-# lists for this file, read on 2026-12-21.
 TAILSCALE_VERSION=1.106.4
 TAILSCALE_DEB_SHA256=12f8cf7b1da6537686f8c0019878d1b912c064e3974d22c6826dde3534bfa8d3
 
@@ -29,7 +13,6 @@ if [[ "$(dpkg-query -W -f='${db:Status-Status} ${Version}' tailscale 2>/dev/null
 else
     ts_tmp="$(mktemp -d)"
     ts_deb="$ts_tmp/tailscale_${TAILSCALE_VERSION}_amd64.deb"
-    # The checked file itself, never apt's copy of it (install_checked_deb, installers/lib.sh).
     if curl -fsSL --retry 3 -o "$ts_deb" \
         "https://pkgs.tailscale.com/stable/ubuntu/pool/tailscale_${TAILSCALE_VERSION}_amd64.deb" \
         && install_checked_deb "$ts_deb" "$TAILSCALE_DEB_SHA256"; then
@@ -41,7 +24,6 @@ else
     fi
     echo "tailscale.sh: installed tailscale $TAILSCALE_VERSION"
 fi
-# The package enables tailscaled; a machine without systemd running (a container) has no daemon.
 if [[ -d /run/systemd/system ]]; then
     systemctl enable --now tailscaled.service
 fi
@@ -53,10 +35,6 @@ read -r ts_backend ts_name ts_tags <<<"$ts_state"
 if [[ "$ts_backend" == Running && "$ts_name" == "$ts_host" && -z "$ts_tags" ]]; then
     echo "tailscale.sh: already on the tailnet as $ts_host, untagged"
 else
-    # --ssh: Tailscale SSH is how the laptop and Sami's other devices log in (the policy's SSH
-    # rule for his own devices). --advertise-tags= with no value: the node carries no tag.
-    # Tailscale SSH intercepts tailnet port 22 only (https://tailscale.com/kb/1193/tailscale-ssh).
-    # The off-box watch uses a separate OpenSSH listener on 2222, so its forced key applies.
     ts_up=(tailscale up --hostname="$ts_host" --ssh --advertise-tags=)
     if [[ -n "$ts_tags" ]]; then
         ts_up+=(--force-reauth)

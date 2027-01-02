@@ -8,7 +8,7 @@ refuses a resume of that session by path, by id or by a prefix of it, exit 3. A 
 on the machine it names as `from=`, so one a later bulk copy carries to the target is inert there.
 
 Technique, as test_agent_session_spend.py: a scratch DOTFILES_DIR whose agent-secrets-session execs
-its argv, and an agent named `omp` that prints LAUNCHED.
+its argv and whose omp-session-live finds no omp, and an agent named `omp` that prints LAUNCHED.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ class AgentSessionMovedTest(unittest.TestCase):
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo /nonexistent")
         (dotfiles / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
+        executable(dotfiles / "scripts" / "omp-session-live", "exit 1")
         self.agent = self.root / "bin" / "omp"
         self.agent.parent.mkdir()
         executable(self.agent, 'echo LAUNCHED "$@"')
@@ -90,7 +91,6 @@ class AgentSessionMovedTest(unittest.TestCase):
             self.assertIn("LAUNCHED", result.stdout)
 
     def test_a_session_whose_move_was_rolled_back_resumes(self) -> None:
-        # The rollback removes both files; nothing else is needed for the session to resume here.
         result = self.launch("--resume", str(self.transcript))
         self.assertEqual(result.returncode, 0, result.stderr)
 

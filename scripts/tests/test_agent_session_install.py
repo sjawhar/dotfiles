@@ -169,12 +169,13 @@ esac
     def launch(
         self,
         *args: str,
+        agent: str = "fakeagent",
         env: dict[str, str] | None = None,
         cwd: Path | None = None,
         timeout: float = 15,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SCRIPT), "fakeagent", *args],
+            [str(SCRIPT), agent, *args],
             cwd=self.caller if cwd is None else cwd,
             env=self.env() if env is None else env,
             capture_output=True,
@@ -302,13 +303,10 @@ esac
         self.assertIn("no fakeagent on PATH other than a wrapper", result.stderr)
         self.assertTrue(self.install_record().startswith("install|"), self.records())
         self.assertTrue(any(line.startswith("which|argv=which fakeagent") for line in self.records()))
-        # The /tmp fallback keeps mise's output for the refusal.
         self.assertIn("mise install output", result.stderr)
         self.assertIn("mise ERROR fakeagent is not a mise bin", result.stderr)
 
     def test_the_tmp_fallback_keeps_the_last_lines_for_a_failed_install(self) -> None:
-        # With the /tmp fallback the output is kept in a file: a failed install shows its last
-        # lines, and nothing says the temporary file could not be made.
         result = self.launch(
             env=self.env(TMPDIR=str(self.root / "missing-tmp"), FAKE_MISE_WRITE_AGENT="0", FAKE_MISE_EXIT="1")
         )
@@ -352,8 +350,6 @@ esac
 
     @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory")
     def test_a_relative_mise_data_dir_that_cannot_be_entered_still_reaches_the_refusal(self) -> None:
-        # Making the path absolute must not itself end the launch under set -e: the install then
-        # fails, `mise which` finds nothing, and the launch refuses with 127 as R6 says.
         data = self.caller / "locked-data"
         data.mkdir()
         data.chmod(0)
@@ -378,8 +374,6 @@ esac
         self.assertTrue(self.install_record().endswith("|held"), self.install_record())
 
     def test_relative_dotfiles_dir_puts_an_absolute_shims_dir_first_on_the_agents_path(self) -> None:
-        # agent-session puts $DOTFILES_DIR/shims first on the agent's PATH; a relative entry there
-        # would name another directory as soon as the agent changes directory.
         on_path = self.root / "on-path"
         executable(on_path / "fakeagent", 'printf "AGENT_PATH=%s\\n" "$PATH"')
         result = self.launch(
@@ -408,7 +402,6 @@ esac
         self.assertIn("mise install output", result.stderr)
 
     def test_install_that_exits_124_at_once_is_not_past_its_limit(self) -> None:
-        # mise can exit 124 itself; the note is only for a run that lasted the limit.
         result = self.launch("--mode", "own-124", env=self.env(DOTFILES_TOOLS_TIMEOUT="2", FAKE_MISE_EXIT="124"))
 
         self.assert_agent_started(result, "--mode", "own-124")
@@ -449,8 +442,6 @@ esac
                 time.sleep(0.1)
 
     def test_timed_out_install_that_ends_inside_the_grace_is_not_killed(self) -> None:
-        # The grace gives an installer that outlives its limit time to end by itself; only one
-        # still running at the end of the grace is killed. This one ignores TERM and ends 4 s in.
         pid_file = self.root / "mise.pid"
         started = time.monotonic()
         result = self.launch(
@@ -515,9 +506,6 @@ esac
         self.assertIn(f"PWD={self.dotfiles}", install)
 
     def test_relative_dotfiles_dir_finds_the_dotfiles_mise_without_mise_on_path(self) -> None:
-        # R6: mise on PATH, else $DOTFILES_DIR/bin/mise. A relative DOTFILES_DIR is supported
-        # (test_relative_dotfiles_dir_with_cdpath_starts_missing_agent), so the fallback must
-        # still name the checkout's mise after the install enters DOTFILES_DIR.
         executable(self.dotfiles / "bin" / "mise", self.mise_body)
         result = self.launch(
             "--mode",
@@ -599,6 +587,47 @@ esac
 
         self.assert_agent_started(result, "--mode", "path-agent")
         self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
+
+    def test_claude_off_path_runs_from_claude_codes_install_dir(self) -> None:
+        write_agent(self.root / ".local" / "bin" / "claude")
+        result = self.launch("--mode", "local-bin", agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assert_agent_started(result, "--mode", "local-bin")
+        self.assertFalse(any(line.startswith(("install|", "which|")) for line in self.records()), self.records())
+
+    def test_a_claude_on_path_wins_over_claude_codes_install_dir(self) -> None:
+        write_agent(self.bin / "claude")
+        executable(self.root / ".local" / "bin" / "claude", 'echo "the local-bin claude ran"')
+        result = self.launch("--mode", "path", agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assert_agent_started(result, "--mode", "path")
+
+    def test_a_wrapper_in_claude_codes_install_dir_is_passed(self) -> None:
+        executable(self.dotfiles / "shims" / "claude", 'echo "the shim ran"')
+        (self.root / ".local" / "bin").mkdir(parents=True)
+        (self.root / ".local" / "bin" / "claude").symlink_to(self.dotfiles / "shims" / "claude")
+        result = self.launch(agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertNotIn("the shim ran", result.stdout)
+        self.assertIn(f"no claude on PATH or in {self.root}/.local/bin other than a wrapper", result.stderr)
+
+    def test_a_link_to_mise_in_claude_codes_install_dir_is_passed(self) -> None:
+        (self.root / ".local" / "bin").mkdir(parents=True)
+        (self.root / ".local" / "bin" / "claude").symlink_to(self.bin / "mise")
+        result = self.launch(agent="claude", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertIn(f"no claude on PATH or in {self.root}/.local/bin other than a wrapper", result.stderr)
+        self.assertTrue(any(line.startswith("which|argv=which claude") for line in self.records()), self.records())
+
+    def test_codex_off_path_is_not_taken_from_claude_codes_install_dir(self) -> None:
+        executable(self.root / ".local" / "bin" / "codex", 'echo "the local-bin codex ran"')
+        result = self.launch(agent="codex", env=self.env(FAKE_MISE_WRITE_AGENT="0"))
+
+        self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
+        self.assertNotIn("the local-bin codex ran", result.stdout)
+        self.assertIn("no codex on PATH other than a wrapper", result.stderr)
 
 
 if __name__ == "__main__":

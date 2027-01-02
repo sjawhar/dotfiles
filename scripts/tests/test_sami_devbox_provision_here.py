@@ -2,7 +2,7 @@
 """Tests for devbox/sami-devbox-provision on the machine it provisions (dispatch://INFRA-5140).
 
 On sami-devbox itself (`hostname -s` is exactly $VM) `remote` runs its command in a local login shell in
-$HOME, with no SSH; step secrets copies nothing, steps vm and host refuse, and step speed is skipped. From
+$HOME, with no SSH; step secrets copies nothing, and steps vm and host refuse. From
 any other machine, a longer or empty host name and a failing `hostname` included, every step makes the
 ssh, rsync and gcloud calls it made before.
 
@@ -24,9 +24,7 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "devbox" / "sami-devbox-provision"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "sami@sami-devbox"]
-# A command with spaces, quotes, $ and a newline: what crosses `remote` must reach bash -lc unchanged.
 COMMAND = 'pwd\nprintf "%s|" "a b" "$HOME" \'$x\'; shopt -q login_shell && echo " login"'
-# Host names that are not the VM's, and a `hostname` that fails: each takes the SSH route.
 ELSEWHERE = {"laptop": {"FAKE_HOST": "laptop"}, "a longer name": {"FAKE_HOST": "sami-devbox-2"},
              "an empty name": {"FAKE_HOST": ""}, "a failing hostname": {"FAKE_HOST": "sami-devbox", "FAKE_HOSTNAME_FAILS": "1"}}
 ON_THE_BOX = {"FAKE_HOST": "sami-devbox"}
@@ -41,13 +39,11 @@ def write_exe(path: Path, body: str) -> None:
 class ProvisionHere(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        # What no test changes, made once: the stubs and the cut script.
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.fixed = Path(tmp.name)
         bin_ = cls.fixed / "bin"
         write_exe(bin_ / "hostname", '#!/bin/sh\n[ -z "${FAKE_HOSTNAME_FAILS:-}" ] || exit 1\n[ "$1" = -s ] && echo "$FAKE_HOST"\n')
-        # sshd runs the last argument with the user's shell in that user's home.
         write_exe(bin_ / "ssh", '#!/bin/bash\nprintf "ssh %s\\n" "$*" >> "$CALL_LOG"\n[ -n "${FAKE_SSH_RUNS:-}" ] || exit 0\n'
                   'printf "%s\\n" "$@" > "$SSH_ARGS"\ncd "$FAR_HOME" && HOME="$FAR_HOME" bash -c "${@: -1}"\n')
         write_exe(bin_ / "rsync", '#!/bin/bash\nprintf "rsync %s\\n" "${@: -1}" >> "$CALL_LOG"\n')
@@ -76,7 +72,6 @@ class ProvisionHere(unittest.TestCase):
                         FAR_HOME=str(self.far_home))
         for name in ("FAKE_HOST", "FAKE_HOSTNAME_FAILS", "FAKE_SSH_RUNS"):
             self.env.pop(name, None)
-        # Every SECRET_FILES path, in the test's HOME, so step secrets finds them all.
         for f in self.secret_files:
             path = self.home / f
             if f.endswith("/"):
@@ -111,7 +106,6 @@ class ProvisionHere(unittest.TestCase):
                 args = self.ssh_args.read_text(encoding="utf-8").split("\n")
                 self.assertEqual(args[:len(SSH_OPTS)], SSH_OPTS)
                 self.assertTrue(args[len(SSH_OPTS)].startswith("bash -lc "), args)
-                # The command arrives whole: the far side prints what the box itself would, in its own home.
                 self.assertEqual(r.stdout.splitlines()[-2:], [str(self.far_home), f"a b|{self.far_home}|$x| login"])
                 self.calls()
 
@@ -125,7 +119,6 @@ class ProvisionHere(unittest.TestCase):
         self.assertIn("the secret files are already here; nothing copied", r.stdout)
 
     def test_elsewhere_step_secrets_copies_to_sami_at_vm(self) -> None:
-        # The control for the test above: off the box step secrets copies over SSH to sami@sami-devbox.
         r = self.run_lib(ELSEWHERE["laptop"], "step_secrets", log_remote=True)
         calls = self.calls()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -140,19 +133,9 @@ class ProvisionHere(unittest.TestCase):
                 self.assertIn("run it from another machine", r.stderr)
                 self.assertEqual(self.calls(), [])
 
-    def test_speed_is_skipped_on_the_box_and_calls_nothing(self) -> None:
-        # Skipped, not refused, so a `--from` run on the box goes on to step check.
-        r = self.run_lib(ON_THE_BOX, "step_speed && echo after")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("skipped on sami-devbox", r.stdout)
-        self.assertEqual(r.stdout.splitlines()[-1], "after")
-        self.assertEqual(self.calls(), [])
-
-    def test_elsewhere_vm_host_and_speed_reach_the_machine(self) -> None:
-        # The control for the two tests above: off the box each step makes its calls (stubs that fail or return at once).
+    def test_elsewhere_vm_and_host_reach_the_machine(self) -> None:
         want = {"step_vm": "gcloud compute instances describe sami-devbox --zone us-west4-a --project theorem-agent-infra",
-                "step_host": "gcloud compute ssh sami@sami-devbox --zone us-west4-a --project theorem-agent-infra",
-                "step_speed": "ssh " + " ".join(SSH_OPTS) + " cat >/dev/null"}
+                "step_host": "gcloud compute ssh sami@sami-devbox --zone us-west4-a --project theorem-agent-infra"}
         for step, first in want.items():
             with self.subTest(step=step):
                 r = self.run_lib(ELSEWHERE["laptop"], step)

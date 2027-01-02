@@ -1,5 +1,3 @@
-// span-account e2e harness (run.sh): a stub Anthropic Messages endpoint that reports an
-// `anthropic-organization-id`, and an OTLP/HTTP trace sink. Usage: bun stub.ts <outDir>
 import * as path from "node:path";
 
 const outDir = process.argv[2] ?? ".";

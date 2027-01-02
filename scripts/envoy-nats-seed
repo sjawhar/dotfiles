@@ -7,29 +7,6 @@
 #   envoy-nats-seed            print the seed file's path, or nothing when there is none
 #   envoy-nats-seed --value    print the seed itself, or exit 1 naming why there is none
 #   envoy-nats-seed --refresh  fetch the seed from AWS now, whatever the cache holds
-#
-# --value is for an envoy.json `"natsSeed": "!$HOME/.dotfiles/scripts/envoy-nats-seed --value"`
-# entry (/bin/sh expands $HOME, so it needs no PATH): the client reads the command's
-# stdout as the seed, so the value never sits in an environment or an argv. It
-# caches and refreshes exactly as path mode does.
-#
-# The seed lives in AWS Secrets Manager ($SECRET_ID) and on a machine only in
-# one 0600 file under $XDG_RUNTIME_DIR/envoy, a tmpfs cleared at boot. It never
-# enters an argv or an environment: aws writes it straight into a temp file,
-# which replaces the cache by rename once it holds a user nkey seed.
-#
-# The first call after boot fetches while its caller waits (one AWS call,
-# bounded by FETCH_TIMEOUT_S; a lock makes parallel calls share it). Every
-# later call only stats the file. Once the file, or the last failed attempt,
-# is older than REFRESH_S, a call starts one detached background refresh and
-# carries on with what it has. A rotated seed therefore reaches sessions started
-# within an hour of the rotation's first call, or at once after --refresh; a
-# running session keeps the seed it connected with until it restarts.
-#
-# No secret, no AWS credentials, no aws CLI: nothing is printed, and the one
-# attempt that failed says why on one stderr line; its retries are silent and in
-# the background, at most one per REFRESH_S. A failed refresh keeps the cached
-# seed. Path mode then exits 0, --value exits 1.
 set -uo pipefail
 
 SECRET_ID="production/envoy/nats-nkey-seed-omp-session"
@@ -39,7 +16,6 @@ FETCH_TIMEOUT_S=5
 
 dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/envoy"
 seed="$dir/nats-nkey-seed-omp-session"
-# The last failed attempt: its mtime says when, its content why.
 miss="$seed.miss"
 lock="$seed.lock"
 
@@ -47,9 +23,7 @@ say() { echo "envoy-nats-seed: $*" >&2; }
 usable() { [[ -s "$seed" && -O "$seed" ]]; }
 older_than_refresh() { (( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) >= REFRESH_S )); }
 recent_miss() { [[ -e "$miss" ]] && ! older_than_refresh "$miss"; }
-# The lock on fd 9, flock's own arguments passed through; quiet when it cannot be had.
 take_lock() { exec 9>>"$lock" && flock "$@" 9; } 2>/dev/null
-# The first of the tools the locked paths need that this machine lacks.
 missing_tool() {
     local t
     for t in flock timeout setsid; do
@@ -58,7 +32,6 @@ missing_tool() {
     return 1
 }
 
-# Records a failed attempt in the miss marker; `loud` also says why.
 record_miss() {
     local loud="$1" reason="$2"
     { printf '%s\n' "$reason" >"$miss"; } 2>/dev/null
@@ -70,8 +43,6 @@ record_miss() {
     fi
 }
 
-# One attempt. On failure the cache is left as it was and the miss marker
-# records the reason.
 fetch() {
     local loud="$1" tmp err reason
     if ! tmp="$(mktemp "$seed.XXXXXX" 2>/dev/null)"; then
@@ -80,15 +51,9 @@ fetch() {
     fi
     if ! command -v aws >/dev/null 2>&1; then
         reason="the aws CLI is not installed"
-    # The default credential chain (a devbox's instance role), never a profile
-    # the calling shell selected: one shell's staging profile would otherwise
-    # record a miss for every caller on the machine. -k: an aws that ignores
-    # TERM still cannot hold the first call past the timeout.
     elif err="$(env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE timeout -k 2 "$FETCH_TIMEOUT_S" \
         aws secretsmanager get-secret-value --region "$REGION" \
         --secret-id "$SECRET_ID" --query SecretString --output text 2>&1 >"$tmp")"; then
-        # The readers trim the file (legion #1471), so a stored value with
-        # surrounding whitespace is accepted and cached trimmed.
         if [[ "$(grep -cv '^[[:space:]]*$' "$tmp")" -eq 1 ]] \
             && grep -xE '[[:space:]]*SU[A-Z2-7]{56}[[:space:]]*' "$tmp" | tr -d '[:space:]' >"$tmp.v" \
             && [[ -s "$tmp.v" ]]; then
@@ -113,15 +78,11 @@ refresh_in_background() {
 }
 
 umask 077
-# No usable per-boot directory (none on this machine, or not ours): no cache,
-# no miss marker to rate-limit a message with, so say nothing.
 if ! mkdir -p "$dir" 2>/dev/null || ! [[ -O "$dir" && -w "$dir" ]]; then
     [[ "${1:-}" == --refresh || "${1:-}" == --value ]] && { say "cannot use $dir"; exit 1; }
     exit 0
 fi
 
-# Path mode prints the seed file's path; --value prints the seed. With no seed,
-# path mode exits 0 and --value exits 1.
 value=0
 emit() { if (( value )); then cat "$seed"; else echo "$seed"; fi; }
 none() { if (( value )); then say "no NATS credential: ${1:-none cached and no fetch possible}"; exit 1; fi; exit 0; }
@@ -139,7 +100,6 @@ case "${1:-}" in
     --background)
         if t="$(missing_tool)"; then record_miss quiet "$t is not installed"; exit 0; fi
         take_lock -n || exit 0
-        # Another refresh may have finished while this one was starting.
         if usable && ! older_than_refresh "$seed"; then exit 0; fi
         recent_miss && exit 0
         fetch quiet
@@ -154,14 +114,11 @@ if usable; then
     exit 0
 fi
 if [[ -e "$miss" ]]; then
-    # An attempt already failed this boot; the caller gets no seed without waiting.
     recent_miss || refresh_in_background
     none "$(cat "$miss" 2>/dev/null)"
 fi
-# The first call this boot: fetch now, so this caller gets the seed.
 if t="$(missing_tool)"; then record_miss loud "$t is not installed"; none "$t is not installed"; fi
 take_lock -w $((FETCH_TIMEOUT_S + 5)) || none "cannot take $lock"
-# A parallel call may have fetched, or failed, while this one waited.
 if usable; then emit; exit 0; fi
 [[ -e "$miss" ]] && none "$(cat "$miss" 2>/dev/null)"
 fetch loud && { emit; exit 0; }

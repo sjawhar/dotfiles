@@ -52,11 +52,8 @@ def box(tmp_path: Path) -> dict[str, str]:
     shims = home / ".dotfiles" / "shims"
     scripts.mkdir(parents=True)
     shims.mkdir(parents=True)
-    # Every session is dead, so only the process scan can print anything.
     _executable(scripts / "omp-session-live", "#!/bin/sh\nexit 1\n")
-    # No containers, so the box half prints `boxscan ok 0 containers` and nothing else.
     _executable(shims / "docker", "#!/bin/sh\nexit 0\n")
-    # No process runs a session by its command line; `run_live` replaces this.
     _executable(shims / "ps", "#!/bin/sh\nexit 0\n")
 
     env = dict(os.environ)
@@ -126,18 +123,40 @@ def test_each_id_is_judged_on_its_own(box):
     assert [l.split()[1] for l in found] == [COACH]
 
 
-# -- `holder`: an omp on the host holding a session's transcript open for writing --------------
+def session_live_says(box: dict[str, str], status: int, said: str = "") -> None:
+    """The stub omp-session-live, beside the fixture's shims, exits STATUS with SAID on stderr."""
+    _executable(Path(box["stubs"]).parent / "scripts" / "omp-session-live",
+                f"#!/bin/sh\nprintf '%s\\n' '{said}' >&2\nexit {status}\n")
 
-# A descriptor's access mode, as the octal `flags:` of /proc/<pid>/fdinfo/<fd> shows it.
-WRITER = "02102001"  # O_WRONLY|O_APPEND|O_CLOEXEC|O_LARGEFILE: omp's own session writer
-READER = "02100000"  # O_RDONLY|O_CLOEXEC|O_LARGEFILE: a tool reading another session's file
-READ_WRITE = "0100002"  # O_RDWR|O_LARGEFILE
+
+def test_omp_session_live_is_said_as_live_dead_or_unknown(box):
+    """Exit 0 is live and 1 dead. Any other exit (3: a box, or the SQL session leases, it could
+    not read) is no answer, and is said as one with its reason: the watch restarts what is dead,
+    and an omp on SQL storage started from a prompt is seen by its lease alone."""
+    said = "omp-session-live: cannot read the SQL session leases of the database x names: psql exited 2"
+    for status, line in ((0, f"live {LEAD} 1"), (1, f"live {LEAD} 0"),
+                         (3, f"live {LEAD} unknown omp-session-live exited 3: {said}")):
+        session_live_says(box, status, said)
+        done = subprocess.run(["bash", str(ACT), "live", "120", LEAD], capture_output=True, text=True,
+                              env=box["env"], timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert [l for l in done.stdout.splitlines() if l.startswith("live ")] == [line]
+
+
+def test_await_says_unknown_when_its_last_answer_was_none(box):
+    for status, answer, code in ((0, "live", 0), (1, "dead", 1), (3, "unknown", 1)):
+        session_live_says(box, status)
+        done = subprocess.run(["bash", str(ACT), "await", LEAD, "0"], capture_output=True, text=True,
+                              env=box["env"], timeout=60)
+        assert (done.returncode, done.stdout) == (code, f"{answer}\n"), done.stderr
+
+
+WRITER = "02102001"
+READER = "02100000"
+READ_WRITE = "0100002"
 OTHER = "01a170e0-e386-7223-9afa-1de32c879230"
 SESSIONS = "/work/.omp/agent/sessions/-src"
 
-# How long `live` may take with ps, docker and omp-session-live stubbed, which leaves the host scan
-# and little else. On sami-devbox on 2026-11-17 it took 37.6 s at load 438 before the scan was one
-# pass, and about 1 s after it.
 BUDGET_SECONDS = 10
 
 
@@ -151,7 +170,6 @@ class FakeProc:
     def __init__(self, root: Path) -> None:
         self.root = root
         root.mkdir()
-        # A real /proc holds entries that are no process.
         (root / "self").mkdir()
         (root / "sys").mkdir()
 
@@ -312,7 +330,6 @@ def test_live_answers_inside_its_budget_on_this_host(box):
     omps = descriptors = 0
     for entry in Path("/proc").iterdir():
         try:
-            # Bytes: a comm is whatever a process set, and another test's is not UTF-8.
             if not entry.name.isdigit() or (entry / "comm").read_bytes().strip() != b"omp":
                 continue
             descriptors += len(os.listdir(entry / "fd"))

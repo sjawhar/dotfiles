@@ -1,0 +1,11 @@
+[Unit]
+Description=Rebuild the patched cosmic-applet-network for the installed cosmic-applets
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CARGO_BUILD_JOBS=8
+Nice=19
+IOSchedulingClass=idle
+ExecStart=%h/.dotfiles/laptop/build-cosmic-applet-network

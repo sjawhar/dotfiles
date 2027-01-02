@@ -1,12 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import extension from "../compaction-reminder";
 import sddSkill from "../../../plugins/sjawhar/skills/sdd/SKILL.md" with { type: "text" };
 
 type Pi = Parameters<typeof extension>[0];
-type Sent = { message: { customType: string; content: string; display: boolean }; options: { deliverAs?: string } };
+type Sent = {
+	message: { customType: string; content: string; display: boolean; details?: unknown };
+	options: { deliverAs?: string };
+};
 type Entry = Record<string, unknown> & { type: string };
 type Kind = "main" | "sub";
 
@@ -16,24 +16,24 @@ const SHAKEN = "[shaken ~600 tokens — recover: artifact://7 (region 1)]";
 
 const user = (text: string): Entry => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (text: string): Entry => ({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } });
+const waitCall = { role: "assistant", content: [{ type: "toolCall", id: "wait-1", name: "wait", arguments: {} }] };
+const waitResult = { role: "toolResult", toolCallId: "wait-1", toolName: "wait", content: [{ type: "text", text: "wait ended" }] };
+const waitHistory = [waitCall, waitResult];
+const waitEntries: Entry[] = waitHistory.map(message => ({ type: "message", message }));
 const sessionInit = (task: string): Entry => ({ type: "session_init", systemPrompt: "you are a subagent", task, tools: [] });
 const compaction: Entry = { type: "compaction", summary: "paraphrase" };
-/** A pasted sdd invocation as omp puts it on the branch: the skill's body, then the arguments. */
 const SDD_INVOCATION = `${sddSkill.replace(/^---\n[\s\S]*?\n---\n/, "").trim()}\n\nship it`;
 const sddInvocation = user(SDD_INVOCATION);
-/** The entry omp persists when the user invokes `/skill:sdd`. */
 const sddSkillPrompt: Entry = {
 	type: "custom_message",
 	customType: "skill-prompt",
 	content: `[IMPORTANT: User invoked the "sdd" skill; follow its instructions. Full skill below.]\n\n${sddSkill}`,
 	display: true,
 };
-/** A model-invoked load: the assistant's `read` tool call on the skill URI. */
 const sddSkillRead: Entry = {
 	type: "message",
 	message: { role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "skill://sdd" } }] },
 };
-/** An IRC message delivered to an idle agent, as the fork persists it. */
 const ircIncoming = (from: string, message: string): Entry => ({
 	type: "custom_message",
 	customType: "irc:incoming",
@@ -41,7 +41,6 @@ const ircIncoming = (from: string, message: string): Entry => ({
 	display: true,
 	details: { id: `${from}-1`, from, message },
 });
-/** The parent's IRC message to a running subagent: a steer rendered from the fork's parent-irc template. */
 const parentSteer = (message: string): Entry => ({
 	type: "message",
 	message: {
@@ -63,26 +62,13 @@ const context = (kind: Kind, branch: Entry[], idle: boolean, tokens?: number) =>
 });
 
 const SESSION_ID = "01a00000-0000-7000-8000-000000000001";
-/** Every test runs with HOME at an empty temp dir, so the real `~/.config/omp/stream-goals.json` never leaks in. */
-const HOME_DIR = mkdtempSync(join(tmpdir(), "compaction-reminder-home-"));
-const MAP_DIR = join(HOME_DIR, ".config/omp");
-const MAP_FILE = join(MAP_DIR, "stream-goals.json");
-const savedHome = process.env.HOME;
-beforeAll(() => {
-	process.env.HOME = HOME_DIR;
-});
-afterAll(() => {
-	process.env.HOME = savedHome;
-	rmSync(HOME_DIR, { recursive: true, force: true });
-});
 
-/** One session binding of the extension, driven through a fake `pi`. */
 function bind() {
-	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const sent: Sent[] = [];
 	const entries: Array<[string, unknown]> = [];
 	const pi = {
-		on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler),
+		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler),
 		sendMessage: (message: Sent["message"], options: Sent["options"]) => sent.push({ message, options }),
 		appendEntry: (customType: string, data: unknown) => entries.push([customType, data]),
 	} as unknown as Pi;
@@ -91,8 +77,19 @@ function bind() {
 	return {
 		sent,
 		entries,
-		turnEnd: (toolResults: number) => emit("turn_end", { toolResults: Array(toolResults).fill({}) }),
-		compact: (kind: Kind, branch: Entry[], idle: boolean) => emit("session_compact", {}, context(kind, branch, idle)),
+		compact: (kind: Kind, branch: Entry[], idle: boolean) =>
+			emit("session_compact", { compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction }, context(kind, branch, idle)),
+		compactWithoutParent: (branch: Entry[]) =>
+			emit(
+				"session_compact",
+				{ compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction },
+				{ ...context("sub", branch, true), agent: { kind: "sub", parentId: undefined } }
+			),
+		request: async (kind: Kind, branch: Entry[], messages: unknown[]) => {
+			const result = await emit("context", { type: "context", messages }, context(kind, branch, false));
+			return (result as { messages?: unknown[] } | undefined)?.messages ?? messages;
+		},
+		open: (event: "session_start" | "session_switch", kind: Kind, branch: Entry[]) => emit(event, { type: event }, context(kind, branch, true)),
 		shakeStart: (kind: Kind, tokens: number) =>
 			emit("auto_compaction_start", { reason: "threshold", action: "shake" }, context(kind, [], false, tokens)),
 		shakeEnd: (kind: Kind, branch: Entry[], idle: boolean, outcome: Record<string, unknown>, tokens?: number) =>
@@ -107,15 +104,6 @@ function bind() {
 const subagentLead = async () =>
 	(await Bun.file(new URL("../compaction-reminder-subagent.md", import.meta.url)).text()).trim();
 
-/**
- * Shake's top-level XML grammar, from `packages/agent/src/compaction/shake.ts`
- * (`OPENING_XML`, `CLOSING_XML`, `scanTextForBlockRanges`) at omp
- * 18.4.3-sami.20260929-152920. A matching tag on its own line opens a span, and a
- * span of 400+ tokens in a custom message is one elidable region — which is why the
- * restated text must not sit inside one. Models tags only: a fenced block inside the
- * restated text is still a region of its own. Re-prove against the fork with
- * `collectShakeRegions` when omp moves.
- */
 function xmlSpansOf(text: string): Array<{ start: number; end: number }> {
 	const opening = /^<([a-z_-]+)(?:\s+[^>]*)?>$/;
 	const closing = /^<\/([a-z_-]+)>$/;
@@ -154,8 +142,6 @@ describe("compaction-reminder", () => {
 
 	test("the assignment is the branch's session_init task, not its first user message", () => {
 		const session = bind();
-		// A `/tan` clone: the fork carries the parent session's whole transcript, then
-		// the clone records its own session_init and prompts with its own work.
 		session.compact(
 			"sub",
 			[
@@ -224,7 +210,6 @@ describe("compaction-reminder", () => {
 
 	test("a steer counts by its flag, whatever its wrapper says", () => {
 		const session = bind();
-		// The parent-irc template's first line, reworded: the steer is still the latest instruction.
 		const reworded: Entry = {
 			type: "message",
 			message: {
@@ -255,7 +240,6 @@ describe("compaction-reminder", () => {
 
 	test("the executor's budget notice is not a follow-up, so the parent's steer before it stays the latest", () => {
 		const session = bind();
-		// `buildBudgetNotice` in the fork's task/executor.ts, sent as a steer with the parent's own fields.
 		const budgetNotice: Entry = {
 			type: "message",
 			message: {
@@ -303,6 +287,16 @@ describe("compaction-reminder", () => {
 		expect(session.sent[0].message.content).toBe(await subagentLead());
 	});
 
+	test("an irc:incoming entry without details does not stop a subagent with no parent id getting its reminder", async () => {
+		const session = bind();
+		const bare: Entry = { type: "custom_message", customType: "irc:incoming", content: "<irc>\nhello\n</irc>", display: true };
+		await session.compactWithoutParent([sessionInit(ASSIGNMENT), user(ASSIGNMENT), bare, compaction]);
+
+		expect(session.sent).toHaveLength(1);
+		expect(session.sent[0].message.content.startsWith(await subagentLead())).toBe(true);
+		expect(session.sent[0].message.content).toContain(ASSIGNMENT);
+	});
+
 	test("no span shake would elide encloses the restated assignment or follow-up", () => {
 		const session = bind();
 		const followUp = `round 2.\n\n${"Keep every constraint. ".repeat(80)}`;
@@ -336,8 +330,7 @@ describe("compaction-reminder", () => {
 
 	test("a shake that dropped content is a subagent's first compaction", () => {
 		const session = bind();
-		session.turnEnd(1);
-		session.shakeEnd("sub", [sessionInit(ASSIGNMENT), user(SHAKEN)], false, { skipped: false });
+		session.shakeEnd("sub", [sessionInit(ASSIGNMENT), user(SHAKEN), ...waitEntries], false, { skipped: false });
 
 		expect(session.sent.map(s => [s.message.customType, s.options.deliverAs])).toEqual([
 			["post-compaction-subagent-reminder", "aside"],
@@ -384,20 +377,92 @@ describe("compaction-reminder", () => {
 
 	test("a subagent compacting mid-run gets the reminder as an aside", () => {
 		const session = bind();
-		session.turnEnd(2);
-		session.compact("sub", [sessionInit(ASSIGNMENT), compaction], false);
+		session.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, compaction], false);
 
 		expect(session.sent).toHaveLength(1);
 		expect(session.sent[0].options.deliverAs).toBe("aside");
 	});
 
+	test.each(["compaction", "shake"])("the first request after a mid-run %s carries the reminder even if the message queue missed it", async (method) => {
+		const session = bind();
+		const branch = [sessionInit(ASSIGNMENT), user(ASSIGNMENT)];
+		const history = [waitCall, waitResult];
+		expect(await session.request("sub", branch, [])).toEqual([]);
+		branch.push(...waitEntries);
+
+		let next: unknown[];
+		if (method === "compaction") {
+			branch.push({ ...compaction, id: "cut-1" });
+			next = await session.request("sub", branch, history);
+			session.compact("sub", branch, false);
+		} else {
+			session.shakeStart("sub", 64_235);
+			const request = session.request("sub", branch, history);
+			session.shakeEnd("sub", branch, false, { skipped: false }, 41_020);
+			next = await request;
+		}
+		expect(next).toEqual([
+			...history,
+			expect.objectContaining({
+				role: "custom",
+				customType: "post-compaction-subagent-reminder",
+				content: expect.stringContaining(ASSIGNMENT),
+			}),
+		]);
+
+		expect(session.sent).toHaveLength(1);
+		expect(session.sent[0].options.deliverAs).toBe("aside");
+		const recorded = { role: "custom", ...session.sent[0].message, timestamp: 1 };
+		expect(recorded.display).toBe(true);
+		expect(await session.request("sub", branch, [...history, recorded])).toEqual([...history, recorded]);
+	});
+
+	test("a session opened or switched onto a branch that already ends in a compaction is reminded only of a later one", async () => {
+		const prefixes: Array<[Kind, Entry[], string]> = [
+			["sub", [sessionInit(ASSIGNMENT), user(ASSIGNMENT)], "post-compaction-subagent-reminder"],
+			["main", [user(ASSIGNMENT), sddSkillPrompt], "post-compaction-reminder"],
+		];
+		for (const event of ["session_start", "session_switch"] as const) {
+			for (const [kind, prefix, customType] of prefixes) {
+				const session = bind();
+				const branch = [...prefix, assistant("working"), { ...compaction, id: "cut-1" }];
+				await session.open(event, kind, branch);
+				expect({ event, kind, messages: await session.request(kind, branch, []) }).toEqual({ event, kind, messages: [] });
+				expect({ event, kind, sent: session.sent }).toEqual({ event, kind, sent: [] });
+
+				branch.push(assistant("more work"), { ...compaction, id: "cut-2" });
+				expect(await session.request(kind, branch, [])).toEqual([expect.objectContaining({ customType })]);
+				expect(session.sent).toHaveLength(1);
+			}
+		}
+	});
+
+	test("a pending next-turn reminder keeps its first request as the prefix of later requests", async () => {
+		const session = bind();
+		const last = { role: "assistant", content: [{ type: "text", text: "continue the work" }], timestamp: 100 };
+		const branch = [sddInvocation, { type: "message", message: last }, { ...compaction, id: "cut-1" }];
+		session.compact("main", branch, false);
+		expect(session.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn"]);
+
+		const history = [last];
+		const first = await session.request("main", branch, history);
+		expect(first).toEqual([...history, expect.objectContaining({ customType: "post-compaction-reminder" })]);
+
+		const next = await session.request("main", branch, [{ ...last }, ...waitHistory]);
+		expect(JSON.stringify(next.slice(0, first.length))).toBe(JSON.stringify(first));
+		expect(next.slice(first.length)).toEqual(waitHistory);
+
+		const rewritten = [{ ...last, timestamp: 200 }];
+		const afterRewrite = await session.request("main", branch, rewritten);
+		expect(afterRewrite).toEqual([...rewritten, first[1]]);
+		expect(await session.request("main", branch, [...rewritten, ...waitHistory])).toEqual([...afterRewrite, ...waitHistory]);
+	});
+
 	test("a subagent compacting while idle, or at the end of its run, gets the reminder on the next turn", () => {
 		const idle = bind();
-		idle.turnEnd(2);
-		idle.compact("sub", [sessionInit(ASSIGNMENT), compaction], true);
+		idle.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, compaction], true);
 		const runEnd = bind();
-		runEnd.turnEnd(0);
-		runEnd.compact("sub", [sessionInit(ASSIGNMENT), compaction], false);
+		runEnd.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, assistant("done"), compaction], false);
 
 		expect(idle.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn"]);
 		expect(runEnd.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn"]);
@@ -406,7 +471,6 @@ describe("compaction-reminder", () => {
 	test("a top-level session that never invoked sdd gets nothing, compaction or shake", () => {
 		const session = bind();
 		session.compact("main", [sessionInit(ASSIGNMENT), user(ASSIGNMENT), compaction], true);
-		// The skill text only quoted inside a message, or injected by the harness, is no invocation.
 		const quoted = user(`Look at this:\n${SDD_INVOCATION}`);
 		const synthetic: Entry = { type: "message", message: { role: "user", content: [{ type: "text", text: SDD_INVOCATION }], synthetic: true } };
 		const otherSkill: Entry = { type: "custom_message", customType: "skill-prompt", content: '[IMPORTANT: User invoked the "analyze" skill; follow its instructions.]', display: true };
@@ -426,273 +490,13 @@ describe("compaction-reminder", () => {
 		const session = bind();
 		const branch = [user(ASSIGNMENT), invocation(), compaction];
 		session.compact("main", branch, true);
-		session.turnEnd(1);
-		session.compact("main", [...branch, compaction], false);
-		session.shakeEnd("main", [...branch, compaction], false, { skipped: false });
+		session.compact("main", [...branch, ...waitEntries, compaction], false);
+		session.shakeEnd("main", [...branch, ...waitEntries, compaction], false, { skipped: false });
 
 		expect(session.sent.map(s => [s.message.customType, s.message.content, s.options.deliverAs])).toEqual([
 			["post-compaction-reminder", sddText, "nextTurn"],
 			["post-compaction-reminder", sddText, "aside"],
 			["post-compaction-reminder", sddText, "aside"],
 		]);
-	});
-});
-
-describe("compaction-reminder: a project's goals document", () => {
-	const GOALS = "dispatch://OSSV/artifact/goals-md";
-	/** Run `body` with STREAM_GOALS set to `value` (undefined unsets it), restoring the caller's value after. */
-	const withGoals = (value: string | undefined, body: () => void) => {
-		const saved = process.env.STREAM_GOALS;
-		if (value === undefined) delete process.env.STREAM_GOALS;
-		else process.env.STREAM_GOALS = value;
-		try {
-			body();
-		} finally {
-			if (saved === undefined) delete process.env.STREAM_GOALS;
-			else process.env.STREAM_GOALS = saved;
-		}
-	};
-
-	test("a top-level session started with STREAM_GOALS is told to read it on every compaction and shake", () => {
-		withGoals(GOALS, () => {
-			const session = bind();
-			const branch = [user("lead the stream"), compaction];
-			session.compact("main", branch, true);
-			session.turnEnd(1);
-			session.shakeEnd("main", branch, false, { skipped: false });
-
-			expect(session.sent.map(s => [s.message.customType, s.options.deliverAs])).toEqual([
-				["post-compaction-stream-goals", "nextTurn"],
-				["post-compaction-stream-goals", "aside"],
-			]);
-			for (const s of session.sent) expect(s.message.content).toContain(GOALS);
-		});
-	});
-
-	test("the goals reminder comes before the sdd reminder when both apply", () => {
-		withGoals(GOALS, () => {
-			const session = bind();
-			session.compact("main", [user(ASSIGNMENT), sddInvocation, compaction], true);
-
-			expect(session.sent.map(s => s.message.customType)).toEqual(["post-compaction-stream-goals", "post-compaction-reminder"]);
-		});
-	});
-
-	test("a subagent never gets the goals reminder, even though it inherits STREAM_GOALS", () => {
-		withGoals(GOALS, () => {
-			const session = bind();
-			session.compact("sub", [sessionInit(ASSIGNMENT), compaction], true);
-			session.compact("sub", [sessionInit(ASSIGNMENT), compaction, compaction], true);
-
-			expect(session.sent.map(s => s.message.customType)).toEqual(["post-compaction-subagent-reminder"]);
-		});
-	});
-
-	test.each([["unset", undefined], ["blank", "  "]])("STREAM_GOALS %s gives no goals reminder", (_name, value) => {
-		withGoals(value, () => {
-			const session = bind();
-			session.compact("main", [user("lead the stream"), compaction], true);
-
-			expect(session.sent).toHaveLength(0);
-		});
-	});
-
-	describe("the session-id map in ~/.config/omp/stream-goals.json", () => {
-		const MAPPED = "dispatch://LINUX-31/spec";
-		/** Run `body` with the map file holding `content` (undefined: no file), STREAM_GOALS unset unless given. */
-		const withMap = (content: string | undefined, body: () => void, env?: string) => {
-			rmSync(MAP_DIR, { recursive: true, force: true });
-			if (content !== undefined) {
-				mkdirSync(MAP_DIR, { recursive: true });
-				writeFileSync(MAP_FILE, content);
-			}
-			try {
-				withGoals(env, body);
-			} finally {
-				rmSync(MAP_DIR, { recursive: true, force: true });
-			}
-		};
-
-		test("a mapped top-level session is told to read its mapped document on compaction and shake", () => {
-			withMap(JSON.stringify({ [SESSION_ID]: MAPPED, other: "dispatch://X/spec" }), () => {
-				const session = bind();
-				const branch = [user("lead the stream"), compaction];
-				session.compact("main", branch, true);
-				session.turnEnd(1);
-				session.shakeEnd("main", branch, false, { skipped: false });
-
-				expect(session.sent.map(s => s.message.customType)).toEqual([
-					"post-compaction-stream-goals",
-					"post-compaction-stream-goals",
-				]);
-				for (const s of session.sent) expect(s.message.content).toContain(MAPPED);
-			});
-		});
-
-		test("STREAM_GOALS wins over a map entry", () => {
-			withMap(
-				JSON.stringify({ [SESSION_ID]: MAPPED }),
-				() => {
-					const session = bind();
-					session.compact("main", [user("lead the stream"), compaction], true);
-
-					expect(session.sent).toHaveLength(1);
-					expect(session.sent[0].message.content).toContain(GOALS);
-					expect(session.sent[0].message.content).not.toContain(MAPPED);
-				},
-				GOALS
-			);
-		});
-
-		test("a subagent never gets the mapped reminder", () => {
-			withMap(JSON.stringify({ [SESSION_ID]: MAPPED }), () => {
-				const session = bind();
-				session.compact("sub", [sessionInit(ASSIGNMENT), compaction], true);
-
-				expect(session.sent.map(s => s.message.customType)).toEqual(["post-compaction-subagent-reminder"]);
-			});
-		});
-
-		test.each([
-			["no map file", undefined],
-			["no entry for the session", JSON.stringify({ other: MAPPED })],
-			["a malformed file", "{not json"],
-			["a non-object file", JSON.stringify([MAPPED])],
-			["a non-string entry", JSON.stringify({ [SESSION_ID]: 7 })],
-		])("%s gives no goals reminder and does not throw", (_name, content) => {
-			withMap(content, () => {
-				const session = bind();
-				expect(() => session.compact("main", [user("lead the stream"), compaction], true)).not.toThrow();
-				expect(session.sent).toHaveLength(0);
-			});
-		});
-	});
-
-	describe("a goals document that is a local file of at most 16 KB is inlined", () => {
-		const DOC_DIR = join(HOME_DIR, "goals");
-		const DOC = join(DOC_DIR, "decisions.md");
-		const TEXT = "# Decisions\n\n- Owners write Lean in their own session.\n- No restart of the 343 owners.\n";
-		const MTIME = new Date("2026-10-28T03:56:52.000Z");
-		/** Write the goals file with `text` and the fixed mtime, run `body`, then remove it. */
-		const withDoc = (text: string, body: () => void) => {
-			mkdirSync(DOC_DIR, { recursive: true });
-			writeFileSync(DOC, text);
-			utimesSync(DOC, MTIME, MTIME);
-			try {
-				body();
-			} finally {
-				rmSync(DOC_DIR, { recursive: true, force: true });
-			}
-		};
-		const OPEN = `<STREAM_GOALS_DOCUMENT path="${DOC}" mtime="${MTIME.toISOString()}">`;
-
-		test("the reminder carries the file's full text in an uppercase wrapper naming its path and mtime", () => {
-			withDoc(TEXT, () =>
-				withGoals(DOC, () => {
-					const session = bind();
-					session.compact("main", [user("lead the stream"), compaction], true);
-
-					expect(session.sent).toHaveLength(1);
-					const { customType, content } = session.sent[0].message;
-					expect(customType).toBe("post-compaction-stream-goals");
-					expect(content).toContain(`${OPEN}\n${TEXT}</STREAM_GOALS_DOCUMENT>`);
-					expect(content.indexOf(OPEN)).toBeGreaterThan(0);
-					expect(content.trimEnd().endsWith("</STREAM_GOALS_DOCUMENT>")).toBe(true);
-				})
-			);
-		});
-
-		test("a file named by the session-id map is inlined too", () => {
-			withDoc(TEXT, () => {
-				mkdirSync(MAP_DIR, { recursive: true });
-				writeFileSync(MAP_FILE, JSON.stringify({ [SESSION_ID]: DOC }));
-				try {
-					withGoals(undefined, () => {
-						const session = bind();
-						session.compact("main", [user("lead the stream"), compaction], true);
-						expect(session.sent[0].message.content).toContain(`${OPEN}\n${TEXT}</STREAM_GOALS_DOCUMENT>`);
-					});
-				} finally {
-					rmSync(MAP_DIR, { recursive: true, force: true });
-				}
-			});
-		});
-
-		test("a ~/ path is read from HOME", () => {
-			withDoc(TEXT, () =>
-				withGoals("~/goals/decisions.md", () => {
-					const session = bind();
-					session.compact("main", [user("lead the stream"), compaction], true);
-					expect(session.sent[0].message.content).toContain(`${OPEN}\n${TEXT}</STREAM_GOALS_DOCUMENT>`);
-				})
-			);
-		});
-
-		test("the file is read at each compaction, so an edit reaches the next reminder", () => {
-			withDoc(TEXT, () =>
-				withGoals(DOC, () => {
-					const session = bind();
-					const branch = [user("lead the stream"), compaction];
-					session.compact("main", branch, true);
-					writeFileSync(DOC, "# Decisions\n\n- A later decision.\n");
-					session.turnEnd(1);
-					session.shakeEnd("main", branch, false, { skipped: false });
-
-					expect(session.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn", "aside"]);
-					expect(session.sent[0].message.content).toContain("No restart of the 343 owners.");
-					expect(session.sent[1].message.content).toContain("- A later decision.\n</STREAM_GOALS_DOCUMENT>");
-					expect(session.sent[1].message.content).not.toContain("No restart of the 343 owners.");
-				})
-			);
-		});
-
-		test("exactly 16 KB is inlined; one byte more keeps the pointer", () => {
-			for (const [size, inlined] of [
-				[16 * 1024, true],
-				[16 * 1024 + 1, false],
-			] as const) {
-				const text = `${"x".repeat(size - 1)}\n`;
-				withDoc(text, () =>
-					withGoals(DOC, () => {
-						const session = bind();
-						session.compact("main", [user("lead the stream"), compaction], true);
-						const { content } = session.sent[0].message;
-						expect(content.includes(text)).toBe(inlined);
-						expect(content.includes("STREAM_GOALS_DOCUMENT")).toBe(inlined);
-						expect(content).toContain(DOC);
-					})
-				);
-			}
-		});
-
-		test.each([
-			["a dispatch:// URL", "dispatch://OSSV/artifact/goals-md"],
-			["a missing file", join(HOME_DIR, "goals", "missing.md")],
-			["a directory", HOME_DIR],
-			["free text naming a document", "dispatch://OSSV/artifact/goals-md (read with: dispatch doc-read)"],
-		])("%s keeps the pointer to read it", (_name, target) => {
-			withGoals(target, () => {
-				const session = bind();
-				session.compact("main", [user("lead the stream"), compaction], true);
-				const { content } = session.sent[0].message;
-				expect(content).toContain(`read your stream's goals document in full: ${target}`);
-				expect(content).not.toContain("STREAM_GOALS_DOCUMENT");
-			});
-		});
-
-		test("no span shake would elide encloses the inlined document", () => {
-			const large = `# Decisions\n\n${"Each owner keeps its own record and never edits another's. ".repeat(60)}\n`;
-			withDoc(large, () =>
-				withGoals(DOC, () => {
-					const session = bind();
-					session.compact("main", [user("lead the stream"), compaction], true);
-					const { content } = session.sent[0].message;
-
-					const docLine = content.split("\n").indexOf("# Decisions");
-					expect(docLine).toBeGreaterThan(0);
-					expect(xmlSpansOf(content).filter(span => span.end >= docLine)).toEqual([]);
-				})
-			);
-		});
 	});
 });

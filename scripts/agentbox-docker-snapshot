@@ -26,7 +26,6 @@ def snapshot(source: Path, destination: Path, bind_file: Path) -> None:
         shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
     destination.chmod(destination.stat().st_mode | stat.S_IRWXU)
 
-    # Docker writes config.json at startup. It must never remain a link to host state.
     primary = source / "config.json"
     copied_primary = destination / "config.json"
     if primary.is_symlink():
@@ -34,7 +33,7 @@ def snapshot(source: Path, destination: Path, bind_file: Path) -> None:
         try:
             shutil.copy2(primary, copied_primary, follow_symlinks=True)
         except FileNotFoundError:
-            pass  # A missing host config is also absent in the private snapshot.
+            pass
 
     links: list[Path] = []
     for current, directories, files in os.walk(destination, followlinks=False):
@@ -59,7 +58,6 @@ def snapshot(source: Path, destination: Path, bind_file: Path) -> None:
         elif target is not None and target.is_relative_to(destination):
             replacement = os.path.relpath(target, link.parent)
         else:
-            # External resources never occupy /tmp, runtime sockets, or private-copy paths.
             alias = aliases.get(target) if target is not None else None
             if alias is None:
                 alias = EXTERNAL_ROOT / str(len(aliases) + len(links)) if target is None else EXTERNAL_ROOT / str(len(aliases))

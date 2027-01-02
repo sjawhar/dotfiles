@@ -13,8 +13,6 @@ import shlex
 import subprocess
 import sys
 
-# Retain the source location before parsing the shell word; never print arguments,
-# header values or yq's parse errors, which can contain credentials.
 COMMANDS = '''explode(.) | [.. | select(tag == "!!str")
     | select((path | reverse | .[0]) == "apiKey" or (path | reverse | .[1]) == "headers")
     | select(test("^!")) | {"line": line, "path": path, "value": .}]'''

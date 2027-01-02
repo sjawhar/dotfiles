@@ -16,9 +16,7 @@ from bounded_launch import BoundedTestCase, base_environment, write_executable  
 AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
-# The porcelain line of the lock shims/git puts on every `git worktree add` of an agent session.
 ADD_LOCK = "locked agent session: locked on add (AGENTC-431)"
-# Where the checkouts other sessions and boxes share live; never a temporary root.
 SRC = Path.home() / "src"
 
 
@@ -80,7 +78,6 @@ class GitWorktreeShimTest(unittest.TestCase):
     def assert_refused(self, result: subprocess.CompletedProcess[str], repo: Path | None = None) -> None:
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("refused", result.stderr)
-        # The message names the store it refused and the case a prune is allowed in.
         self.assertIn(os.path.realpath((repo or self.repo) / ".git"), result.stderr)
         self.assertIn("mkdtemp", result.stderr)
 
@@ -108,7 +105,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertIn(str(path), self.registrations())
 
     def test_a_prune_behind_global_options_is_still_seen(self):
-        # -C decides which store is judged, not the directory the caller stands in.
         throwaway = self.repo
         self.use_shared_store()
         self.missing_worktree("gone")
@@ -131,9 +127,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertEqual(self.git("worktree", "prune", env=self.plain).returncode, 0)
         self.assertNotIn(str(path), self.registrations())
 
-    # INFRA-1538: `ssh sami-devbox git …` is an agent's command, so the agent-session rules apply;
-    # a person's own session (one with a terminal: sshd's, SSH_TTY set, or a tmux pane's, whatever
-    # one command reads on stdin), and a person who sets AGENT_SHIM_PERSON=1, keep git as it was.
     def prune_over_ssh(self, tty: bool, **extra: str):
         run = run_with_tty if tty else run_without_tty
         env = {**self.plain, "SSH_CONNECTION": SSH_CONNECTION, **extra}
@@ -149,7 +142,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertIn(str(path), self.registrations())
 
     def test_an_agents_commit_over_ssh_names_the_ssh_rule(self):
-        # The notice comes before the agent-session rules of a commit.
         result = run_without_tty(["git", "commit", "-q", "--allow-empty", "-m", "over ssh"], cwd=self.repo,
                                  env={**self.plain, "SSH_CONNECTION": SSH_CONNECTION})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -166,8 +158,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertNotIn(str(path), self.registrations())
 
     def test_a_persons_pane_with_no_ssh_tty_is_the_person(self):
-        # dispatch://INFRA-4089: a pane of a tmux server that never carried SSH_TTY holds
-        # SSH_CONNECTION and no SSH_TTY; its terminal makes it the person's.
         self.use_shared_store()
         path = self.missing_worktree("gone")
         result = self.prune_over_ssh(tty=True)
@@ -182,7 +172,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertNotIn(str(path), self.registrations())
 
     def test_a_prune_in_a_throwaway_repository_is_allowed(self):
-        # No other session can have a worktree in a store under a temporary root.
         no_tmpdir = {k: v for k, v in self.agent.items() if k != "TMPDIR"}
         for label, parent, env in (("mkdtemp", None, self.agent), ("/tmp", Path("/tmp"), no_tmpdir), ("/var/tmp", Path("/var/tmp"), no_tmpdir)):
             with self.subTest(root=label):
@@ -194,7 +183,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertNotIn(str(path), self.registrations())
 
     def test_a_path_that_only_begins_with_a_temporary_root_is_refused(self):
-        # $TMPDIR=<base>/tmp does not cover <base>/tmpfoo, as /tmp does not cover /tmpfoo.
         base = self.scratch(SRC)
         (base / "tmp").mkdir()
         self.tmp, self.repo = base, self.new_repo(base / "tmpfoo" / "repo")
@@ -203,14 +191,12 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertIn(str(path), self.registrations())
 
     def test_symlinks_are_resolved_on_both_sides(self):
-        # A $TMPDIR spelled through a symlink still covers the directory it names.
         base = self.scratch(SRC)
         (base / "link").symlink_to(base / "real")
         self.tmp, self.repo = base, self.new_repo(base / "real" / "repo")
         self.missing_worktree("gone")
         allowed = self.git("worktree", "prune", env={**self.agent, "TMPDIR": str(base / "link")})
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
-        # A shared store reached through a symlink under /tmp is still a shared store.
         self.use_shared_store()
         self.missing_worktree("gone")
         link = self.scratch() / "link"
@@ -241,7 +227,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         return path
 
     def test_a_removal_git_refuses_keeps_the_add_lock(self):
-        # Uncommitted work and no --force: git refuses, and the tree keeps the lock it was added with.
         path = self.added("dirty")
         (path / "work.txt").write_text("mine\n")
         result = self.git("worktree", "remove", str(path))
@@ -251,8 +236,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertEqual(self.registrations()[str(path)], ADD_LOCK, "a refused removal left the tree unlocked")
 
     def test_a_tree_holding_a_submodule_is_still_refused_without_force(self):
-        # git refuses such a tree unless --force says otherwise; the double --force that takes the
-        # add-lock along must not take that refusal away, or the submodule's work is deleted.
         sub = self.tmp / "sub"
         sub.mkdir()
         for cmd in (["git", "init", "-q"], ["git", "commit", "-q", "--allow-empty", "-m", "sub"]):
@@ -278,8 +261,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertNotIn(str(path), self.registrations())
 
     def test_only_the_shims_own_lock_reasons_are_let_past(self):
-        # Both agent add-locks, this shim's and shims/jj's, are the shims' own; a reason that only
-        # mentions the issue is not.
         for reason, removed in (
             ("agent session: locked on add (AGENTC-431)", True),
             ("jj shim: locked on add (AGENTC-431)", True),
@@ -293,8 +274,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertEqual(str(path) in self.registrations(), not removed)
 
     def test_a_tree_named_from_where_every_dash_c_leaves_git_is_seen(self):
-        # git applies each -C in order (an empty one changes nothing) and reads a relative worktree
-        # path from where they leave it, not from the caller's directory.
         deeper = self.tmp / "elsewhere" / "deeper"
         deeper.mkdir(parents=True)
         for name, dash_c in (("one", ["-C", "../../repo"]), ("several", ["-C", "", "-C", "../..", "-C", "repo"])):
@@ -306,7 +285,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertNotIn(str(path), self.registrations())
 
     def test_a_tree_named_by_the_end_of_its_path_is_seen(self):
-        # git looks a worktree up first by a trailing part of its path that names one tree only.
         for name in ("named", "nest/inner"):
             with self.subTest(name=name):
                 path = self.added(name)
@@ -336,9 +314,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").stdout, direct)
 
     def test_a_wrapper_above_the_shim_that_hands_off_positionally_is_not_chosen_again(self):
-        # knives gh puts such a wrapper first on PATH inside a jj checkout; a shim that
-        # scans PATH from the top picks it as "the real git" and the two exec each other
-        # forever (four hung `gh pr create`s at ~70% CPU each, 2026-09-27).
         wrapper = self.tmp / "wrapper"
         wrapper.mkdir()
         (wrapper / "git").write_text(
@@ -362,10 +337,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         self.assertEqual(result.stdout, direct)
 
     def test_a_git_that_execs_the_shim_by_its_path_is_not_chosen_again(self):
-        # A test's fake git commonly execs, by its path, the git it found on PATH, which is this
-        # shim where the shim comes first. Run with a PATH that holds the fake and not the shim's
-        # directory, the shim took the fake for the real git and the two exec'd each other in one
-        # pid until a timeout killed it (a Legion test's fake old git, 2026-11-21).
         fake = self.tmp / "fake"
         fake.mkdir()
         runs = self.tmp / "runs"
@@ -382,15 +353,9 @@ class GitWorktreeShimTest(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         self.fail("the shim chose the git that handed the call back and the two exec'd each other until the timeout")
                     self.assertEqual((result.returncode, result.stdout), (0, direct), result.stderr)
-                    # The caller ran the fake, the shim handed the call to it once, since nothing tells
-                    # the shim it leads back until it does, and then past it.
                     self.assertEqual(runs.read_text().splitlines(), ["run", "run"])
 
     def test_a_git_that_runs_the_shim_as_a_child_is_stopped_by_the_hop_count(self):
-        # A fake that runs the git it found as a child, not with exec, comes back to the shim in a new pid
-        # each time, so the skip of a git named in that pid never sees it: the chain grew one process deep
-        # per pass. The hop count stops it at the ninth pass with a named error. The fake stops itself at
-        # 40 passes, so the shim this test guards against fails it without a process chain on the box.
         fake = self.tmp / "child"
         fake.mkdir()
         runs = self.tmp / "child-runs"
@@ -407,9 +372,6 @@ class GitWorktreeShimTest(unittest.TestCase):
                 self.assertEqual(len(runs.read_text().splitlines()), 9, result.stderr)
 
     def test_a_marker_the_caller_sets_changes_no_commit(self):
-        # DOTFILES_GIT_SHIM changes only which git the shim hands a call to: a commit that names the caller's own
-        # pid (the pid the shim runs in, by exec), or a hop count one below the limit, is made as any other; at the
-        # limit the shim refuses with the hop count's named error, and commits nothing.
         head = subprocess.run(["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout
         rows = (("its own pid", '$$ 0 /nonexistent/git'), ("a hop count one below the limit", "1 7 /usr/bin/git"),
                 ("a hop count at the limit", "1 8 /usr/bin/git"))
@@ -443,8 +405,6 @@ class GitWorktreeShimTest(unittest.TestCase):
         return self.git("rev-parse", "-q", "--verify", ref, env=self.plain, cwd=repo).returncode == 0
 
     def test_a_pruning_fetch_to_a_short_named_source_keeps_its_destination(self):
-        # With pruning on, git 2.43 deletes the destination of `b:refs/remotes/origin/b` when it
-        # exists and exits 0, so every second run left it missing (2026-11-02, ledger L998).
         clone = self.clone_with_branch()
         for refspec, ref in (("b:refs/remotes/origin/b", "refs/remotes/origin/b"), ("+b:refs/remotes/origin/b", "refs/remotes/origin/b"), ("b:refs/heads/copy", "refs/heads/copy")):
             for run in range(4):
@@ -573,9 +533,6 @@ class GitAliasesTest(BoundedTestCase):
         return result.returncode, result.stdout.strip()
 
     def test_git_refuses_an_alias_when_the_decoder_fails(self) -> None:
-        # shims/git runs the one interpreter its `_py=` line names, never a python3 on PATH, so a copy of it whose
-        # interpreter fails stands in for a decoder that cannot run: a call with no alias still runs, and an alias is
-        # refused.
         shims = shim_copy(self.root, "git", write_executable(self.root / "failing-python", "#!/bin/sh\nexit 71\n"))
         for agent in (False, True):
             with self.subTest(agent=agent):
@@ -596,11 +553,6 @@ class GitAliasesTest(BoundedTestCase):
                 self.assertEqual(self.head(repository, agent), before)
 
     def test_git_alias_read_runs_no_mise_config_of_the_checkout(self) -> None:
-        # omp's bash tool sets CI=true, under which mise trusts every config file, so a checkout's `.mise.toml` reaches
-        # each mise shim run inside it. Until 2026-11-23 shims/git decoded an alias with the python3 on PATH, which is
-        # mise's shim, so the checkout's `_.source` script and the sitecustomize.py its PYTHONPATH names ran inside the
-        # shim. It runs `/usr/bin/python3 -I` now: an alias commit in such a checkout runs neither, while the same
-        # environment's `python3` runs both (the control).
         mise = mise_shims()
         if mise is None:
             self.skipTest("no mise python3 shim on PATH, so a checkout's mise config cannot be shown to reach one here")
@@ -620,9 +572,6 @@ class GitAliasesTest(BoundedTestCase):
         self.assertEqual(sorted(path.name for path in markers.iterdir()), ["python", "source"])
 
     def test_git_alias_expansion_leaves_a_dashed_external_command_to_git(self) -> None:
-        # Git's run_argv runs an external `git-<name>` from the exec path or PATH before it reads `alias.<name>`,
-        # so a command whose name is both an alias and an external command runs the external one. The shim's alias
-        # expansion must keep that order: expanding the alias first runs a different program than git would.
         external = self.root / "external-commands"
         marker = "external git-zz ran"
         write_executable(external / "git-zz", f"#!/bin/sh\necho '{marker}'\n")
@@ -637,7 +586,6 @@ class GitAliasesTest(BoundedTestCase):
                 result = self.git_run(repository, "zz", agent=agent, extra={"PATH": path})
                 self.assertEqual((result.returncode, result.stdout), (0, f"{marker}\n"), result.stderr)
             with self.subTest(agent=agent, case="alias-alone"):
-                # The control: with no external command the alias runs, through the shim as through git.
                 result = self.git_run(repository, "zz", agent=agent)
                 self.assertEqual((result.returncode, result.stdout), (0, ".git\n"), result.stderr)
 
@@ -669,10 +617,6 @@ class GitAliasesTest(BoundedTestCase):
         self.assertEqual(self.message(repository), "through git")
 
     def test_git_alias_of_either_config_form_is_read_as_git_reads_it(self) -> None:
-        # Git 2.56 reads `alias.<name>`, whose name matches in any case, and `[alias "<name>"] command`, whose name
-        # matches exactly; any other key under a subsection names `<subsection>.<key>`, and the last entry that
-        # matches wins. Reading `alias.<name>` alone, the shim missed the subsection form and ran git's commit without
-        # its trailer, and an alias of push past its branch-name check.
         cases = (
             ("subsection", (("alias.Ci.command", "commit"),), "Ci"),
             ("subsection after plain", (("alias.ci", "status"), ("alias.ci.command", "commit")), "ci"),
@@ -697,17 +641,12 @@ class GitAliasesTest(BoundedTestCase):
         self.assertEqual(self.head(repository, True)[0], 128)
 
     def test_git_alias_of_a_deprecated_builtin_is_read_first(self) -> None:
-        # Git 2.56 reads the alias of a deprecated builtin (git --list-cmds=deprecated) before the builtin.
         self.assert_alias_commits_as_git_does((("alias.whatchanged", "commit"),), "whatchanged")
 
     def test_git_alias_beside_another_with_no_value_is_read(self) -> None:
-        # Only a matching entry with no value fails git's read; another name's runs.
         self.assert_alias_commits_as_git_does((("alias.ci", "commit"),), "ci", written="[alias]\n\tunused\n")
 
     def test_git_alias_with_no_value_is_refused_as_git_refuses_it(self) -> None:
-        # A matching alias entry with no value fails git 2.56's config read even when a later entry gives the name a
-        # value; `git config --get` answers the later value. `git config` writes no valueless key, so the file is
-        # written by hand.
         cases = (
             ("[alias]\n\tci\n\tci = commit\n", "ci", "alias.ci"),
             ('[alias "Ci"]\n\tcommand\n\tcommand = commit\n', "Ci", "alias.Ci.command"),

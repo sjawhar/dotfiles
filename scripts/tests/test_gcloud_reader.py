@@ -2,8 +2,10 @@
 """scripts/gcloud-reader: one Google read as an agent reader account, through the broker.
 
 gcloud-reader asks the agent-secrets client for METADATA_READ (a token of
-metadata-reader@theorem-agent-infra) or, under --as legion, LEGION_READ (a token of
-legion-reader@theorem-agent-infra), always with --ttl 1h: the broker refuses a request with no lifetime on a secret whose
+metadata-reader@theorem-agent-infra), under --as legion LEGION_READ (a token of
+legion-reader@theorem-agent-infra) or under --as root-state ROOT_STATE_READ (a token of
+root-state-reader@theorem-agent-root), always with the caller's GCLOUD_READER_REASON as --reason and
+with --ttl 1h: the broker refuses a request with no lifetime on a secret whose
 max-grant is an hour. The broker releases a google-service-account secret as a bare access token
 (cybermonklabs/legion packages/envoy/internal/broker/secrets/googleserviceaccount.go, Minted{Value:
 token.AccessToken}), which the fake client below hands over the same way. The token goes to
@@ -46,10 +48,6 @@ GENERATE_ID_TOKEN = ("https://iamcredentials.googleapis.com/v1/projects/-/servic
 AZURE_AUDIENCE = "api://AzureADTokenExchange"
 AWS_ROLE = "arn:aws:iam::390625802916:role/legion-reader"
 REAL_CURL = shutil.which("curl", path="/usr/bin:/bin") or "/nonexistent/curl"
-# Run by the command gcloud-reader gives it: prints the token as gcloud would, then lists the log
-# files gcloud wrote under the configuration directory gcloud-reader made, and those holding the
-# token, before the reader removes that directory on exit. A failed print leaves no token in
-# "printed", which the test reads.
 PRINT_TOKEN_AND_LIST_LOGS = (
     'gcloud auth print-access-token > "$LOG/printed"; '
     'find "$CLOUDSDK_CONFIG" -path "*/logs/*" -type f > "$LOG/log-files"; '
@@ -57,10 +55,6 @@ PRINT_TOKEN_AND_LIST_LOGS = (
     'exit 0'
 )
 
-# The fake agent-secrets client logs each argument on its own line and the broker URL it was given,
-# then, unless AGENT_SECRETS_EXIT is set, exports the requested name (the first argument: the client
-# takes the names before its flags) as the bare token and runs the command after `--`, as the
-# client does.
 AGENT_SECRETS = r"""#!/bin/bash
 printf '%s\n' "$@" >> "$LOG/agent-secrets.argv"
 printf '%s\n' "${AGENT_SECRETS_URL:-}" > "$LOG/agent-secrets.url"
@@ -72,9 +66,6 @@ export "$key=$FAKE_TOKEN"
 exec "$@"
 """
 
-# A fake tool logs its argv, the environment gcloud-reader gave it, the token file's content, the
-# bigqueryrc's path and mode, the boto file gsutil would read, the ID token file's content and mode,
-# HOME, the AWS settings and which of the AWS credential variables are set.
 TOOL = r"""#!/bin/bash
 {
   printf 'argv %s\n' "$0 $*"
@@ -82,10 +73,12 @@ TOOL = r"""#!/bin/bash
   printf 'token_file_mode %s\n' "$(stat -c %a "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'token %s\n' "$(cat "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'config %s\n' "${CLOUDSDK_CONFIG:-}"
+  printf 'rsync_lists %s\n' "$(cd "${CLOUDSDK_STORAGE_RSYNC_FILES_DIRECTORY:-/nonexistent}" 2>/dev/null && pwd)"
   printf 'prompts %s\n' "${CLOUDSDK_CORE_DISABLE_PROMPTS:-}"
   printf 'impersonate %s\n' "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
   printf 'env_metadata %s\n' "${METADATA_READ:-}"
   printf 'env_legion %s\n' "${LEGION_READ:-}"
+  printf 'env_root_state %s\n' "${ROOT_STATE_READ:-}"
   printf 'file_logging %s\n' "${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-}"
   printf 'bigqueryrc %s\n' "${BIGQUERYRC:-}"
   printf 'bigqueryrc_mode %s\n' "$(stat -c %a "${BIGQUERYRC:-/nonexistent}" 2>/dev/null)"
@@ -108,8 +101,11 @@ TOOL = r"""#!/bin/bash
 } >> "$LOG/tool.log"
 """
 
-# The fake curl logs each argument on its own line, then runs the real curl with the same arguments
-# and stdin, the IAM Credentials API's address swapped for the stand-in's (IAMCREDENTIALS_STUB).
+MKTEMP = r"""#!/bin/bash
+set -o pipefail
+PATH=/usr/bin:/bin mktemp "$@" | tee -a "$LOG/mktemp.made"
+"""
+
 CURL = r"""#!/bin/bash
 printf '%s\n' "$@" >> "$LOG/curl.argv"
 api=https://iamcredentials.googleapis.com/
@@ -148,7 +144,7 @@ class BigQueryStub(http.server.ThreadingHTTPServer):
 
 
 class _BigQueryHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+    def do_GET(self) -> None:  # noqa: N802
         assert isinstance(self.server, BigQueryStub)
         self.server.authorizations.append(self.headers.get("Authorization", ""))
         path = self.path.split("?", 1)[0]
@@ -164,7 +160,7 @@ class _BigQueryHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server's name
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
 
@@ -196,7 +192,7 @@ class IamCredentialsStub(http.server.ThreadingHTTPServer):
 
 
 class _IamCredentialsHandler(http.server.BaseHTTPRequestHandler):
-    def do_POST(self) -> None:  # noqa: N802 - http.server's name
+    def do_POST(self) -> None:  # noqa: N802
         assert isinstance(self.server, IamCredentialsStub)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         self.server.requests.append({
@@ -212,14 +208,15 @@ class _IamCredentialsHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(self.server.body)
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server's name
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
 
 def ttl_problems(script: Path, env_extra: dict[str, str] | None = None) -> list[str]:
     """Runs script as gcloud-reader for each --as, and returns what the client's argv lacks."""
     problems = []
-    for as_args, key in (((), "METADATA_READ"), (("--as", "metadata"), "METADATA_READ"), (("--as", "legion"), "LEGION_READ")):
+    for as_args, key in (((), "METADATA_READ"), (("--as", "metadata"), "METADATA_READ"), (("--as", "legion"), "LEGION_READ"),
+                         (("--as", "root-state"), "ROOT_STATE_READ")):
         with Fixture(script) as f:
             result = f.run(*as_args, "storage", "buckets", "list", env_extra=env_extra)
             argv = f.client_argv()
@@ -263,7 +260,7 @@ class Fixture:
         self.tmpdir = root / "tmp"
         for d in (self.bin, self.log, self.tmpdir):
             d.mkdir()
-        for name, body in (("agent-secrets", AGENT_SECRETS), ("gcloud", TOOL), ("bq", TOOL), ("gsutil", TOOL), ("aws", TOOL), ("curl", CURL)):
+        for name, body in (("agent-secrets", AGENT_SECRETS), ("gcloud", TOOL), ("bq", TOOL), ("gsutil", TOOL), ("aws", TOOL), ("curl", CURL), ("mktemp", MKTEMP)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -314,7 +311,10 @@ class Fixture:
         return dict(line.split(" ", 1) if " " in line else (line, "") for line in path.read_text().splitlines())
 
     def leftovers(self) -> list[str]:
-        return [p.name for p in self.tmpdir.iterdir() if p.name.startswith("gcloud-reader.")]
+        """The directories gcloud-reader made and left. A run that made none proves nothing, so it fails."""
+        made = (self.log / "mktemp.made").read_text().splitlines()
+        assert made, "gcloud-reader made no directory"
+        return [d for d in made if Path(d).exists()]
 
 
 class GcloudReaderTest(unittest.TestCase):
@@ -332,6 +332,23 @@ class GcloudReaderTest(unittest.TestCase):
             argv = f.client_argv()
             self.assertEqual(argv[0], "LEGION_READ")
             self.assertNotIn("METADATA_READ", argv)
+
+    def test_as_root_state_asks_for_root_state_read_with_the_reason(self) -> None:
+        """--as root-state asks for ROOT_STATE_READ alone, a token of root-state-reader@theorem-agent-root that
+        reads the objects of gs://theorem-agent-root-pulumi-state, with an hour and the caller's reason."""
+        reason = "INFRA-5373: the object list of gs://theorem-agent-root-pulumi-state"
+        with Fixture(SCRIPT) as f:
+            result = f.run("--as", "root-state", "--", "gcloud", "storage", "ls", "gs://theorem-agent-root-pulumi-state", reason=reason)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = f.client_argv()
+            self.assertEqual(argv[: argv.index("--")], ["ROOT_STATE_READ", "--ttl", "1h", "--reason", reason])
+            self.assertNotIn("METADATA_READ", argv)
+            self.assertNotIn("LEGION_READ", argv)
+            log = f.tool_log()
+            self.assertRegex(log["argv"], r"/gcloud storage ls gs://theorem-agent-root-pulumi-state$")
+            self.assertEqual(log["token"], TOKEN)
+            self.assertEqual(log["env_root_state"], "", "the command still holds ROOT_STATE_READ")
+            self.assertEqual(f.curl_argv(), [], "--as root-state minted an ID token")
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self) -> None:
         """A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one."""
@@ -375,11 +392,14 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(f.tool_log(), {})
 
     def test_no_reason_exits_2_before_any_call(self) -> None:
-        with Fixture(SCRIPT) as f:
-            result = f.run("storage", "buckets", "list", reason=None)
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn("GCLOUD_READER_REASON", result.stderr)
-            self.assertEqual(f.client_argv(), [])
+        for as_args in ((), ("--as", "metadata"), ("--as", "legion"), ("--as", "root-state")):
+            for reason in (None, ""):
+                with self.subTest(as_args=as_args, reason=reason), Fixture(SCRIPT) as f:
+                    result = f.run(*as_args, "storage", "buckets", "list", reason=reason)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("gcloud-reader: set GCLOUD_READER_REASON", result.stderr, "refused for another reason than the missing reason")
+                    self.assertEqual(f.client_argv(), [])
+                    self.assertEqual(f.tool_log(), {})
 
     def test_help_and_no_command_ask_nothing(self) -> None:
         with Fixture(SCRIPT) as f:
@@ -387,6 +407,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(help_.returncode, 0)
             self.assertIn("--id-token", help_.stdout)
             self.assertIn("--aws-role", help_.stdout)
+            self.assertIn("root-state", help_.stdout)
             self.assertEqual(f.run().returncode, 2)
             self.assertEqual(f.run("--as", "legion").returncode, 2)
             self.assertEqual(f.run("--as", "legion", "--id-token", AZURE_AUDIENCE).returncode, 2)
@@ -409,9 +430,14 @@ class GcloudReaderTest(unittest.TestCase):
             log = f.tool_log()
             self.assertEqual(log["token"], TOKEN, "the released token is written as it is, with no newline")
             self.assertEqual(log["token_file_mode"], "600")
-            self.assertEqual(Path(log["bigqueryrc"]).parent, Path(log["token_file"]).parent, "the bigqueryrc is not in the removed directory")
+            directory = Path(log["token_file"]).parent
+            in_memory = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
+            self.assertEqual(directory.parent, Path("/dev/shm") if in_memory else f.tmpdir)
+            self.assertEqual(Path(log["bigqueryrc"]).parent, directory, "the bigqueryrc is not in the removed directory")
             self.assertEqual(log["bigqueryrc_mode"], "600")
-            self.assertTrue(log["config"].startswith(str(f.tmpdir) + "/gcloud-reader."), log["config"])
+            self.assertEqual(Path(log["config"]).parent, directory)
+            self.assertEqual(Path(log["rsync_lists"]).parent, f.tmpdir.resolve(), "rsync's lists can fill /dev/shm")
+            self.assertEqual(f.leftovers(), [])
             self.assertEqual(log["prompts"], "1")
             self.assertEqual(log["impersonate"], "")
             self.assertEqual(log["env_metadata"], "", "the command still holds METADATA_READ")
@@ -647,6 +673,8 @@ class GcloudReaderTest(unittest.TestCase):
             "--id-token under the default --as": ("--id-token", AZURE_AUDIENCE, *command),
             "--as metadata --id-token": ("--as", "metadata", "--id-token", AZURE_AUDIENCE, *command),
             "--as metadata --aws-role": ("--as", "metadata", "--aws-role", AWS_ROLE, *command),
+            "--as root-state --id-token": ("--as", "root-state", "--id-token", AZURE_AUDIENCE, *command),
+            "--as root-state --aws-role": ("--as", "root-state", "--aws-role", AWS_ROLE, *command),
             "--id-token before --as metadata": ("--id-token", AZURE_AUDIENCE, "--as", "metadata", *command),
             "both": ("--as", "legion", "--id-token", AZURE_AUDIENCE, "--aws-role", AWS_ROLE, *command),
             "both, the other way round": ("--as", "legion", "--aws-role", AWS_ROLE, "--id-token", AZURE_AUDIENCE, *command),

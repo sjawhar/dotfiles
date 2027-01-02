@@ -1,13 +1,4 @@
 #!/bin/bash
-# Paste stdin into the focused window: copy to clipboard, wait for the keys of
-# the triggering shortcut to be released, then send Ctrl+Shift+V via ydotool.
-#
-# Callers run from COSMIC shortcuts, so Ctrl+Shift are still physically held
-# when we start; a Ctrl+Shift+V synthesized under a held chord is swallowed by
-# the compositor. Same guard the daemon uses (voxtype src/output/modifier_guard.rs):
-# poll the kernel key-state bitmap (EVIOCGKEY) of every readable input device
-# until no modifier is down. Needs the `input` group; with no readable devices
-# the wait is a no-op, matching the daemon.
 set -euo pipefail
 
 MODIFIER_TIMEOUT_S=3
@@ -71,4 +62,4 @@ then
     exit 0
 fi
 
-ydotool key 29:1 42:1 47:1 47:0 42:0 29:0  # Ctrl+Shift+V
+ydotool key 29:1 42:1 47:1 47:0 42:0 29:0

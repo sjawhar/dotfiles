@@ -31,9 +31,6 @@ class TmuxRelay(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
-        # The workspace directory (~/.tmux/sockets, .bashrc's TMUX_TMPDIR): the default server
-        # and a `-L` one; and a stray server named `default` elsewhere, as /tmp/tmux-<uid>/default
-        # was on 2026-11-03.
         self.dir = self.root / ".tmux" / "sockets" / f"tmux-{os.getuid()}"
         self.dir.mkdir(parents=True)
         self.sockets = []
@@ -146,9 +143,6 @@ class TmuxRelay(unittest.TestCase):
         own = subprocess.run([str(DOTFILES / "shims" / "tmux"), "ls"], capture_output=True, text=True,
                              env={"HOME": str(self.root), "PATH": path, "TMUX_TMPDIR": "/x"}, timeout=30, check=False)
         self.assertEqual(own.stdout.strip(), "TMUX_TMPDIR=/x")
-        # A caller that cleared its environment has no HOME (a Legion daemon test runs `tmux
-        # show-environment -s -g` so): the shim exited on an unbound $HOME before tmux ran. The
-        # home is then the passwd database's, never /.tmux/sockets.
         passwd_home = pwd.getpwuid(os.getuid()).pw_dir
         for env in ({"PATH": path}, {"HOME": "", "PATH": path}):
             homeless = subprocess.run([str(DOTFILES / "shims" / "tmux"), "show-environment", "-s", "-g"],

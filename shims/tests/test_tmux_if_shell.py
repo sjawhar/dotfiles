@@ -37,7 +37,6 @@ from stdin_cases import SSH_CONNECTION  # noqa: E402
 
 SHIM = SHIMS / "tmux"
 SESSION = "01a00000-0000-7000-8000-000000000000"
-# The condition claude-envoy's Esc sends, with its pane and server pid filled in.
 GUARD = ("#{&&:#{==:#{pid},123},#{&&:#{==:#{pane_id},%3},#{&&:#{==:#{pane_pid},456},"
          "#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_current_command},bun}}}}}")
 WRITE = "send-keys -t %3 Escape ; display-message -p -t %3 sent"
@@ -68,10 +67,7 @@ class TmuxIfShell(BoundedTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.stub = self.root / "stub"
-        # Each argument ends in a NUL, so one holding a newline reads back whole.
         write_executable(self.stub / "tmux", "#!/bin/bash\nprintf '%s\\0' \"$@\"\n")
-        # Where shims/tmux puts an agent's run-shell command: a directory of this user's own, mode
-        # exactly 0700. A setgid parent passes its bit to mkdir, so chmod sets the mode outright.
         self.runtime = self.root / "run"
         self.runtime.mkdir()
         self.runtime.chmod(0o700)
@@ -101,7 +97,6 @@ class TmuxIfShell(BoundedTestCase):
             self.assertEqual(done.returncode, 1, done.stdout)
             self.assertIn(REFUSED, done.stderr)
             self.assertEqual(done.stdout, "", "the refused command reached tmux")
-            # The same command from a person's shell is none of this shim's business.
             person = self.tmux(*args, env=self.person)
             self.assertEqual(person.returncode, 0, person.stderr)
             self.assertEqual(self.argv(person), list(args))
@@ -112,20 +107,16 @@ class TmuxIfShell(BoundedTestCase):
         self.assert_passes("if-shell", "-bFt%3", GUARD, "send -t %3 -l hello;send -t %3 Enter;display -p sent")
         self.assert_passes("if-shell", "-F", "--", "1", "send-keys -t %3 -N 2 -H 1b")
         self.assert_passes("if-shell", "-F", "#{||:#{!=:#{pane_id},%3},#{!:#{pane_dead}}}", "display -p x")
-        # A command after the if-shell is the shim's ordinary business: a later new-window is marked.
         done = self.tmux("if-shell", "-F", "1", "display-message -p x;", "new-window", "-d", env=self.agent)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.argv(done), ["if-shell", "-F", "1", "display-message -p x;", "new-window",
                                            "-e", f"OMP_SESSION_ID={SESSION}", "-e", "AGENT_SHIM_AGENT=1", "-d"])
-        # The send-keys flags are read in a loop of the shim's own; the walk over the whole argv
-        # must come out of it where it was, so the new-window after it is still marked.
         done = self.tmux("if-shell", "-F", "1", "send-keys -N 2 -l x;", "new-window", "-d", env=self.agent)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.argv(done), ["if-shell", "-F", "1", "send-keys -N 2 -l x;", "new-window",
                                            "-e", f"OMP_SESSION_ID={SESSION}", "-e", "AGENT_SHIM_AGENT=1", "-d"])
 
     def test_an_agent_known_only_by_ssh_gets_the_same_answer(self) -> None:
-        # launch's session has no controlling terminal, so SSH_CONNECTION alone makes this an agent.
         ssh = {**self.person, "SSH_CONNECTION": SSH_CONNECTION}
         self.assertEqual(self.tmux("if-shell", "-F", GUARD, WRITE, env=ssh).returncode, 0)
         refused = self.tmux("if-shell", "-F", "1", "new-window", env=ssh)
@@ -145,7 +136,6 @@ class TmuxIfShell(BoundedTestCase):
             self.assert_refused("if-shell", "-F", "1", WRITE, branch)
 
     def test_every_name_tmux_reads_as_if_shell_is_judged_the_same(self) -> None:
-        # tmux takes any unambiguous prefix of a command's name, and only if-shell starts with `i`.
         for name in ("i", "if", "if-", "if-s", "if-shell"):
             self.assert_passes(name, "-F", GUARD, WRITE)
             self.assert_refused(name, "-F", "1", "new-window")
@@ -155,32 +145,22 @@ class TmuxIfShell(BoundedTestCase):
         for branch in ("send-keys x ; new-window", "send-keys x;new-window", "display -p ok ;run-shell true",
                        "send-keys x \\; new-window", "send-keys x\nnew-window", "send-keys x ; ; if -F 1 new-window"):
             self.assert_refused("if-shell", "-F", "1", branch)
-        # A then-branch that ends the command hands the next word to the shim as a command of its own,
-        # which it refuses in its own right.
         self.assert_refused("if-shell", "-F", "1", "send-keys x;", "run-shell", "-C", "new-window")
 
     def test_a_branch_tmux_would_not_read_as_plain_words_stays_refused(self) -> None:
-        # Quotes, an escape, a variable, a tilde, a block, a comment, an assignment (which sets the
-        # server's global environment), a directive and a non-pane `%` word.
         for branch in ("send-keys 'x'", 'send-keys "x"', "send-keys \\x", "send-keys $HOME", "send-keys ~",
                        "send-keys {x}", "send-keys x # c", "FOO=1 send-keys x", "%if 1", "send-keys -t %x1 y",
                        "send-keys #{pane_id}", "display-message -p #(touch x)", ""):
             self.assert_refused("if-shell", "-F", "1", branch)
 
     def test_send_keys_that_runs_a_command_of_its_own_stays_refused(self) -> None:
-        # -X runs a copy-mode command, and copy-pipe runs a shell; -K sends a key to a client's key
-        # table, which runs its bindings; -M and -c serve those two.
         for branch in ("send-keys -X copy-pipe-and-cancel true", "send-keys -t %3 -X cancel",
                        "send-keys -K -c c C-b", "send-keys -lK x", "send-keys -M"):
             self.assert_refused("if-shell", "-F", "1", branch)
 
     def test_a_condition_that_could_start_a_shell_stays_refused(self) -> None:
-        # `#(` itself, the E and T modifiers, and s, whose arguments format.c expands twice: the
-        # first expansion turns `#####{l:(}` into `#(`, and `#{@x}` into an option's `#(…)`.
         for condition in ("#(touch x)", "#{?1,#(touch x),0}", "#{E:@x}", "#{q;E:@x}", "#{T:@x}",
                           "#{==;E:#{@x},1}", "#{s|a|#####{l:(}touch x)|:pane_id}", "#{s|a|#{@x}|:pane_id}",
-                          # Refused for its s opener alone: `#{foo}` is a plain variable, and an
-                          # agent can set foo to `#(…)` with set-environment.
                           "#{s|a|#{foo}|:pane_id}",
                           "#{s/a/b/:pane_id}", "#{l:x}", "#{@x}", "##{pane_id}", "#{pane_id;}", "#{m:a,b}",
                           "#{S:#{pane_id}}"):
@@ -217,7 +197,6 @@ class TmuxIfShellServer(BoundedTestCase):
         self.runtime = self.root / "run"
         self.runtime.mkdir()
         self.runtime.chmod(0o700)
-        # A socket path holds 107 bytes on Linux; a long TMPDIR passes that, and tmux refuses it.
         sockets = self.root
         if len(os.fsencode(self.root / "tmux.sock")) > 100:
             sockets = Path(tempfile.mkdtemp(prefix="tmux-ifs-", dir="/tmp"))
@@ -261,21 +240,16 @@ class TmuxIfShellServer(BoundedTestCase):
         windows = self.tmux("list-windows", "-t", "s0", "-F", "#{window_id}", env=self.person)
         self.assertEqual(len(windows.stdout.splitlines()), 1, windows.stdout)
         self.assertFalse(sentinel.exists(), "a refused condition ran a shell")
-        # The control: the person's new-window through the same branch does make a window.
         person = self.tmux("if-shell", "-F", "1", "new-window -d", env=self.person)
         self.assertEqual(person.returncode, 0, person.stderr)
         windows = self.tmux("list-windows", "-t", "s0", "-F", "#{window_id}", env=self.person)
         self.assertEqual(len(windows.stdout.splitlines()), 2, windows.stdout)
 
     def test_a_condition_that_builds_a_job_starts_none_for_an_agent(self) -> None:
-        # format.c expands an s modifier's arguments twice: the first expansion turns `#####{l:(}`
-        # into `#(`, and the second starts the job. A job ends with the client that asked for it,
-        # so each call keeps its client a moment with a run-shell after the if-shell.
         def condition(path: Path) -> tuple[str, ...]:
             return ("if-shell", "-F", f"#{{s|a|#####{{l:(}}touch {path})|:pane_id}}", "display-message -p x",
                     ";", "run-shell", "sleep 2")
 
-        # The control: the person's call starts the job, so this row can see one.
         control = self.root / "person-ran"
         done = self.tmux(*condition(control), env=self.person)
         self.assertEqual(done.returncode, 0, done.stderr)

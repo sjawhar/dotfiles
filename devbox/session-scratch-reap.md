@@ -1,25 +1,22 @@
 # session-scratch-reap
 
-One script, two roots on `/mnt/nvme/<user>`, two rules:
+One script with two modes:
 
 | Root | Run by | Rule |
 |---|---|---|
-| `session-tmp/` | an agent, by hand, as `devbox/box-cleanup.md`'s cleanup playbook says | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
-| `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only**; removal is `devbox/agent-clean`'s | the working directories agents make by hand. `agent-clean` never removes an entry with an `OWNER` file, and removes one without once nothing in it changed for 2 days, nothing holds it and no repository in it holds work. This report decides by the older rule below: an entry goes only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
+| `/mnt/{scratch,nvme}/<user>/session-tmp/` | an agent, by hand | each agent session's own `TMPDIR`, made by `scripts/agent-session`; removed once no live process holds it |
+| `tmp/` | `devbox/box-cleanup`'s `session-tmp-reap` step, in its daily pass, **report-only** | the working directories agents make by hand. This report decides by the rule below: an entry goes only when its `OWNER` file names a session that is gone, nothing holds it, and nothing in it was written for 7 days |
 
 Everything down to "The tmp root" is about `session-tmp/`.
 
-On sami-devbox, where `devbox/gce-disks` mounts the local SSDs at `/mnt/scratch` and makes
-`/mnt/scratch/<user>`, the `session-tmp/` root is `/mnt/scratch/<user>/session-tmp` instead
-(`scripts/agent-session` and this script both prefer it when it exists); `tmp/`, where
-`scripts/work-dir` makes directories meant to outlive a session, stays on `/mnt/nvme/<user>`.
-
-Every agent session on a machine with `/mnt/nvme/<user>` gets a **TMPDIR of its own** there, and
-this reaper removes it once the session is gone, when an agent runs it. Two halves, two files:
+New host sessions use scratch unless NVMe has more free space and more than 1,000 GiB
+available. Without a scratch home they use NVMe. Nested launches keep the existing session
+directory. The reaper checks both disks because sessions on either disk can exit at any time.
+The `tmp/` mode, for working directories made by `scripts/work-dir`, is separate.
 
 | Half | File | What it does |
 |---|---|---|
-| Create | `scripts/agent-session` | `mktemp -d /mnt/nvme/<user>/session-tmp/$$-XXXXXXXX`, exported as `TMPDIR` **and** `AGENT_SESSION_SCRATCH`, before it execs the agent |
+| Create | `scripts/agent-session` | makes `session-tmp/$$-XXXXXXXX` under the selected disk's user directory, exports it as `TMPDIR` and `AGENT_SESSION_SCRATCH`, then execs the agent |
 | Remove | `devbox/session-scratch-reap` | run by hand, removes a directory there that no live process holds |
 
 ## Why it exists
@@ -49,14 +46,14 @@ There is no per-session end hook on this box to hang the removal on:
   mounts an allow-list of `$HOME` plus that tree and nothing else of `/mnt`, so a box session
   has no scratch directory under `/mnt/nvme/<user>/tmp` at all.
 
-So the reaper is the mechanism. No timer runs it: an agent runs it when it cleans the box
-(`devbox/box-cleanup.md`). A run with little to remove takes seconds; one that meets many dead
-sessions at once can take many minutes, which `SESSION_SCRATCH_RUN_SECONDS` bounds.
+So the reaper is the mechanism. No timer runs it: an agent runs it by hand. A run with little to
+remove takes seconds; one that meets many dead sessions at once can take many minutes, which
+`SESSION_SCRATCH_RUN_SECONDS` bounds.
 
 ## The liveness test — never age
 
-`skill://disk-hygiene`: age never decides that a path may be deleted; it may only keep one
-longer. One run walks `/proc` once and calls a scratch directory **live** when:
+Age never decides that a path may be deleted; it may only keep one
+longer. The reaper walks `/proc` once per root with candidates and calls a scratch directory **live** when:
 
 - any process names it (or a path inside it) in `AGENT_SESSION_SCRATCH` or `TMPDIR` — that is the
   session itself, every tool subprocess it started, and anything it detached that is still
@@ -122,13 +119,14 @@ devbox/session-scratch-reap --dry-run    # decide and print, remove nothing
 devbox/session-scratch-reap              # remove what the dry run said
 ```
 
-`SESSION_SCRATCH_ROOT`, `SESSION_SCRATCH_GRACE_SECONDS`, `SESSION_SCRATCH_IO_PRESSURE_MAX` and
-`SESSION_SCRATCH_RUN_SECONDS` override the defaults, which is how
-`scripts/tests/test_session_scratch_reap.py` runs the rules above against a scratch root.
+`SESSION_SCRATCH_ROOT` limits a run to one directory instead of checking both disk roots.
+The reaper refuses the default pass if those two paths name the same directory.
+`SESSION_SCRATCH_GRACE_SECONDS`, `SESSION_SCRATCH_IO_PRESSURE_MAX` and
+`SESSION_SCRATCH_RUN_SECONDS` override their defaults.
 
 ## Rollback
 
-Nothing runs the `session-tmp` removal on its own; not running the reaper turns it off.
+This script's `session-tmp` pass runs only by hand.
 
 One command turns the per-session TMPDIR off for every session started after it (sessions keep
 the environment they started with), by giving `agent-session` a directory it will not use:
@@ -150,11 +148,6 @@ read by the second root below — which, report-only, removes nothing at all, an
 live never takes an entry that has no `OWNER` file, so a path other sessions pass each other by
 absolute name stays where it is.
 
-One interaction to know: `omp/extensions/decision-review-gate.ts` reads reviews from
-`$TMPDIR/verified-linux/reviews`. Its reviewers are `reviewer`/`scout` **tasks**, which run in
-the session's own process and so share its `TMPDIR`; a review written by a *different session*
-would no longer be found, and must be written to an absolute path both sessions name.
-
 ## The tmp root
 
 `/mnt/nvme/<user>/tmp` is the other scratch area on the big disk: the working directories agents
@@ -172,10 +165,7 @@ each tool process its session's id) and prints the path:
 dir=$(work-dir my-work)   # /mnt/nvme/$USER/tmp/my-work, OWNER = this session's id in full
 ```
 
-The table below is this report's rule (dispatch://INFRA-675), which removes nothing. Removal is
-`devbox/agent-clean`'s (`devbox/box-cleanup.md`), and its rule differs: an entry with an `OWNER`
-file is kept, and an unowned one is removed once nothing in it changed for 2 days, nothing holds it
-and no repository in it holds work. So "unowned: never removed" no longer holds on the box.
+The table below is this report's rule (dispatch://INFRA-675), which removes nothing.
 
 | The entry | What happens to it |
 |---|---|

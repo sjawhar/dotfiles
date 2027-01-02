@@ -23,9 +23,7 @@ workspaces = "~/.worktrees/hawk"
 upstream = "https://github.com/jj-vcs/jj"
 origin = "https://github.com/sjawhar/jj"
 ledger = "sjawhar/.knives-ledger"
-# Without its own `workspaces`, the release claim on `sami` opens its workspace at ~/src/sami,
-# which is a clone of theorem-labs/sami, and `knives start sami` refuses (found 2026-12-19,
-# INFRA-759, as with cosmic-comp below). Existing claims keep their original location.
+release_branch = "sami"
 workspaces = "~/.worktrees/jj"
 
 [repos.k8s-sandbox]
@@ -52,21 +50,10 @@ ledger = "sjawhar/.knives-ledger"
 
 [repos.oh-my-pi]
 upstream = "https://github.com/can1357/oh-my-pi"
-# The repository moved from sjawhar to cybermonklabs. The old URL redirected, so every push and
-# fetch kept working and nothing failed — which is why this line stayed wrong for weeks. Found
-# 2026-11-10 while handing the entry to another lane, which would have copied it.
 origin = "https://github.com/cybermonklabs/oh-my-pi"
 release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
-# scripts/knives-registry-render rewrites this line to the machine's big local disk where it has
-# one; this value is what a machine without one gets, since no committed file names a machine's
-# own path.
 workspaces = "~/.worktrees/oh-my-pi"
-# Internal names an upstream-bound diff must not add (knives audit scans added lines; a
-# fork-only branch is exempt). "sjawhar" is not listed: it is the required changelog attribution.
-# "agent-c" is matched only as a path/slug segment: bare it collides with upstream's @oh-my-pi/pi-agent-core.
-# "agentc-" catches internal issue keys (AGENTC-123); "legion" already catches LEGION- keys.
-# A term that names a customer is in the private part, repos.local.toml (installers/knives.sh).
 forbidden = ["trajectory-labs", "trajectory_labs", "trajectorylabs", "/agent-c", "agent-c/", "agentc-", "cybertask", "legion", "luthien", "middleman", "sami-agents", ".worktrees/", "secretsd", "envoy", "dispatch://", "knives", "notch", "orchestrator"]
 
 [repos.openchamber]
@@ -133,27 +120,11 @@ ledger = "sjawhar/.knives-ledger"
 
 [repos.ygo-fork]
 upstream = "https://github.com/reearth/ygo.git"
-# Work branches live on Sami's personal fork, so an upstream pull request has its head on
-# sjawhar/ygo and a maintainer can push to it (Sami,
-# dispatch://INFRA-37/ask/051be055-5831-4020-9a5f-78907660f010). Releases are cut and consumed on
-# cybermonklabs/ygo, a fork in Legion's own organization, never on the personal fork (Sami,
-# dispatch://INFRA-179/ask/482b38af-b70e-4a9c-9224-873ce3d651d2).
 origin = "https://github.com/sjawhar/ygo.git"
 release = "https://github.com/cybermonklabs/ygo.git"
 ledger = "sjawhar/.knives-ledger"
-# The consumer is cybermonklabs/legion: the replace line of its packages/envoy/go.mod pins a
-# release of this fork. It is no `consumers` entry: knives reads no go.mod (src/pins.rs,
-# PIN_FILES), so such an entry would claim a pin knives cannot see.
-# Internal names an upstream-bound diff must not add: knives audit reports each added line that
-# holds one (a fork-only branch is exempt). Not oh-my-pi's list: "notch" is a word of the fork's
-# own tests.
 forbidden = ["INFRA-"]
 
-# The v1.55.1 line. Its base is the fork's branch rc/v1.55.1-sami.10, which descends from
-# 42c0196a, the commit the tag v1.55.1-sami.10 names, so a cut is that branch's tree plus its
-# members; cuts are release/v1.55.1/YYYY-MM-DD[.N], selected with --series v1.55.1. The base is a
-# branch because knives resolves a base only as <branch>@<remote>, and `base_remote` is origin
-# because upstream has no such branch.
 [repos.ygo-fork.series."v1.55.1"]
 base = "rc/v1.55.1-sami.10"
 base_remote = "origin"
@@ -164,9 +135,6 @@ origin = "https://github.com/sjawhar/cosmic-comp"
 base = "master"
 release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
-# cosmic-comp, cosmic-settings-daemon and voxtype have their checkouts side by side in ~/Code
-# and share the release name `sami`: without their own `workspaces`, each release claim opens
-# its workspace at ~/Code/sami, and the second refuses.
 workspaces = "~/.worktrees/cosmic-comp"
 
 [repos.cosmic-settings-daemon]
@@ -185,18 +153,9 @@ release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "~/.worktrees/voxtype"
 
-# Restored 2026-10-26: the entry session 01a14b36 added on 2026-10-24 (OSSV-142, with
-# Sami's "Do it yourself" at 22:50Z) lived only in the uncommitted file and was lost, which
-# orphaned its ledger under berriai/litellm and made every knives release plan on this
-# machine exit 3. That lane's 1.106 series (upstream stable/1.106.x, cuts
-# release/1.106/YYYY-MM-DD) is not reconstructed here: it adds its own
-# [repos.litellm.series."1.106"] block.
 [repos.litellm]
 upstream = "https://github.com/BerriAI/litellm.git"
 origin = "https://github.com/sjawhar/litellm.git"
-# Releases publish to theorem-labs/litellm; fix branches and their pull requests stay on origin.
-# Without this key knives reads and publishes the 1.106 releases on origin, which stopped
-# receiving them after release/1.106/2026-12-01.2.
 release = "https://github.com/theorem-labs/litellm.git"
 ledger = "sjawhar/.knives-ledger"
 
@@ -206,9 +165,22 @@ base = "stable/1.106.x"
 [repos.lean4]
 upstream = "https://github.com/leanprover/lean4"
 origin = "https://github.com/sjawhar/lean4"
+release = "https://github.com/theorem-labs/lean4.git"
 base = "releases/v4.36.0"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "/theorem/knives-ws/lean4"
+
+[repos.lean4.series."lake-lock-r24"]
+base = "lake-lock-r24-base"
+base_remote = "origin"
+
+[repos.lean4.series."route-lake-r24"]
+base = "route-lake-r24-base"
+base_remote = "origin"
+
+[repos.lean4.series."route-lake-r25"]
+base = "route-lake-r25-base"
+base_remote = "origin"
 
 [repos.quint]
 upstream = "https://github.com/quint-co/quint.git"
@@ -217,35 +189,19 @@ base = "main"
 
 [repos.rocq]
 upstream = "https://github.com/rocq-prover/rocq.git"
-# Work branches live on Sami's personal fork, so an upstream pull request's head is never
-# theorem-labs: a maintainer can push to the branch, and reading the upstream PR list does not
-# need a token theorem-labs admits (Sami, dispatch://INFRA-2124/ask/7934f43c and
-# dispatch://INFRA-37/ask/051be055). Releases are cut and consumed on theorem-labs/rocq.
 origin = "https://github.com/sjawhar/rocq.git"
 release = "https://github.com/theorem-labs/rocq.git"
 base = "v9.3"
-# A consumer whose name names a customer is in the private part, repos.local.toml.
 consumers = ["theorem-labs/grading-tools"]
 ledger = "sjawhar/.knives-ledger"
 
-# The 9.0 line (BET-155: the xv6iris grader runs a pinned Rocq 9.0.1). Its members fork
-# from the V9.0.1 tag (9dad753e3d) on upstream's 9.0 release branch, which is the base
-# here because knives resolves a base only as <branch>@<remote> (src/jj.rs:915), never as
-# a tag; cuts are release/9.0/YYYY-MM-DD[.N], selected with --series 9.0.
 [repos.rocq.series."9.0"]
 base = "v9.0"
 
-# The 9.2 line (BET-63: the Rocq version is chosen per task). Its base is our frozen 9.2
-# branch, never moved; cuts are release/9.2/YYYY-MM-DD[.N], selected with --series 9.2.
-# `base_remote` takes only `upstream` or `origin` (src/config.rs BaseRemote), so when origin
-# moved to sjawhar/rocq on 2026-11-09 the frozen branch was pushed there at the same commit
-# (ca856abb5b14492ac55deefdb2c39c0f519eb9dd); theorem-labs/rocq still carries it as well.
 [repos.rocq.series."9.2"]
 base = "v9.2+typewise-isomorphism"
 base_remote = "origin"
 
-# Forks registered 2026-11-03 (Sami: dispatch://LINUX-1/ask/efee3fc7, "all the different repos that we work on
-# forks of"). Bases are the parents' default branches; theorem-labs forks share the sjawhar ledger, as lean4 does.
 [repos.talleyrand]
 upstream = "https://github.com/Sage-Future/Talleyrand"
 origin = "https://github.com/sjawhar/Talleyrand"
@@ -330,15 +286,12 @@ ledger = "sjawhar/.knives-ledger"
 
 [repos.pulumi]
 upstream = "https://github.com/pulumi/pulumi.git"
-# Work branches and upstream PR heads live on Sami's personal fork, so maintainers can push to them; releases are cut and consumed on theorem-labs/pulumi (Sami, dispatch://INFRA-5373/comment/f8ea60cf-e41e-46c9-893f-3c479c9ee2d2).
 origin = "https://github.com/sjawhar/pulumi.git"
 release = "https://github.com/theorem-labs/pulumi.git"
 base = "master"
 ledger = "sjawhar/.knives-ledger"
-# The consumer is theorem-labs/agent-infra: the replace lines of its go.mod files pin a release of this fork. It is no `consumers` entry, because knives reads no go.mod.
 forbidden = ["INFRA-"]
 
-# The v3.268.0 line, agent-infra's pin. Cuts are release/v3.268/YYYY-MM-DD[.N], selected with --series v3.268. The base is a branch at the v3.268.0 tag's commit 128d3f2e.
 [repos.pulumi.series."v3.268"]
 base = "base/v3.268.0"
 base_remote = "origin"
@@ -443,12 +396,10 @@ ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/nats-io/nats-server"
 origin = "https://github.com/sjawhar/nats-server"
 
-# The v2.15.4 line, the Envoy hub's server (envoy-cluster natsImage). Cuts are release/v2.15/YYYY-MM-DD[.N], selected with --series v2.15. The base is a branch at the v2.15.4 tag's commit 0045630c.
 [repos.nats-server.series."v2.15"]
 base = "base/v2.15.4"
 base_remote = "origin"
 
-# Docker in Agent Substrate actors: an operator-set, cluster-wide list of extra allowed capabilities (INFRA-9380). Pull requests are off on the fork; upstream discussion is agent-substrate/substrate#4033.
 [repos.substrate]
 upstream = "https://github.com/agent-substrate/substrate.git"
 origin = "https://github.com/sjawhar/substrate.git"
@@ -456,7 +407,21 @@ origin = "https://github.com/sjawhar/substrate.git"
 [repos.buck2]
 upstream = "https://github.com/meta/buck2"
 origin = "https://github.com/sjawhar/buck2"
+release = "https://github.com/theorem-labs/buck2.git"
 
 [repos.reclient]
 upstream = "https://github.com/bazelbuild/reclient"
 origin = "https://github.com/sjawhar/reclient"
+release = "https://github.com/theorem-labs/reclient.git"
+
+[repos.kata-containers]
+upstream = "https://github.com/kata-containers/kata-containers.git"
+origin = "https://github.com/sjawhar/kata-containers.git"
+
+[repos.control-tower]
+upstream = "https://github.com/linuxarena/control-tower"
+origin = "https://github.com/theorem-labs/control-tower"
+consumers = ["theorem-labs/verified-software-internal"]
+ledger = "sjawhar/.knives-ledger"
+workspaces = "~/.worktrees/control-tower"
+forbidden = ["SANDBOX-77", "sel4"]

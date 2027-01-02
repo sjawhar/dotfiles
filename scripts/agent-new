@@ -1,39 +1,9 @@
 #!/usr/bin/env bash
-# agent-new: start a fresh omp agent for one request, in a new tmux pane, in one command.
-#
+
+
 #   agent-new [--box|--host] [--window W | --session S] [--repo R --name N [--base REF]]
 #             [--dry-run] REQUEST
 #
-# REQUEST is a Dispatch issue key (INFRA-897), a brief file (@brief.md or a path to one), or the
-# request as text. A key becomes a first message that tells the agent to read, claim and finish
-# the issue; a file is attached to the first message as omp's @file; text is sent as it is.
-#
-# --box     run the session in an agent box: the pane runs `agentbox new --dir <dir> -- omp …`
-#           (scripts/agentbox's header). The default on a Google VM (scripts/on-google-vm), where every
-#           session runs in a box (sami-devbox, dispatch://INFRA-993); --host is the default
-#           elsewhere and runs `omp` on the host. A brief outside <dir>, ~/src and
-#           /mnt/durable/<user> gives the box its directory as one more --dir.
-# --window  split a pane in this tmux window. Each stream has one window on sami-rocqperf
-#           (dispatch://INFRA-202, "Windows on sami-rocqperf"). A window that does not exist
-#           yet is made, as --session S --name W would make it (S:W; a bare W is in the caller's
-#           tmux session): on sami-devbox the stream windows are made by their first start.
-# --session open the pane as a new window named N in this tmux session, made if absent.
-#           Without --window or --session, a host session splits the caller's window, and a boxed
-#           session, or any session started outside tmux, opens a new window in the caller's
-#           tmux session (outside tmux: session `agents`). The window's name is N: --name, else
-#           the issue key in lower case, else the brief file's name without its extension.
-# --repo    start in a new worktree of ~/src/R at ~/src/R-N on branch N, cut by agent-workspace
-#           (from origin's default branch, or --base). Without --repo the pane starts in the
-#           caller's current directory, as typing `omp` there would.
-#
-# The pane runs through the user's interactive bash, so shims/omp and scripts/agent-session give
-# the session its usual environment (gh-app routing, shims-first PATH, secrets-broker identity),
-# and a box gets its own from scripts/agentbox. The pane exports OMP_CONTEXT=theorem before omp
-# starts: tmux gives a new pane its server's environment, not the caller's, so a host session would
-# otherwise take the machine's omp context file, and oryx's says `personal` (shims/omp, "Where each
-# MCP server and skill loads"). When omp exits, the pane keeps a shell; a box closes with it.
-# Why this exists: a request folded into a running session is done only where it
-# overlaps (dispatch://INFRA-897).
 set -euo pipefail
 
 DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}"
@@ -93,8 +63,6 @@ fi
 
 if ((box)); then
     run=(agentbox new --dir "$dir")
-    # The box sees ~/src, /mnt/durable/<user>, its --dirs and the home allow-list, and nothing
-    # else of the host: a brief anywhere else would be a missing file in the box.
     if [[ -n "$brief" ]]; then
         brief_dir="${brief%/*}"
         case "$brief/" in
@@ -117,8 +85,6 @@ in_tmux=0
 if [[ -z "$window" && -z "$session" ]] && ((in_tmux)) && ! ((box)); then
     window="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}:#{window_index}')"
 fi
-# A --window that does not exist yet is made (see --window). `tmux display-message -t` cannot tell: tmux 3.8 prints
-# an empty line and exits 0 for a session that does not exist (measured on sami-devbox, 2026-11-03).
 if [[ -n "$window" ]]; then
     if [[ "$window" == *:* ]]; then wsession="${window%%:*}" wname="${window#*:}"; else wsession="" wname="$window"; fi
     if [[ -z "$wsession" ]]; then
@@ -164,8 +130,6 @@ if ((${#ws[@]})); then
 fi
 
 if ! pane="$("${open[@]}" 2>/tmp/agent-new.$$.err)"; then
-    # tmux 3.8 says "no space for a new pane" (measured 2026-11-02), which the old pattern here,
-    # 'no space for new pane', never matched, so a full window was never tiled.
     if [[ -n "$window" ]] && grep -qE 'no space for (a )?new pane' /tmp/agent-new.$$.err; then
         tmux select-layout -t "$window" tiled >/dev/null
         pane="$("${open[@]}")"

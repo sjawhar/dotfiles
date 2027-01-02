@@ -1,12 +1,5 @@
 Include ~/.ssh/config.local
 
-# ssh takes the first value it finds for each option, so per-host settings sit
-# above the Host * defaults at the bottom.
-
-# sami-agents, the Trajectory devbox, over AWS Session Manager: it is on the old
-# tailnet, which this laptop has left, so this is the only way in. Needs a live
-# AWS SSO login for the Trajectory account. The host key is the one pinned for
-# its old tailnet name.
 Host devbox-ssm
   HostName i-01d7575cd0d055f0e
   User ubuntu
@@ -15,10 +8,6 @@ Host devbox-ssm
   ProxyCommand aws ssm start-session --region us-west-2 --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
   IPQoS lowdelay throughput
 
-# The same machine for trajectory-route@.service, which runs unattended, so it
-# signs in with its own key file instead of 1Password and never waits on a
-# prompt. trajectory-route.sh makes the key; its public half is in ubuntu's
-# authorized_keys on sami-agents.
 Host trajectory-route
   HostName i-01d7575cd0d055f0e
   User ubuntu
@@ -30,17 +19,6 @@ Host trajectory-route
   ProxyCommand aws ssm start-session --region us-west-2 --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
   IPQoS lowdelay throughput
 
-# Oryx has one SSH hostname: oryx.thecybermonk.com. Cloudflare Access sends it
-# to sshd on oryx's port 22. This host is the way in to oryx; the phone setup
-# (phone/termux-setup) is the backup. The host-key alias is only the label under
-# which known_hosts holds oryx's key. ssh offers the keys turned on in
-# 1Password's SSH agent first, then the YubiKey key file. Touch the YubiKey
-# when it blinks. Naming a key file here also stops ssh trying the default
-# ~/.ssh/id_* files for oryx. If ssh says "Too many authentication failures",
-# turn off in 1Password the keys that are not for oryx. When the Access sign-in
-# has lapsed (it lasts 24 hours), cloudflared opens it with the first xdg-open
-# on its PATH: laptop/oryx-signin/xdg-open prints the URL on the terminal and
-# opens it in Brave, which holds Sami's CyberMonk login.
 Host oryx
   HostName oryx.thecybermonk.com
   User agent
@@ -50,9 +28,6 @@ Host oryx
   HostKeyAlias oryx.tail12ec1c.ts.net
   IPQoS lowdelay throughput
 
-# Oryx over AWS Session Manager. The host-key alias is only the label under
-# which known_hosts holds oryx's key. ssh offers the same keys in the same order
-# as Host oryx.
 Host oryx-ssm
   HostName mi-0c13e59d491bb8ade
   User agent
@@ -62,8 +37,6 @@ Host oryx-ssm
   ProxyCommand aws ssm start-session --profile personal --region us-west-2 --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
   IPQoS lowdelay throughput
 
-# Login keys come from 1Password's SSH agent. oryx and oryx-ssm then offer the
-# YubiKey key file. trajectory-route uses only its own key file.
 Host *
   IdentityAgent ~/.1password/agent.sock
   Compression yes

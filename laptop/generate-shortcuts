@@ -200,8 +200,6 @@ load_live_monitors() {
 
     [[ -z "${connector}" || "${state}" != "enabled" ]] || add_monitor "${connector}" "${model}"
 
-    # EDID serials tell identical monitors apart; only the KDL listing has them.
-    # "Unknown" is cosmic-comp's placeholder for an EDID without a serial.
     output="$(cosmic-randr list --kdl 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')" \
         || error 'failed to list monitor serials with cosmic-randr'
     connector=""
@@ -225,8 +223,6 @@ load_monitors() {
     fi
 }
 
-# True when the connector already holds rows resolved from a fallback list other
-# than this one, i.e. it owns a different chord group's workspaces.
 other_group_rows() {
     local connector="$1"
     local fallback_list="$2"
@@ -234,9 +230,6 @@ other_group_rows() {
     ((${local_counts["${connector}"]:-0} > ${group_counts["${connector}|${fallback_list}"]:-0}))
 }
 
-# True when any connected monitor matches the query (exact connector name, exact
-# EDID serial, or case-insensitive model substring). Presence only, so ambiguity
-# is irrelevant.
 monitor_present() {
     local query="$1"
     local connector
@@ -275,9 +268,6 @@ resolve_monitor() {
     for query in "${queries[@]}"; do
         [[ -n "${query}" ]] || error "${context}: monitor fallback list contains an empty query"
 
-        # 'NAME!ABSENT' matches NAME only while no connected monitor matches ABSENT,
-        # for a screen whose role depends on which other screens share the desk.
-        # 'NAME!A!B' requires every listed monitor to be absent.
         absents=()
         name="${query%%!*}"
         if [[ "${query}" == *'!'* ]]; then
@@ -287,10 +277,6 @@ resolve_monitor() {
             done
         fi
 
-        # A trailing '?' on NAME means "only if this monitor holds no rows from a
-        # different fallback list": a screen that already won another chord group
-        # yields these rows to the next query, while this group's own rows still
-        # stay together.
         unused_only=0
         if [[ "${name}" == *'?' ]]; then
             unused_only=1
@@ -311,10 +297,6 @@ resolve_monitor() {
             return 0
         fi
 
-        # An exact EDID serial picks one physical monitor whatever connector it is
-        # on. The compositor resolves bindings by connector or model, never serial,
-        # so emit the current connector; the shortcut watcher regenerates on every
-        # output change, so a renumbered port re-resolves to the same monitor.
         for connector in "${monitor_connectors[@]}"; do
             [[ "${monitor_serials["${connector}"]:-}" == "${name}" ]] || continue
             if ((unused_only)) && other_group_rows "${connector}" "${fallback_list}"; then

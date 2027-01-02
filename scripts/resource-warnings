@@ -1,15 +1,11 @@
 #!/bin/sh
-# Combined resource warnings for starship prompt.
-# Prints warnings on a single line, or nothing if all clear.
 
 warnings=""
 
-# --- Ephemeral storage (K8s) ---
 if [ -f /tmp/ephemeral-storage-status ]; then
   warnings="disk: $(cat /tmp/ephemeral-storage-status)"
 fi
 
-# --- Memory usage ---
 mem=""
 mem_script="$HOME/.dotfiles/scripts/mem-usage"
 if [ -x "$mem_script" ]; then

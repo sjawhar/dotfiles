@@ -3,7 +3,7 @@
 `gcloud_env(directory)` writes the stand-in into DIRECTORY/bin and returns the settings that put it
 first on PATH, record each call in DIRECTORY/gcloud.calls, name a test topic and publisher, and keep
 the helper's refusal log in DIRECTORY/refusals.log. `published(directory)` reads back each publish:
-its topic, the access token it was given, and its notification. `calls(directory)` reads back the
+its topic, the access token it was given, the file that held the token, and its notification. `calls(directory)` reads back the
 kind of each call: `mint <account>`, `adc` or `publish`. `refusals(directory)` reads back the
 refusal log's lines.
 
@@ -12,6 +12,8 @@ with --impersonate-service-account, `adc-token` without), and `pubsub topics pub
 --message=... --access-token-file=...` with a message id. STUB_GCLOUD_MINT_EXIT,
 STUB_GCLOUD_ADC_EXIT and STUB_GCLOUD_PUBLISH_EXIT make each of those exit with that status instead;
 a failed publish prints a PERMISSION_DENIED line on stderr, as gcloud does.
+STUB_GCLOUD_MINT_DELAY delays only the impersonated mint. STUB_GCLOUD_DENY_ADC_PUBLISH=1
+lets the publisher token post but refuses a publish using the ADC token.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ rec=${STUB_GCLOUD_RECORD:?}
 if [[ ${1-} == auth && ${2-} == application-default && ${3-} == print-access-token ]]; then
   if [[ ${4-} == --impersonate-service-account=* ]]; then
     printf 'mint %s\n' "${4#*=}" >> "$rec"
+    if [[ -n ${STUB_GCLOUD_MINT_DELAY:-} ]]; then sleep "$STUB_GCLOUD_MINT_DELAY"; fi
     [[ ${STUB_GCLOUD_MINT_EXIT:-0} == 0 ]] || { echo "ERROR: (gcloud.auth) stand-in refused the mint" >&2; exit "$STUB_GCLOUD_MINT_EXIT"; }
     echo minted-token
     exit 0
@@ -39,14 +42,18 @@ if [[ ${1-} == auth && ${2-} == application-default && ${3-} == print-access-tok
   exit 0
 fi
 if [[ ${1-} == pubsub && ${2-} == topics && ${3-} == publish ]]; then
-  topic=${4-} message='' token=''
+  topic=${4-} message='' token='' token_file=''
   for arg in "${@:5}"; do
     case $arg in
       --message=*) message=${arg#--message=} ;;
-      --access-token-file=*) token=$(< "${arg#*=}") ;;
+      --access-token-file=*) token_file=${arg#*=}; token=$(< "$token_file") ;;
     esac
   done
-  printf 'publish\t%s\t%s\t%s\n' "$topic" "$token" "$message" >> "$rec"
+  printf 'publish\t%s\t%s\t%s\t%s\n' "$topic" "$token" "$token_file" "$message" >> "$rec"
+  if [[ ${STUB_GCLOUD_DENY_ADC_PUBLISH:-0} == 1 && $token == adc-token ]]; then
+    echo "ERROR: (gcloud.pubsub.topics.publish) IAM_PERMISSION_DENIED: ADC cannot publish" >&2
+    exit 1
+  fi
   if [[ ${STUB_GCLOUD_PUBLISH_EXIT:-0} != 0 ]]; then
     echo "ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: the stand-in refused the publish" >&2
     exit "$STUB_GCLOUD_PUBLISH_EXIT"
@@ -86,12 +93,12 @@ def calls(directory: Path) -> list[str]:
 
 
 def published(directory: Path) -> list[dict]:
-    """Each publish the stand-in got: {"topic", "token", "notification"}."""
+    """Each publish the stand-in got: {"topic", "token", "token_file", "notification"}."""
     out = []
     for line in _lines(directory):
         if line.startswith("publish\t"):
-            _, topic, token, message = line.split("\t", 3)
-            out.append({"topic": topic, "token": token, "notification": json.loads(message)})
+            _, topic, token, token_file, message = line.split("\t", 4)
+            out.append({"topic": topic, "token": token, "token_file": token_file, "notification": json.loads(message)})
     return out
 
 

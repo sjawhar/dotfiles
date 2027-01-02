@@ -1,43 +1,12 @@
 #!/bin/bash
-# git from the Ubuntu Git Maintainers' PPA (ppa:git-core/ppa, "Git stable releases") at one feature
-# release, GIT_LINE. Ubuntu 24.04 ships git 2.43, and theorem-labs/agent-infra's bench tests need
-# 2.45 or later. shims/git reads git's global options, builtin commands and aliases as one release
-# does (its tables name it), and a global option or alias form it does not know takes a call past
-# its checks. So every machine runs GIT_LINE: move it and shims/git's tables together, and run
-# shims/tests/test_shim_global_options.py, which compares the shim with the git installed.
-#
-#   - The PPA's signing key comes from keyserver.ubuntu.com and is kept only when it is one key whose
-#     fingerprint is GIT_PPA_KEY_FINGERPRINT, the PPA's signing_key_fingerprint on Launchpad
-#     (https://api.launchpad.net/1.0/~git-core/+archive/ubuntu/ppa). The source names that keyring
-#     alone (Signed-By).
-#   - A machine whose apt sources name the PPA already (an add-apt-repository entry: a `deb` line, or
-#     a deb822 stanza's URIs) keeps that entry and gets no second one: two entries with different
-#     Signed-By values fail every apt-get update.
-#   - /etc/apt/preferences.d/git-core-ppa.pref gives every binary of source package git at GIT_LINE
-#     priority 990, above Ubuntu's 500 and never a downgrade, and every other version the PPA has -1,
-#     so `apt-get upgrade` takes GIT_LINE's point releases and never moves git past GIT_LINE.
-#   - A git at GIT_LINE stays as it is. An older one, or none, becomes the PPA's GIT_LINE build. A
-#     newer one fails the install and changes nothing: this never downgrades (no --allow-downgrades).
-#     Once the PPA has moved past GIT_LINE it has no GIT_LINE build, and a machine below GIT_LINE
-#     fails until GIT_LINE moves.
-#   - The last line it prints names the git the machine has.
-#
-# Back to Ubuntu's git: sudo rm /etc/apt/preferences.d/git-core-ppa.pref
-# /etc/apt/sources.list.d/git-core-ppa.sources /etc/apt/keyrings/git-core-ppa.asc, sudo apt-get
-# update, then sudo apt-get install --allow-downgrades git=<v> git-man=<v>, where <v> is the noble
-# version `apt-cache policy git` lists.
-#
-# Ubuntu, or a distribution built on it (Pop!_OS), only; a machine without apt-get is skipped. Paths
-# it writes or reads are under INSTALL_ROOT, which is empty unless a test sets it. install.sh sources
-# this file, so its variables other than the two pins are local to functions.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 GIT_LINE=2.56
 GIT_PPA_KEY_FINGERPRINT=F911AB184317630C59970973E363C90F8F1B6217
+GIT_USER_VERSION=2.56.1
 
-# The version of the installed git package, dpkg's; nothing when it is not installed.
 git_installed_version() {
     local state
     state="$(dpkg-query -W -f='${db:Status-Status} ${Version}' git 2>/dev/null || true)"
@@ -46,8 +15,6 @@ git_installed_version() {
     fi
 }
 
-# True when the OpenPGP file $1 holds one primary key and its fingerprint is
-# GIT_PPA_KEY_FINGERPRINT. gpg reads it in a home of its own, so no keyring of the user changes.
 git_ppa_key_is_pinned() {
     local home fingerprints
     home="$(mktemp -d)" || return 1
@@ -62,10 +29,8 @@ git_ppa() {
     local keyring=/etc/apt/keyrings/git-core-ppa.asc
     local sources="$root/etc/apt/sources.list.d/git-core-ppa.sources"
     local preferences="$root/etc/apt/preferences.d/git-core-ppa.pref"
-    # dpkg orders ~ before everything, so 1:2.56~ is below every 2.56 build and 1:2.57~ above them.
     local floor="1:$GIT_LINE~" ceiling="1:${GIT_LINE%%.*}.$((${GIT_LINE#*.} + 1))~"
 
-    # In a subshell, so os-release's variables do not reach install.sh.
     # shellcheck source=/dev/null
     codename="$(. "$root/etc/os-release" &&
         if [[ "$ID" == ubuntu ]]; then
@@ -133,9 +98,6 @@ Pin-Priority: -1"
             echo "git.sh: apt offers git ${candidate:-(none)}, not $GIT_LINE: ppa:git-core/ppa has moved past $GIT_LINE, or apt cannot read it (apt-cache policy git); move GIT_LINE and shims/git's tables together" >&2
             return 1
         fi
-        # No --allow-downgrades: the candidate is newer than the installed git, checked above.
-        # NEEDRESTART_MODE=l: Ubuntu's needrestart, which apt runs after an install, lists the
-        # services that run old libraries and restarts none; git is no library a service loads.
         sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y "git=$candidate" "git-man=$candidate" || return 1
         installed="$(git_installed_version)"
         if [[ "$installed" != "$candidate" ]]; then
@@ -145,9 +107,90 @@ Pin-Priority: -1"
         echo "git.sh: installed git $installed from ppa:git-core/ppa"
     fi
     version="$("$root/usr/bin/git" --version)" || return 1
+    git_unlink_user_build || return 1
     echo "git.sh: $version (package git $installed)"
 }
 
+git_user_data() {
+    printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/dotfiles-git"
+}
+
+git_user_linked_release() {
+    local target release
+    target="$(readlink -- "$DOTFILES_DIR/bin/git" 2>/dev/null)" || return 0
+    [[ "$target" == */dotfiles-git/installs/conda-git/*/bin/git ]] || return 0
+    release="${target%/bin/git}" release="${release##*/}"
+    if [[ "$("$target" --version 2>/dev/null)" == "git version $release" ]]; then
+        printf '%s\n' "$release"
+    fi
+}
+
+git_user() {
+    local data link="$DOTFILES_DIR/bin/git" mise want="" have prefix version=""
+    data="$(git_user_data)"
+    echo "git.sh: sudo -n true failed (sudo would ask for a password, or cannot run), so git $GIT_LINE comes from conda-forge through mise for this user, not from ppa:git-core/ppa"
+    if ! mise="$(command -v mise)"; then
+        echo "git.sh: mise installs conda-forge's git, and there is no mise on PATH (installers/mise.sh installs it); linked nothing" >&2
+        return 1
+    fi
+    have="$(git_user_linked_release)"
+    if [[ "$have" != "$GIT_LINE".* ]] || ! dpkg --compare-versions "$have" ge "$GIT_USER_VERSION"; then
+        have=""
+    fi
+    want="$(cd -- "$DOTFILES_DIR" && MISE_DATA_DIR="$data" "$mise" latest "conda:git@$GIT_LINE")" || want=""
+    if [[ "$want" != "$GIT_LINE".* ]] || ! dpkg --compare-versions "$want" ge "$GIT_USER_VERSION"; then
+        if [[ -z "$have" ]]; then
+            echo "git.sh: mise names \"$want\" as conda-forge's newest git $GIT_LINE, not $GIT_USER_VERSION or a later $GIT_LINE release; linked nothing" >&2
+            return 1
+        fi
+        echo "git.sh: mise names \"$want\" as conda-forge's newest git $GIT_LINE, not $GIT_USER_VERSION or a later $GIT_LINE release; kept the linked git $have" >&2
+    elif [[ -n "$have" ]] && dpkg --compare-versions "$have" ge "$want"; then
+        if [[ "$have" != "$want" ]]; then
+            echo "git.sh: mise names git $want, older than the linked git $have; kept $have"
+        fi
+    else
+        have=""
+    fi
+    if [[ -n "$have" ]]; then
+        echo "git.sh: git version $have (conda-forge's build, linked as $link)"
+        return 0
+    fi
+    if prefix="$(cd -- "$DOTFILES_DIR" && MISE_DATA_DIR="$data" "$mise" where "conda:git@$want" 2>/dev/null)"; then
+        version="$("$prefix/bin/git" --version 2>/dev/null)" || version=""
+    fi
+    if [[ "$version" != "git version $want" ]]; then
+        (cd -- "$DOTFILES_DIR" && MISE_DATA_DIR="$data" "$mise" install --force "conda:git@$want") || return 1
+        prefix="$(cd -- "$DOTFILES_DIR" && MISE_DATA_DIR="$data" "$mise" where "conda:git@$want")" || return 1
+        version="$("$prefix/bin/git" --version)" || return 1
+    fi
+    if [[ "$version" != "git version $want" ]]; then
+        echo "git.sh: $prefix/bin/git says \"$version\", not git version $want; linked nothing" >&2
+        return 1
+    fi
+    mkdir -p -- "${link%/*}"
+    ensure_link "$prefix/bin/git" "$link" || return 1
+    echo "git.sh: $version (conda-forge's build, linked as $link)"
+}
+
+git_unlink_user_build() {
+    local link="$DOTFILES_DIR/bin/git"
+    if [[ -L "$link" && "$(readlink -- "$link")" == */dotfiles-git/installs/conda-git/*/bin/git ]]; then
+        rm -f -- "$link" || return 1
+        echo "git.sh: removed $link, the link to conda-forge's build, so the shell runs the package's git"
+    fi
+}
+
+git_install() {
+    local installed
+    installed="$(git_installed_version)"
+    if { [[ -z "$installed" ]] || dpkg --compare-versions "$installed" lt "1:$GIT_LINE~"; } &&
+        ! sudo -n true 2>/dev/null; then
+        git_user
+    else
+        git_ppa
+    fi
+}
+
 if command -v apt-get &>/dev/null; then
-    git_ppa
+    git_install
 fi

@@ -14,7 +14,7 @@ import test_agentbox_dirs as directory_tests
 class DockerSnapshot(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = directory_tests.AgentboxDirs(methodName="runTest")
-        self.fixture.setUp()
+        self.fixture.setUp(fixture_parent="/var/tmp")
         self.addCleanup(self.fixture.tearDown)
         self.source = self.fixture.home / ".docker"
 

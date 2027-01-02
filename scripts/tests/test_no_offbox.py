@@ -4,9 +4,10 @@
 LANE-C's embargoed BET-357 evidence may not leave sami-rocqperf (session
 01a170c2-69ef-7141-8dc8-1e824a25ad38); on 2026-11-02 the sami-devbox bulk copy shipped part of
 /mnt/durable/sami off the box because no mover could read that rule. A tree may not leave when
-it, a directory above it or a directory below it holds `.no-offbox`, or when a path matches a
-line of ~/.config/no-offbox/patterns. LANE-C's frozen sets are read-only with a complete
-manifest, so no marker can go inside them: they live under a marked parent.
+it, a directory above it or a directory below it holds `.no-offbox` or `.local-only`, or when a
+path matches a line of ~/.config/no-offbox/patterns or ~/.config/local-only/patterns. LANE-C's
+frozen sets are read-only with a complete manifest, so no marker can go inside them: they live
+under a marked parent.
 """
 
 import os
@@ -28,11 +29,6 @@ def stub(directory: Path, name: str, body: str) -> None:
     p.chmod(0o755)
 
 
-# Runs no-offbox with os.scandir wrapped: right after the walk lists PARENT, and before it reaches
-# VICTIM, an entry of PARENT, MODE acts on VICTIM. "remove" deletes it, as another session's
-# `git worktree remove` did, so the walk's own read of it meets a real ENOENT. "eacces" makes the
-# check of its type fail with EACCES, as lstat does on a file system without d_type when PARENT may
-# be listed but not searched.
 RACE = r'''
 import errno, os, runpy, shutil, sys
 script, parent, victim, mode, *args = sys.argv[1:]
@@ -132,7 +128,6 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(self.data / "durable"))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"REFUSED {self.data / 'durable'}: holds marker {m}", r.stdout)
-        # --excludes names the subtree to leave out, and the rest may go.
         ex = self.run_check("--excludes", str(self.data / "durable"))
         self.assertEqual((ex.returncode, ex.stdout), (1, f"{marked}\n"))
         self.assertIn("holds marker", ex.stderr)
@@ -145,7 +140,6 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(deep))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"REFUSED {deep}: marker {m}", r.stdout)
-        # A single file under it too.
         r = self.run_check(str(deep / "result.json"))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"marker {m}", r.stdout)
@@ -180,12 +174,10 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(t))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"pattern 'bet357' (from {self.home}/.config/no-offbox/patterns) matches {self.data}/lanes/BET357-reruns", r.stdout)
-        # A pattern for an absolute path refuses what is under it.
         t = self.tree("tmp/lanec/t51/runs")
         r = self.run_check(str(t))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"pattern '{self.data}/tmp/lanec'", r.stdout)
-        # A glob, and a match below the tree handed over.
         self.tree("big/vmcast-3/out")
         r = self.run_check("--excludes", str(self.data / "big"))
         self.assertEqual((r.returncode, r.stdout), (1, f"{self.data}/big/vmcast-3/out\n"))
@@ -228,12 +220,10 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(replays))
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.assertEqual(self.run_check(str(fixtures[0])).returncode, 0)
-        # The parent holds the allowed subtree and a marked sibling: still refused, for the sibling.
         parent = self.run_check(str(self.data / "review"))
         self.assertEqual(parent.returncode, 1)
         self.assertIn(f"holds marker {sibling / '.no-offbox'}", parent.stdout)
         self.assertNotIn("replays", parent.stdout)
-        # A marker ABOVE the allowed subtree still refuses it.
         self.mark(self.data / "review")
         self.assertEqual(self.run_check(str(replays)).returncode, 1)
 
@@ -265,8 +255,100 @@ class NoOffbox(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"holds marker {later / '.no-offbox'}", r.stdout)
 
+    def test_a_local_only_marker_refuses_as_the_no_offbox_marker_does(self) -> None:
+        """theorem-session's guard reads `.local-only`, so one marker keeps a tree on this machine
+        for both guards. An allow line naming one marker file lifts that file only."""
+        lanec = self.tree("tmp/lanec")
+        m = lanec / ".local-only"
+        m.write_text("", encoding="utf-8")
+        runs = self.tree("tmp/lanec/runs")
+        r = self.run_check(str(runs))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"REFUSED {runs}: marker {m}", r.stdout)
+        ex = self.run_check("--excludes", str(self.data / "tmp"))
+        self.assertEqual((ex.returncode, ex.stdout), (1, f"{lanec}\n"))
+        self.assertIn(f"holds marker {m}", ex.stderr)
+        lst = self.root / "runs.list"
+        lst.write_text("tmp/lanec/runs/result.json\n", encoding="utf-8")
+        r = self.run_check("--root", str(self.data), "--from", str(lst))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"marker {m}", r.stdout)
+        self.allow(str(m))
+        self.assertEqual(self.run_check(str(runs)).returncode, 0)
+        old = self.mark(lanec)
+        r = self.run_check(str(runs))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"REFUSED {runs}: marker {old}", r.stdout)
+
+    def test_the_rules_in_the_local_only_config_directory_apply_too(self) -> None:
+        """theorem-session's guard reads its rules from ~/.config/local-only and moves the old
+        ones there; this guard reads both directories, so a pattern in either refuses."""
+        local_only = self.home / ".config/local-only"
+        local_only.mkdir(parents=True)
+        _ = (local_only / "patterns").write_text("bet357\n", encoding="utf-8")
+        t = self.tree("lanes/BET357-reruns/x")
+        r = self.run_check(str(t))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"pattern 'bet357' (from {local_only}/patterns) matches {self.data}/lanes/BET357-reruns", r.stdout)
+        self.patterns("embargo")
+        r = self.run_check(str(self.tree("embargoed")), str(t))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"(from {self.home}/.config/no-offbox/patterns)", r.stdout)
+        self.assertIn(f"(from {local_only}/patterns)", r.stdout)
+        (local_only / "patterns").chmod(0)
+        if os.geteuid() != 0:
+            r = self.run_check(str(self.tree("fine")))
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(f"cannot read the patterns file {local_only}/patterns", r.stderr)
+
+    def test_an_allow_line_in_the_local_only_config_lifts_no_no_offbox_marker(self) -> None:
+        """Only the allow file the old guard read lifts a `.no-offbox`, read as it read it: a line
+        written for the new marker must not let go what the old guard refused."""
+        local_only = self.home / ".config/local-only"
+        local_only.mkdir(parents=True)
+        top = self.tree("review")
+        old = self.mark(top)
+        fixtures = self.tree("review/replays")
+        new = fixtures / ".local-only"
+        _ = new.write_text("", encoding="utf-8")
+        _ = (local_only / "allow").write_text(f"{top}\n", encoding="utf-8")
+        r = self.run_check(str(fixtures))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"marker {old}", r.stdout)
+        self.assertNotIn(f"marker {new}", r.stdout)
+        _ = (local_only / "allow").write_text(f"{old}\n", encoding="utf-8")
+        self.assertEqual(self.run_check(str(top / "result.json")).returncode, 1)
+        self.allow(str(top))
+        self.assertEqual(self.run_check(str(fixtures)).returncode, 0)
+        self.allow(str(old))
+        r = self.run_check(str(fixtures))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"marker {new}", r.stdout)
+        _ = (local_only / "allow").write_text(f"{new}\n", encoding="utf-8")
+        self.assertEqual(self.run_check(str(fixtures)).returncode, 0)
+        legacy = self.tree("lanes/x")
+        legacy_old = self.mark(legacy)
+        (legacy / ".local-only").mkdir()
+        self.allow(str(legacy / ".local-only"))
+        r = self.run_check(str(legacy / "result.json"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"marker {legacy_old}", r.stdout)
+
+    def test_a_rules_file_that_is_not_utf8_refuses_everything_without_a_traceback(self) -> None:
+        for config_dir in ("no-offbox", "local-only"):
+            for name in ("patterns", "allow"):
+                with self.subTest(f"{config_dir}/{name}"):
+                    f = self.home / ".config" / config_dir / name
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    _ = f.write_bytes(b"bet357\n\xff\xfe\n")
+                    r = self.run_check(str(self.tree("fine")))
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(f"cannot read the {name} file {f}", r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                    f.unlink()
+
     def test_a_tar_list_is_checked_entry_by_entry_without_a_walk(self) -> None:
-        """The bulk copy's form: tar --no-recursion lists of paths relative to the root."""
+        """The list form: tar --no-recursion lists of paths relative to the root."""
         self.patterns("embargo")
         self.tree("sami/ok")
         marked = self.tree("sami/nvme-cold/tmp/lanec/t51/runs")
@@ -299,7 +381,6 @@ class NoOffbox(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
             self.assertFalse(wt69.exists())
             self.assertIn(f"no-offbox: {git}: skipped 1 path gone when read", r.stderr)
-        # The walk goes on past it: a marker in a sibling still refuses the tree.
         m = self.mark(self.tree("repo/.git/worktrees/wt70"))
         self.tree("repo/.git/worktrees/wt69/logs")
         r = self.run_race(git / "worktrees", wt69, "remove", "--", str(git))
@@ -350,7 +431,6 @@ class NoOffbox(unittest.TestCase):
         self.assertNotIn("skipped", r.stderr)
 
 
-    # ── the movers that call it ──────────────────────────────────────────────────────────────
     def stubbed_env(self, *names: str) -> dict[str, str]:
         """PATH with each named tool replaced by one that logs its arguments to CALLS."""
         bin_ = self.root / "bin"
@@ -379,7 +459,6 @@ class NoOffbox(unittest.TestCase):
     def test_backup_shared_state_skips_a_marked_source_and_fails(self) -> None:
         env = self.stubbed_env("gcloud")
         env["TMPDIR"] = str(self.root)
-        # Its sources are fixed paths; run a copy whose paths are this fixture's.
         text = BACKUP.read_text(encoding="utf-8")
         scrum = self.tree("scrum")
         m = self.mark(scrum)

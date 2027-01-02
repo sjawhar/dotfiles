@@ -1,75 +1,7 @@
 #!/usr/bin/env bash
-# dotfiles-publish <commit>: put one of your commits of the ~/.dotfiles jj checkout on origin's
-# main, through a pull request. It fetches, rebases <commit> and its descendants (the working copy
-# among them) onto main@origin, pushes <commit> to the branch dotfiles-publish/<change id>, opens a
-# pull request of that branch into main (or reuses the open one), and squash-merges it pinned to
-# that exact commit. A branch push or a merge that loses a race to another session's publish
-# fetches and tries again.
-#
-# main takes no direct push: every change reaches it as a pull request, so that one that changes a
-# file CODEOWNERS on main gives an owner (every AGENTS.md, CLAUDE.md, SKILL.md and skills/ file)
-# waits for that owner's review. So a commit that changes such a file is not merged: the run opens
-# the pull request, names the files and their owners, and exits 3 with nothing merged. Run it again
-# once the owner has approved, and it merges. GitHub's own refusal to merge (a branch rule) also
-# exits 3, with the pull request left open.
-#
-# A squash merge makes a new commit on main, with <commit>'s tree on main's parent. When main did
-# not move under the pull request, that tree is <commit>'s own, and the run moves <commit>'s
-# descendants onto main's new commit and abandons <commit>: no file on disk changes. When main
-# moved, the squash holds newer files than <commit>, and the run moves the checkout with
-# `dotfiles-sync --here`, which abandons <commit> (main has its change under another commit id)
-# and refuses, leaving every file on disk as it was, a move that would conflict.
-#
-# The checkout is production: every session and user unit reads its files. A rebase that
-# conflicts writes jj's conflict markers into the working copy, and on 2026-11-02 at
-# 11:59:11-11:59:31Z the publish steps run by hand did exactly that to shims/gh, so about 22 gh
-# calls from 7 sessions read a file of markers. So the rebase is tried first on a DUPLICATE of
-# <commit> and its descendants, which no working copy holds:
-#   - <commit> itself conflicts: refused, and nothing moves.
-#   - <commit> is clean but something above it conflicts (the working copy, holding other
-#     sessions' uncommitted edits next to a change main already has): the clean duplicate of
-#     <commit> is pushed, and the originals and the working copy stay where they are, since
-#     moving them would write markers. The first real run met exactly this, on 2026-11-02:
-#     another session's uncommitted line in scripts/AGENTS.md sat beside one main already had.
-#   - <commit>, or a commit above it, is one this session's jj may not rewrite (omp makes every
-#     session's jj treat another session's described commit near a head as immutable): the
-#     duplicate of <commit> alone is pushed, and nothing local moves.
-#   - nothing conflicts: the real commits are rebased, and <commit> is pushed.
-#   - <commit> sits on commits main does not have (another session's, committed and not yet
-#     published): the duplicate of <commit> alone is pushed, and nothing local moves. Pushing
-#     <commit> itself would publish those commits under your push, and rebasing it onto main
-#     would drop them from the working copy, so from the files on disk. On 2026-11-02 at 15:46Z
-#     two such commits sat under an earlyoom-kill-watch commit and went into its push, which
-#     was refused.
-#   - <commit>'s change is divergent (more than one commit holds it): a copy is dropped only when a
-#     copy on main@origin has its tree byte for byte, it has no children, and the working copy is
-#     not built on it; when every copy off main is such a copy, main already has the change and
-#     nothing is pushed. Any other case is refused, abandons nothing and pushes nothing: on
-#     2026-11-03 two `jj commit` runs raced and gave two sessions' different work one change id.
-# A refused or partial run leaves every file on disk as it was, and leaves no duplicate behind:
-# every copy this run makes is abandoned on any exit, the one it merged too (main holds that one as
-# the squash, under another commit id), with --ignore-immutable,
-# since a copy carries its original's description and so its session's trailer. On 2026-11-02 at
-# 19:41-19:42Z three runs of one session copied another session's two commits above its own, were
-# refused the plain abandon of those copies, stopped there, and left 14 commits behind.
-#
-# <commit> is any jj revision naming one commit (a change id, a commit id). Commit only your own
-# paths first (`jj commit <paths>`), then name that commit here. The script follows <commit>'s
-# change id, not its commit id: a rebase gives the change a new commit id, and the old one still
-# names the commit from before it. On 2026-11-02 at 16:19Z a run given a commit id pushed that old
-# commit after its rebase, was refused 3 times, and left a duplicate of the change.
-#
-# A run whose rebase moved the working copy's parent has moved the files on disk, and a move can
-# bring a new mise pin. So the EXIT trap, after it drops this run's copies, compares the parent
-# with the one recorded at the start and, when it changed, runs `dotfiles-sync --tools` in the
-# checkout (`mise install` under the install lock, then the frozen Bun install; see its header).
-# That covers a successful push, a run whose every push try was refused, and a later failure
-# under set -e or die; a step that fails makes a run that would exit 0 exit 1, and a run that
-# already failed keeps its status. A run that moves no file on disk installs nothing.
 set -euo pipefail
 
 TRIES="${DOTFILES_PUBLISH_TRIES:-3}"
-# The exit status of a run whose pull request waits for a review (or for another branch rule).
 WAITS=3
 
 die() { echo "dotfiles-publish: $*" >&2; exit 1; }
@@ -81,14 +13,11 @@ tools="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/dotfiles-sync
 cd "${DOTFILES_DIR:-$HOME/.dotfiles}"
 [[ -d .jj ]] || die "$PWD is not a jj checkout"
 start="$(jj log -r @- --no-graph -T 'commit_id ++ " "')"
-# A divergent change id is no single revision to jj, so it is asked again as change_id(<id>), which
-# names each of its commits; they share the change, which settle_divergence below judges.
 change="$( { jj log -r "$rev" --no-graph -T 'change_id ++ "\n"' 2>/dev/null \
     || jj log -r "change_id($rev)" --no-graph -T 'change_id ++ "\n"' 2>/dev/null; } | sort -u)" \
     || die "no single commit is named $rev"
 [[ "$change" =~ ^[k-z]{32}$ ]] || die "$rev names more than one commit"
 
-# The copies this run made and has not pushed, as full commit ids joined by `|`.
 copies=""
 drop_copies() {
     [[ -n "$copies" ]] || return 0
@@ -97,19 +26,31 @@ drop_copies() {
     copies=""
 }
 on_exit() {
-    local rc=$? end
+    local rc=$? end follow freshness
     drop_copies || true
     if [[ -n "${start:-}" ]]; then
         end="$(jj log -r @- --no-graph -T 'commit_id ++ " "' 2>/dev/null)" || end=""
         if [[ -n "$end" && "$end" != "$start" ]]; then
             "$tools" --tools "$PWD" || { [[ "$rc" -ne 0 ]] || rc=1; }
+        elif [[ -n "$end" && "$rc" == 0 && "$PWD" -ef "$HOME/.dotfiles" ]]; then
+            follow="$PWD/scripts/dotfiles-follow"
+            if [[ -x "$follow" && "$("$follow" --help 2>/dev/null)" == *--catalog-needs-tools* ]]; then
+                if "$follow" --catalog-needs-tools --repo "$PWD"; then
+                    "$tools" --tools "$PWD" || rc=1
+                else
+                    freshness=$?
+                    if [[ "$freshness" != 1 ]]; then
+                        echo 'dotfiles-publish: could not check team catalog freshness; tools not run' >&2
+                        rc=1
+                    fi
+                fi
+            fi
         fi
     fi
     exit "$rc"
 }
 trap on_exit EXIT
 
-# The one visible commit of <commit>'s change now.
 current() {
     local id
     id="$(jj log -r "change_id($change)" --no-graph -T 'commit_id ++ "\n"' 2>/dev/null)" \
@@ -118,13 +59,6 @@ current() {
     echo "$id"
 }
 
-# A change held by more than one commit (two `jj commit` runs that raced, or a copy jj fetched)
-# is settled here, before anything moves. A copy is dropped ONLY when nothing unique is lost: its
-# tree is byte-identical to the tree of a copy already on main@origin, it has no children, and it
-# is not an ancestor of the working copy. When every copy off main is such a copy, they are
-# abandoned and the copy on main is what remains. Any other case is refused and drops nothing:
-# on 2026-11-03 two copies of one change held two sessions' different work, and abandoning either
-# would have lost it.
 settle_divergence() {
     local ids on_main c m tree match why drop="" report="" n=0 keep=0
     ids="$(jj log -r "change_id($change)" --no-graph -T 'commit_id ++ " "' 2>/dev/null)" || return 0
@@ -154,9 +88,6 @@ settle_divergence() {
     echo "dotfiles-publish: change $change of $rev was divergent ($report); dropped the copies main@origin already holds byte for byte" >&2
 }
 
-# hunks: a -U0 patch on stdin, written as one line per hunk (its path, then its - and + lines, no
-# line numbers) and one per mode change, sorted. A binary change prints `binary`, which no hunk on
-# main matches. The same as in scripts/dotfiles-sync.
 hunks() {
     awk '
         function flush() { if (rec != "") print rec; rec = "" }
@@ -168,11 +99,6 @@ hunks() {
         END { flush() }' | LC_ALL=C sort -u
 }
 
-# on_main <commit>: true when main@origin already has <commit>'s change, as when it was published
-# as a copy and the original stayed: applying it to main changes nothing, or a commit on main
-# since the fork point carries the same patch, or every hunk of <commit>, read without context
-# lines or line numbers, is one that a commit on main since the fork point made (a copy whose lines
-# main changed again after the push). scripts/dotfiles-sync decides the same way.
 on_main() {
     local tree own
     tree="$(git merge-tree --write-tree --merge-base="$1^" "$main" "$1" 2>/dev/null)" \
@@ -183,29 +109,18 @@ on_main() {
         && [[ -z "$(LC_ALL=C comm -23 <(printf '%s\n' "$own") <(printf '%s\n' "$main_hunks"))" ]]
 }
 
-# owned <revset>: each commit as `<short id> (<its Omp-Session>)`, space-separated.
 owned() {
     jj log -r "$1" --no-graph \
         -T 'commit_id.short() ++ " (" ++ trailers.filter(|t| t.key() == "Omp-Session").map(|t| t.value()).join(",") ++ ") "' \
         | sed 's/ ()//g; s/ $//'
 }
 
-# The repository origin names, as owner/name for gh; an origin that is not on GitHub (a test's
-# local path) goes to gh as it is.
 slug="$(git remote get-url origin)"
 slug="${slug%.git}"
 slug="${slug#https://github.com/}"
 slug="${slug#git@github.com:}"
-# One branch per change: a run again (after a review, or a refused merge) moves the same branch,
-# so its open pull request follows the change.
 branch="dotfiles-publish/${change:0:12}"
 
-# owned_paths <commit>: each path <commit> changes that CODEOWNERS on main@origin gives an owner,
-# one per line as `<path><TAB><owners>`. The file is read where GitHub reads it (.github/, the
-# root, docs/: the first that exists) and matched with git's own gitignore engine, whose pattern
-# rules CODEOWNERS shares, the last matching line winning. A line with no owner takes its paths
-# back from the owners of lines above it, as on GitHub. The match runs in an empty repository of
-# its own, so no .gitignore or exclude file of this checkout takes part.
 owned_paths() {
     local commit="$1" main_id file text="" scratch n=0 line pattern owners source num pat path
     local -a by_line=()
@@ -226,8 +141,6 @@ owned_paths() {
         if [[ -n "$owners" ]]; then printf '%s\n' "$pattern"; else printf '!%s\n' "$pattern"; fi >> "$scratch/patterns"
         by_line[n]="$owners"
     done <<< "$text"
-    # -z on both sides: `<source> NUL <line> NUL <pattern> NUL <path> NUL` per match, whatever a
-    # path holds. check-ignore exits 1 when nothing matched.
     while IFS= read -r -d '' source && IFS= read -r -d '' num && IFS= read -r -d '' pat && IFS= read -r -d '' path; do
         [[ -n "$source" && "$pat" != '!'* ]] || continue
         printf '%s\t%s\n' "$path" "${by_line[num]}"
@@ -236,9 +149,6 @@ owned_paths() {
     rm -rf "$scratch"
 }
 
-# approved <pull request> <owned paths>: GitHub reads the pull request as approved, or each owned
-# path has, among its owners, a user whose latest review of the pull request approves it. A path
-# owned only by a team counts as approved only through GitHub's own reading.
 approved() {
     local decision approvers path owners o ok
     decision="$(gh pr view "$1" -R "$slug" --json reviewDecision --jq '.reviewDecision // ""')" || return 1
@@ -266,11 +176,8 @@ while :; do
         exit 0
     fi
     push="$commit"
-    # Commits under <commit> that main does not have are someone else's unpublished work.
     below="$(jj log -r "::$commit- ~ ::main@origin" --no-graph -T 'commit_id ++ " "')"
     if [[ -n "$below" || -z "$(jj log -r "main@origin & ::$commit-" --no-graph -T 'commit_id')" ]]; then
-        # Trial first. jj reports "Duplicated <old commit> as <change> <new commit>"; awk reads
-        # all of it, since jj exits 3 when its output pipe closes early.
         olds=() news=() own=""
         while read -r old new; do
             olds+=("$old") news+=("$new")
@@ -297,8 +204,6 @@ while :; do
         [[ -z "$files" ]] || above+=", which would conflict with main@origin in:$files"
         fixed="$(owned "$commit:: & immutable()")"
         [[ -z "$fixed" ]] || above+="${above:+; }commits this session's jj may not move ($fixed)"
-        # Anything named so far, or an unpublished commit below, keeps `dotfiles-sync` from moving
-        # the working copy; commits below whose changes main already has do not.
         blocked="$above"
         if [[ -n "$below" ]]; then
             main="$(jj log -r main@origin --no-graph -T 'commit_id')"
@@ -314,7 +219,6 @@ while :; do
         fi
         if [[ -n "$above" ]]; then
             [[ "$(jj log -r "$own" --no-graph -T 'empty')" != true ]] || die "$rev's change is already on main; nothing to publish"
-            # Only the copy of <commit> goes on; the copies above it go now.
             if [[ "$copies" != "$own" ]]; then
                 jj abandon --quiet --ignore-immutable "($copies) ~ $own"
                 copies="$own"
@@ -336,22 +240,14 @@ while :; do
         fi
     fi
     if [[ "$(jj log -r "$push" --no-graph -T 'empty')" == true ]]; then
-        # main has the change already, under another commit id: an earlier run's squash merge, or
-        # its pull request merged by hand. The rebase left the commit empty, so abandoning it moves
-        # nothing on disk.
         [[ "$push" == "$copies" ]] || jj abandon --quiet "$push"
         echo "dotfiles-publish: main@origin already has $rev's change, under another commit id; nothing to publish"
         exit 0
     fi
     title="$(jj log -r "$push" --no-graph -T 'description.first_line()')"
     body="$(jj log -r "$push" --no-graph -T 'description' | sed '1d' | sed '/./,$!d')"
-    # The branch is a bookmark of this checkout, pushed by jj so that it is tracked on origin: an
-    # untracked remote bookmark (a plain `git push` makes one) would make the commit it names one
-    # that no jj here may rewrite. A run again moves it, whichever way the rebase took the commit.
     if ! err="$(jj bookmark set --quiet --allow-backwards "$branch" -r "$push" 2>&1 \
         && jj git push --remote origin --bookmark "$branch" 2>&1)"; then
-        # A copy that lost the race is made again from the new main. A rebased <commit> stays: the
-        # next try rebases it again.
         drop_copies
         (( attempt < TRIES )) || die "push refused $attempt times; the last answer: $err"
         echo "dotfiles-publish: push refused (another session pushed first?) on $branch; fetching and trying again" >&2
@@ -375,8 +271,6 @@ while :; do
         exit "$WAITS"
     fi
     if ! err="$(gh pr merge "$pr" -R "$slug" --squash --match-head-commit "$push" --subject "$title" --body "$body" 2>&1)"; then
-        # GitHub says why only in prose; its merge state says whether a rule holds the pull request
-        # (BLOCKED), which no try again changes, or main moved under it.
         state="$(gh pr view "$pr" -R "$slug" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null)" || state=""
         if [[ "$state" == BLOCKED ]]; then
             echo "dotfiles-publish: GitHub refused to merge $pr, which a rule of main holds: $err. It stays open; nothing was merged, and main is as it was." >&2
@@ -385,7 +279,6 @@ while :; do
         drop_copies
         (( attempt < TRIES )) || die "merge refused $attempt times; the last answer: $err"
         echo "dotfiles-publish: merge of $pr refused (main moved under it?); fetching and trying again" >&2
-        # GitHub can still be computing the pull request's mergeability against the new main.
         sleep "${DOTFILES_PUBLISH_RETRY_SLEEP:-3}"
         continue
     fi
@@ -394,23 +287,15 @@ while :; do
     { jj bookmark delete --quiet "$branch" && jj git push --remote origin --bookmark "$branch"; } > /dev/null 2>&1 \
         || echo "dotfiles-publish: could not delete the branch $branch on origin; delete it by hand" >&2
     if [[ "$push" == "$copies" ]]; then
-        # The exit drops the copy: main holds it as the squash.
         echo "dotfiles-publish: main is $main_id (pull request $pr, the squash of a copy of $rev). $next"
     elif [[ "$(git rev-parse "$main_id^{tree}")" == "$(git rev-parse "$push^{tree}")" \
         && "$(git rev-parse "$main_id^")" == "$(git rev-parse "$push^")" ]]; then
-        # The squash is <commit>'s tree on <commit>'s parent: moving what is above <commit> onto it
-        # and abandoning <commit>, now empty, changes no file.
         jj rebase --quiet -s "$push" -d main@origin
         push="$(current)"
         [[ "$(jj log -r "$push" --no-graph -T 'empty')" != true ]] || jj abandon --quiet "$push"
         echo "dotfiles-publish: main is $main_id (pull request $pr, the squash of $push)"
     else
-        # Another session's change landed under the pull request, so the squash holds newer files
-        # than <commit>. dotfiles-sync moves the working copy onto main as it does after any such
-        # publish: it abandons <commit>, whose change main has under another commit id, and it
-        # refuses, with every file on disk as it was, when the move would conflict.
         echo "dotfiles-publish: main is $main_id (pull request $pr): main moved under the pull request, so its squash holds newer files than $push; moving the checkout onto it with dotfiles-sync"
-        # dotfiles-sync --here moves ~/.dotfiles alone, so a checkout elsewhere (DOTFILES_DIR) is told.
         if [[ "$PWD" -ef "$HOME/.dotfiles" ]]; then
             "$tools" --here "" \
                 || echo "dotfiles-publish: the publish is done, but dotfiles-sync did not move the checkout (above); run \`dotfiles-sync local\` once that is resolved" >&2

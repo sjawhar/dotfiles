@@ -1,16 +1,5 @@
 name: omp-extensions-test
 
-# A bad gate file stops every feature of omp/extensions/experiments on the dev box, so every change
-# to omp/extensions runs its tests. The push trigger covers a change pushed to main with no pull
-# request, such as the one-line change that turns a gate off. The bash gate's tests load the omp
-# release mise.toml's omp pin builds on (omp/extensions/__tests__/omp-interceptor.ts), so a change
-# to mise.toml runs them too. A file outside omp/extensions that a test reads or runs is listed
-# for the same reason: session-env.test.ts reads omp/config.yml's eval.envPassthrough, .bashrc and
-# scripts/agent-session; the session-env drivers run scripts/gh-agent-config; attention-queue and
-# running-script-guard run scripts/tmux-attention and scripts/running-script-guard-restore;
-# compaction-reminder and skill-gate read the sdd, opening-a-pr and using-jj skills; session-env
-# reads the broker client's variable list from the @sjawhar/pi-envoy release omp/plugins/package.json
-# pins, which the job fetches.
 on:
   push:
     branches: [main]
@@ -21,11 +10,8 @@ on:
       - ".bashrc"
       - "scripts/agent-session"
       - "scripts/tmux-attention"
-      - "scripts/running-script-guard-restore"
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
-      - "plugins/sjawhar/skills/opening-a-pr/SKILL.md"
-      - "plugins/sjawhar/skills/using-jj/SKILL.md"
       - "omp/plugins/package.json"
       - ".github/workflows/omp-extensions-test.yml"
   pull_request:
@@ -36,11 +22,8 @@ on:
       - ".bashrc"
       - "scripts/agent-session"
       - "scripts/tmux-attention"
-      - "scripts/running-script-guard-restore"
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
-      - "plugins/sjawhar/skills/opening-a-pr/SKILL.md"
-      - "plugins/sjawhar/skills/using-jj/SKILL.md"
       - "omp/plugins/package.json"
       - ".github/workflows/omp-extensions-test.yml"
 
@@ -54,11 +37,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
-          # The version mise.toml pins for the dev box.
           bun-version: "1.4.5"
       - name: Fetch the pinned broker client
-        # Only the one release session-env.test.ts reads, at the path `bun install` in omp/plugins
-        # would put it; the job installs no other plugin.
         run: |
           set -o pipefail
           version="$(jq -er '.dependencies["@sjawhar/pi-envoy"]' omp/plugins/package.json)"

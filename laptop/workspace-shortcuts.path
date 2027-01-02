@@ -1,12 +1,3 @@
-# Watches cosmic-comp's persisted output state and the workspace map, and runs
-# workspace-shortcuts.service (desk layout, then workspace shortcuts) whenever
-# either changes. cosmic-comp rewrites outputs.ron on every output change
-# (connect, disconnect, rotate, scale, position), so docking changes and conf
-# edits both re-resolve automatically — no manual `generate-shortcuts --apply`.
-#
-# Companion symlink:
-#   ~/.config/systemd/user/workspace-shortcuts.path -> this file
-
 [Unit]
 Description=Watch cosmic-comp output state to regenerate workspace shortcuts
 After=graphical-session.target

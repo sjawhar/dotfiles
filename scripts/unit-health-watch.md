@@ -15,6 +15,9 @@ unit-health-watch --report --json
 unit-health-watch --dry-run --print-alert           # decide and print; post nothing, write no state
 ```
 
+The JSON report includes `user_scope.status` and `user_scope.error`, even when a failed read
+prevents the watch from listing any user units.
+
 ## The incident it is built from
 
 From 2026-11-01 16:00Z to 2026-11-02 13:49Z, systemd killed runs of
@@ -36,9 +39,12 @@ envoy-role-holder-watch.service         30s  60min   118     0   115     2    1 
 running. By systemd's timestamps of the kill, the hour holds 116 killed runs and 2 that failed on
 their exit code.)
 
-On 2026-12-20 a condition on `agent-clean.service` skipped its runs for 19 hours without an alert,
-even after the hold was ready to be removed. The system timer still fired, and skipped jobs
-produced no start or failure for the old checks to count.
+On 2026-12-20 a condition on a root cleanup service, since removed, skipped its runs for 19 hours
+without an alert, even after the hold was ready to be removed. The system timer still fired, and
+skipped jobs produced no start or failure for the old checks to count.
+
+On 2026-12-21 at 13:21Z, empty user-manager reads made the watch report three enabled user
+timers missing and clear an unrelated open service incident. The reads had failed under load.
 
 ## What one run does
 
@@ -51,7 +57,10 @@ produced no start or failure for the old checks to count.
    `OnActiveSec`, `OnBootSec` or `OnStartupSec` fires once; it is listed and not judged.
 3. **The counts come from systemd's own records about the unit**, never from what the unit prints.
    User-manager records have `USER_UNIT=`; expected system timers use the system journal's
-   `UNIT=` records. Runs are grouped by invocation id; a skipped job can retain an older id:
+   `UNIT=` records. Failed or malformed journal reads make that scope UNKNOWN and preserve its
+   incidents and run-time cache. An empty read is accepted when no service start or failed condition
+   is known in the window, and no timer fired except while its service was already active before
+   the window. Runs are grouped by invocation id; a skipped job can retain an older id:
 
    | Count | journal record |
    | --- | --- |
@@ -91,7 +100,8 @@ Each is judged on its own, opens and clears on its own, and is said once.
   runs of the last two days is longer, that is the limit. For a oneshot the limit is never past
   `TimeoutStartSec` + `TimeoutStopSec`, even below the floor: by then systemd itself should have
   ended the run. The p99 is at most the longest completed run, so the raise never passes twice
-  the longest. A run that never ends holds the unit, so its timer cannot start the next one.
+  the longest. An `active (exited)` service has no running main process and is not judged stuck. A run
+  that never ends holds the unit, so its timer cannot start the next one.
 
   Why the p99: replayed over this box's user journal (2026-11-01 10:50Z to 11-03 03:46Z, 41 h),
   the floor opened this 13 times, and every one of those runs ended by itself: transcript-import
@@ -124,8 +134,10 @@ invisible to all of them.
 The expected list, `devbox/expected-timers.txt` (`--expected`), holds timers this box must have:
 one name per line, a `#` owner comment, and optional `owner=`, `max_run=`, `scope=system`, and `skip_ok=yes`
 fields. The default scope is user; `scope=system` reads the system manager and system journal
-with `sudo -n`. A failed privileged read is **UNKNOWN**, not healthy. Four conditions come from
-the list, each said once and cleared on its own:
+with `sudo -n`. A failed or empty user-manager read, or a `show` response missing a requested
+unit or a required judgment field, makes user timer readings **UNKNOWN**; it opens and clears
+no user incidents. A failed system read similarly freezes system incidents without preventing
+user findings. Four conditions come from the list, each said once and cleared on its own:
 
 - **EXPECTED TIMER MISSING**: the appropriate manager has no such timer (`LoadState=not-found`), or
   it is masked. Nothing starts its service and nothing else would ever say so.
@@ -152,9 +164,7 @@ completions only inside the allowed window. A `--report --at` replay uses the jo
 that time, but the timer's enabled state and service state are current, not reconstructed.
 
 `installers/expected-timers.sh` links and `enable --now`s user timers in the list; it skips
-system-scope lines and says so. `installers/agent-clean-timer.sh` installs and arms
-`agent-clean.timer`. The expected-timers installer's `--check` reports what is unarmed and changes
-nothing.
+system-scope lines and says so. Its `--check` reports what is unarmed and changes nothing.
 
 ## Units with their own failure handler
 
@@ -182,9 +192,11 @@ All of one run's news is one message of at most 600 characters:
   <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
   manager has no such timer (not-found); nothing starts its service, and nothing will say so.
   Full report: <path>`;
-- or, when the run only clears, one line: `UNIT HEALTH CLEARED on <host>: <name> <CONDITION>
-  cleared after <time>; ...`;
 - and last, always, `Full report: <path>`.
+
+A run that only clears posts nothing: fleet-alert cannot reply in the thread of the alert it
+clears, and a clear posted alone in #fleet-alerts reads as a new alert there. Its
+`-clear.txt` report below keeps it.
 
 The report, `reports/<UTC YYYYmmddTHHMMSSZ>-open.txt` or `-clear.txt` beside the state file
 (kept 7 days, pruned by each run), holds what the message used to: for each new condition the
@@ -196,7 +208,8 @@ advice; then the clears, and the `--report` table of every timer.
 
 A condition that still holds is no new fact and is not said again; a new unit or a new condition
 of a unit already open is. A unit whose timer is gone (removed, or a transient timer stopped) has
-its conditions closed with that said.
+its conditions closed with that said. An older expected-timer incident without a recorded scope
+uses its timer's current list scope, or user scope if the timer is no longer listed.
 
 An earlier version was replayed every 5 min over the user journal (2026-11-01 10:50Z to
 11-03 03:46Z, 41 h; timers' run starts, ends and stops rebuilt from it, a stopped timer taken
@@ -224,8 +237,7 @@ posted: it says each fact once by itself. A gone session's has
 
 The route is fleet-alert's own default, so a machine needs nothing installed for it;
 `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the service's environment override it.
-fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`; its at most three `gcloud`
-calls have 20 s each, so one post has at most 70 s here.
+fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`. One post has up to 120 s.
 
 **Every notice of a run is delivered by 150 s after the run starts**, 30 s inside the unit's 180 s
 `TimeoutStartSec`: a run that systemd kills there writes no state, so its next pass would post the
@@ -239,7 +251,7 @@ it needs, so the next pass says it: <message>`.
 A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
 run's message is kept in the state file with its key (`pending_alerts`), since its news is already
 recorded, and the next pass tries it before its own message, oldest first, inside its own 150 s.
-A clear is a run's message like any other.
+A run that only clears has no message, so nothing waits for it.
 
 The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
 NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
@@ -275,8 +287,8 @@ session held, and then to that lead's own session, which had ended (dispatch://I
 - **Repeated condition skips on a timer marked `skip_ok=yes`.** Those skips count as expected
   outcomes even if the underlying condition later becomes a problem.
 - **System timers not in the expected list.** Only user timers are discovered automatically.
-- **System state without passwordless sudo.** A failed system read is UNKNOWN; the watch cannot
-  determine whether that timer is healthy until access is restored.
+- **A manager or journal that cannot be read.** The affected scope is UNKNOWN until its reads
+  work again. System reads need passwordless sudo.
 - **The journal's horizon.** If old records have expired, the watch cannot establish an older
   completion; a timer can be reported as having no recent completion when its journal is incomplete.
 

@@ -132,15 +132,11 @@ class Harness(unittest.TestCase):
         (self.upstream / "omp" / "plugins" / "bun.lock").write_text(LOCK_V1)
         self.commit_upstream("initial")
         self.sh("git", "clone", "-q", str(self.origin), str(self.repo))
-        # The copy step 2 makes: this machine's secrets.env differs from its commit.
         (self.repo / "secrets.env").write_text("COMMITTED=1\nWORKING_COPY=1\n")
-        # Gitignored step-2 files and the separate .secrets repository are not git's business.
         (self.repo / "omp").mkdir(exist_ok=True)
         (self.repo / "omp" / "models.local.yml").write_text("providers: {}\n")
         (self.repo / ".secrets").mkdir()
         (self.repo / ".secrets" / "secrets.local.env").write_text("X=1\n")
-        # The cases' shared state file is ~/.dotfiles's file, DEFAULT_STATE: a run of another
-        # checkout on it records nothing there (the one rule, B, in dotfiles-follow's docstring).
         self.default_state_patch = unittest.mock.patch.object(FOLLOW, "DEFAULT_STATE", self.state)
         self.default_state_patch.start()
 
@@ -258,7 +254,6 @@ class Harness(unittest.TestCase):
         self.assertIn("It changed nothing in the checkout", messages[0])
         self.assertNotEqual(self.state_data()["last_outcome"], "ok")
         self.assertNotIn("install", self.fake_log.read_text() if self.fake_log.exists() else "")
-        # Reported once: the next run, ten minutes later, reports nothing and still changes nothing.
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.snapshot(), before)
         return messages
@@ -293,9 +288,6 @@ class InstallTools(Harness):
         self.assertEqual(records, [f"install held {data}"])
 
     def test_mise_install_gets_the_default_data_directory_when_none_is_set(self) -> None:
-        # Under the timer MISE_DATA_DIR is unset. mise's own default data directory is not
-        # ~/.mise, so follow must hand mise the directory its lock is in, or the install lands
-        # where no launch reads it.
         self.assertNotIn("MISE_DATA_DIR", os.environ)
         fakebin = Path(self.tmp.name) / "bin"
         (fakebin / "mise").write_text('#!/bin/sh\necho "$* data=${MISE_DATA_DIR-unset}" >> "$FAKE_LOG"\n')
@@ -400,14 +392,11 @@ class InstallTools(Harness):
         )
 
 
-# scripts/omp-link-rules as a stand-in: it records the checkout it runs for (DOTFILES_DIR, which
-# run_step sets to the checkout) and exits FAKE_LINK_RC.
 RECORDING_LINKER = """#!/bin/sh
 echo "link $DOTFILES_DIR" >> "$FAKE_LOG"
 [ "${FAKE_LINK_RC:-0}" = 0 ] || echo "omp-link-rules: ~/.omp/agent/rules/new-rule.md is a file that differs" >&2
 exit "${FAKE_LINK_RC:-0}"
 """
-# What install_tools logs in ~/.dotfiles once mise, Bun, the marketplace pins and the pin check all passed.
 TOOLS_PASSED = "tools: mise install, frozen Bun install, marketplace pins and sami-devbox-check --pins passed"
 
 
@@ -437,9 +426,6 @@ class RuleLinks(Harness):
         return [line.removeprefix("link ") for line in lines if line.startswith("link ")]
 
     def test_only_home_dotfiles_links_the_omp_rules(self) -> None:
-        # Review 19 (main's code): install_tools ran scripts/omp-link-rules for any --repo. A run of
-        # another clone now logs that it links nothing and goes on to mise, Bun and the rest as
-        # before; a run of ~/.dotfiles links.
         other = self.other_checkout()
         with self.subTest(checkout="another clone"):
             lines = self.logged_run(1_000_000.0, repo=other, provision=other / "devbox/sami-devbox-provision")
@@ -458,13 +444,6 @@ class RuleLinks(Harness):
             self.assertIn(TOOLS_PASSED, lines)
 
     def test_another_checkout_leaves_an_open_tools_condition_open(self) -> None:
-        # ~/.dotfiles' failed rule link opens TOOLS NOT INSTALLED. A run of another clone on
-        # ~/.dotfiles' state file links no rules and records nothing, so its pass, with mise and Bun
-        # passing, leaves the condition open: the rules are still not linked. Nor does that pass
-        # stop ~/.dotfiles retrying: the next ~/.dotfiles run, whose link passes, runs its tools
-        # step (the linker once) and clears the condition, the control. One row's clone is at
-        # ~/.dotfiles' HEAD, where a pass recorded by the clone (tools_ok_head) would make that run
-        # skip its tools step; the other row's clone is at a HEAD of its own.
         def at_home_head() -> Path:
             clone = Path(self.tmp.name) / "clone"
             self.sh("git", "clone", "-q", str(self.origin), str(clone))
@@ -474,8 +453,6 @@ class RuleLinks(Harness):
         for k, (at, make, same_head) in enumerate(rows):
             with self.subTest(other_checkout_at=at):
                 now = 1_000_000.0 + 1800 * k
-                # Each row starts as setUp leaves it: no state file, so no tools pass recorded and
-                # nothing open.
                 self.state.unlink(missing_ok=True)
                 os.environ["FAKE_LINK_RC"] = "1"
                 opened = self.run_follow(now=now)
@@ -489,7 +466,6 @@ class RuleLinks(Harness):
                 self.assertIn(f"rules: {other} is not ~/.dotfiles; omp rules not linked", lines)
                 self.assertIn(tools_passed_in(other), lines)
                 self.assertEqual(self.state_data()["incidents"].get("tools"), incident)
-                # The control.
                 os.environ["FAKE_LINK_RC"] = "0"
                 before = len(self.links())
                 cleared = self.run_follow(now=now + 1200)
@@ -503,7 +479,6 @@ class Follows(Harness):
     def test_secret_files_come_from_the_provision_script(self) -> None:
         kept, note = FOLLOW.kept_paths(self.repo, self.repo / "devbox/sami-devbox-provision")
         self.assertEqual(note, "")
-        # secrets.env is the one SECRET_FILES path git tracks; .secrets/ and omp/*.local.yml are ignored.
         self.assertEqual(kept, {"secrets.env"})
         entries = FOLLOW.secret_files(self.repo / "devbox/sami-devbox-provision")
         self.assertIn(".dotfiles/secrets.env", entries)
@@ -522,14 +497,10 @@ class Follows(Harness):
         data = self.state_data()
         self.assertEqual(data["last_outcome"], "ok")
         self.assertEqual(data["tools_ok_head"], new)
-        # Up to date: no fast-forward, no second mise install.
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.fake_log.read_text().split("\n").count("install"), 1)
 
     def test_a_hooks_incident_an_older_version_wrote_is_dropped(self) -> None:
-        # An older version of dotfiles-follow wrote a `hooks` incident, a kind nothing judges now:
-        # kept, it stayed open for ever and the outcome was never ok. The run is main(), started as
-        # the unit starts it.
         self.state.write_text(json.dumps({"incidents": {"hooks": {"opened_at": 1.0, "why": "open"}}}))
         with (
             unittest.mock.patch.object(sys, "argv", ["dotfiles-follow", "--state", str(self.state)]),
@@ -546,9 +517,7 @@ class Refuses(Harness):
         (self.repo / "scripts/tool").write_text("edited here\n")
         messages = self.assert_refused("uncommitted change", "UNCOMMITTED CHANGES", " M scripts/tool")
         self.assertIn("Kept on purpose and not judged: secrets.env", messages[0])
-        # Not reported again while it holds, even two hours later.
         self.assertEqual(self.run_follow(now=1_000_000.0 + 7200), [])
-        # The owner puts the file back: the next run fast-forwards and reports that it cleared.
         (self.repo / "scripts/tool").write_text("v1\n")
         cleared = self.run_follow(now=1_000_000.0 + 8400)
         self.assertEqual(len(cleared), 1)
@@ -601,7 +570,6 @@ class Refuses(Harness):
     def test_main_changes_the_kept_file(self) -> None:
         self.commit_upstream("rotate a key", **{"secrets.env": "COMMITTED=2\n"})
         self.assert_refused("merge touching secrets.env", "MAIN CHANGES A KEPT FILE", "changes secrets.env")
-        # And git agrees: its own fast-forward refuses the same merge.
         merged = subprocess.run(
             ["git", "-C", str(self.repo), "merge", "--ff-only", "--dry-run", "origin/main"],
             capture_output=True, text=True, check=False,
@@ -617,7 +585,6 @@ class Refuses(Harness):
         after = self.snapshot()
         self.show("mise install failure", messages, before, after)
         self.assertEqual(self.head(), new, "the fast-forward itself succeeded")
-        # The fast-forward changed mise.toml alone; the secrets copy is kept.
         changed = {name for name in before["files"].keys() | after["files"].keys() if before["files"].get(name) != after["files"].get(name)}
         self.assertEqual(changed, {"mise.toml"})
         self.assertEqual(len(messages), 1)
@@ -628,7 +595,6 @@ class Refuses(Harness):
         self.assertIn("`mise install`", messages[0])
         self.assertIn("HTTP 403", messages[0])
         self.assertEqual(self.state_data()["last_outcome"], "tools")
-        # The next run tries again without saying it again; once mise passes, it clears.
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.fake_log.read_text().split("\n").count("install"), 2)
         os.environ["FAKE_MISE_RC"] = "0"
@@ -655,7 +621,6 @@ class Refuses(Harness):
         self.assertIn("CANNOT FETCH origin/main", messages[0])
 
 
-# A state with a timestamp and an open incident: what an interrupted write must not lose.
 STATE_PRIOR = {"last_run": 990_000.0, "incidents": {"tools": {"why": "open", "opened_at": 1.0}}}
 
 
@@ -754,10 +719,6 @@ class DefaultStateFile(Harness):
         return {path.name: path.read_bytes() for path in sorted(directory.glob("*.json"))} if directory.is_dir() else {}
 
     def test_another_checkout_leaves_the_home_dotfiles_state_file_byte_identical(self) -> None:
-        # ~/.dotfiles opens UNCOMMITTED CHANGES on the default. Git mode judges that condition in
-        # every checkout, so a run of another, clean clone on the same file cleared it and wrote its
-        # own head there. Now that run, named by --repo or by DOTFILES_DIR, leaves the default
-        # file's bytes as they were and writes a file of its own beside it.
         self.commit_upstream("change a tool", scripts__tool="v2\n")
         (self.repo / "scripts/tool").write_text("edited here\n")
         self.main_on_the_default(now=1_000_000.0)
@@ -777,9 +738,6 @@ class DefaultStateFile(Harness):
                 self.assertEqual((data["head"], data["last_run"]), (other_head, now))
 
     def test_home_dotfiles_writes_the_default_state_file_and_no_other(self) -> None:
-        # The control of the case above: ~/.dotfiles, followed by default, as --repo ~/.dotfiles or
-        # as $HOME/../<home's name>/.dotfiles (a spelling pathlib keeps, where it collapses /./),
-        # writes DEFAULT_STATE (and its lock), and no other file.
         spelled = f"{self.home}/../{self.home.name}/.dotfiles"
         self.assertNotEqual(Path(spelled), self.repo)
         for index, argv in enumerate(((), ("--repo", str(self.repo)), ("--repo", spelled))):
@@ -791,9 +749,6 @@ class DefaultStateFile(Harness):
                 self.assertEqual((data["head"], data["last_run"]), (self.head(), 1_000_000.0 + 600 * index))
 
     def test_each_other_checkout_keeps_one_state_file_of_its_own(self) -> None:
-        # One checkout, run twice and then by another spelling of its path, uses one file; a second
-        # clone at the same HEAD uses another, and the first keeps its bytes. ~/.dotfiles's file is
-        # never written.
         other = self.other_checkout()
         second = Path(self.tmp.name) / "other-2"
         self.sh("git", "clone", "-q", str(Path(self.tmp.name) / "other-origin.git"), str(second))
@@ -823,11 +778,6 @@ class DefaultStateFile(Harness):
         self.assertFalse(self.default.exists(), "a run of another checkout wrote ~/.dotfiles's state file")
 
     def test_a_checkout_path_that_is_not_utf8_keeps_a_state_file_of_its_own(self) -> None:
-        # Review 20: default_state hashed str(path).encode(), which raises UnicodeEncodeError for a
-        # path that is not UTF-8, so main() stopped before the run. The key is the sha256 of the
-        # path's bytes, as the command in dotfiles-follow.md makes it; the UTF-8 row is the control.
-        # Each row runs main() in a child whose stdout refuses what is not UTF-8, as a unit's
-        # journal can under a UTF-8 locale.
         driver = (
             "import sys; from pathlib import Path; from scripts.tests.test_dotfiles_follow import FOLLOW;"
             " FOLLOW.DEFAULT_STATE = Path(sys.argv.pop(1)); raise SystemExit(FOLLOW.main())"
@@ -867,7 +817,6 @@ class TargetBytes(Harness):
         )
 
     def commit_upstream(self, message: str, **files: str) -> str:
-        # File names with dots: package_json -> package.json, bun_lock -> bun.lock.
         renamed = {
             name.replace("package_json", "package.json").replace("bun_lock", "bun.lock"): body
             for name, body in files.items()
@@ -891,10 +840,8 @@ class TargetBytes(Harness):
         self.assertIn("omp/plugins/bun.lock, omp/plugins/package.json held the bytes of", notes[0])
         self.assertEqual((plugins / "package.json").read_text(), PLUGINS_V2)
         self.assertEqual((plugins / "bun.lock").read_text(), LOCK_V2)
-        # Only the kept secrets copy is still modified.
         self.assertEqual(self.sh("git", "status", "--porcelain", cwd=self.repo), "M secrets.env")
         self.assertEqual(self.state_data()["last_outcome"], "ok")
-        # And the plugins main pins are installed, frozen, in omp/plugins.
         self.assertIn("bun install --frozen-lockfile in omp/plugins", self.fake_log.read_text())
 
     def test_an_edit_that_differs_from_main_still_refuses(self) -> None:
@@ -930,8 +877,6 @@ class TargetBytes(Harness):
         self.assertIn("lockfile is frozen", messages[0])
 
 
-# A small knives registry. The render rewrites the oh-my-pi table's workspaces line to this
-# machine's path and copies every other line as it is, the hawk table's workspaces included.
 OMP_WORKSPACES = 'workspaces = "~/.worktrees/oh-my-pi"'
 REGISTRY_V1 = f"""[repos.hawk]
 upstream = "https://example.com/hawk"
@@ -943,7 +888,6 @@ release_branch = "sami"
 {OMP_WORKSPACES}
 """
 REGISTRY_V2 = REGISTRY_V1.replace('release_branch = "sami"', 'release_branch = "sami-2"')
-# The machine's copy of the registry and the render's record of what it depends on, under a HOME.
 REGISTRY_COPY = Path(".config/knives/repos.toml")
 REGISTRY_RECORD = Path(".config/knives/repos.toml.source-sha256")
 
@@ -1014,7 +958,6 @@ class RegistryCopy:
         sha256 of the bytes it wrote, which a later render checks the copy against, and the real
         path of the file it rendered, where `knives register` tells a person to paste an entry."""
         home = home or self.home
-        # SOURCE holds the line the render rewrites, and the oracle rewrote it.
         self.assertIn(OMP_WORKSPACES + "\n", source)
         self.assertNotIn(OMP_WORKSPACES, self.rendered(source, home))
         self.assertEqual((home / REGISTRY_COPY).read_text(), self.rendered(source, home))
@@ -1067,7 +1010,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         sha = hashlib.sha256(REGISTRY_V2.encode()).hexdigest()
         wrote = f"registry: knives-registry-render: wrote ~/.config/knives/repos.toml from knives/repos.toml (sha256 {sha[:12]})"
         self.assertIn(wrote, lines)
-        # The fast-forward comes first, then the render, then the tools step.
         fast_forward = next(i for i, line in enumerate(lines) if line.startswith("fast-forwarded "))
         tools = next(i for i, line in enumerate(lines) if line.startswith("tools: "))
         self.assertLess(fast_forward, lines.index(wrote))
@@ -1089,9 +1031,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertTrue(rendered[0].endswith("; wrote nothing"), rendered[0])
 
     def test_a_copy_rendered_without_the_big_disk_is_rendered_again_once_it_is_there(self) -> None:
-        # The render depends on the workspaces path it writes as well as on knives/repos.toml: a
-        # copy rendered while the big disk's directory was absent is written again once it is
-        # there, with the file unchanged, and the run after that writes nothing.
         self.nvme_root = Path(self.tmp.name) / "nvme"
         os.environ["KNIVES_REGISTRY_NVME_ROOT"] = str(self.nvme_root)
         self.first_render()
@@ -1116,9 +1055,6 @@ class KnivesRegistry(RegistryCopy, Harness):
 
     @unittest.skipIf(os.geteuid() == 0, "root can write a directory whatever its mode")
     def test_a_big_disk_directory_this_user_cannot_write_is_not_used(self) -> None:
-        # An agent box mounts the big disk's directory owned by root: a workspaces path there could
-        # not be made, and every `knives start` would fail. The render keeps ~/.worktrees/oh-my-pi
-        # until the directory can be written, then renders the big disk's path once.
         self.nvme_root = Path(self.tmp.name) / "nvme"
         os.environ["KNIVES_REGISTRY_NVME_ROOT"] = str(self.nvme_root)
         locked = self.nvme_root / self.home.name
@@ -1129,17 +1065,12 @@ class KnivesRegistry(RegistryCopy, Harness):
             self.assert_copy_renders(REGISTRY_V1)
             self.assertIn(f'workspaces = "{self.home}/.worktrees/oh-my-pi"\n', self.copy.read_text())
         finally:
-            # The scratch tree is removed after the case, which a directory it cannot write stops.
             locked.chmod(0o755)
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assert_copy_renders(REGISTRY_V1)
         self.assertIn(f'workspaces = "{locked}/omp-worktrees/branches"\n', self.copy.read_text())
 
     def test_a_pull_that_changes_only_the_render_script_renders_again(self) -> None:
-        # The render depends on its own rule, scripts/knives-registry-render, as well: a pull that
-        # changes that script by one comment line, with knives/repos.toml and the workspaces path
-        # as they were, renders again, and the run after that writes nothing. The render's bytes
-        # are the copy's bytes, so only the record is written.
         self.first_render()
         before = (self.identity(self.copy), self.identity(self.render_record))
         script = self.upstream / "scripts/knives-registry-render"
@@ -1178,8 +1109,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertEqual((self.copy.read_text(), self.identity(self.copy)), edited)
 
     def test_a_pull_that_changes_the_registry_refuses_to_replace_a_hand_edited_copy(self) -> None:
-        # The render that dropped [repos.pulumi] on 2026-12-19: a hand edit of the copy is kept,
-        # and the run says where the entry belongs instead of deleting it.
         self.first_render()
         edited = self.rendered(REGISTRY_V1) + "# a hand edit\n"
         self.copy.write_text(edited)
@@ -1192,13 +1121,10 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertIn("KNIVES REGISTRY NOT WRITTEN", messages[0])
         self.assertIn("exited 3", messages[0])
         self.assertIn("edited by hand", messages[0])
-        # The run's message indents each line the render printed by four spaces.
         self.assertIn("\n    +# a hand edit\n", messages[0])
         self.assertIn("~/.config/knives/repos.toml keeps what it held.", messages[0])
 
     def test_the_first_run_of_this_code_at_head_renders_once_and_skips_the_tools_step(self) -> None:
-        # The timer run that pulled this change was the old dotfiles-follow: the checkout is at
-        # HEAD, its tools passed there, and the copy holds what install.sh wrote, with no record.
         self.tools_passed()
         self.copy.parent.mkdir(parents=True)
         self.copy.write_text("# what install.sh wrote from an older knives/repos.toml\n")
@@ -1234,13 +1160,11 @@ class KnivesRegistry(RegistryCopy, Harness):
             "KNIVES REGISTRY NOT WRITTEN: `scripts/knives-registry-render --if-changed` in ~/.dotfiles exited 1:",
             messages[0],
         )
-        # mktemp quotes the template as the locale does ('...' or ‘...’): only the words are checked.
         failure = next((line for line in messages[0].splitlines() if "mktemp: failed to create file via template" in line), "")
         self.assertIn(f"{self.copy}.XXXXXX", failure)
         self.assertTrue(failure.endswith(": Permission denied"), failure)
         self.assertIn("~/.config/knives/repos.toml keeps what it held. The next run tries again.", messages[0])
         self.assertNotIn("TOOLS NOT INSTALLED", messages[0])
-        # Nothing was written, and the footer says so.
         self.assertIn(f"It fast-forwarded the checkout to {new[:12]} and changed nothing else:", messages[0])
         self.assertEqual(self.state_data()["last_outcome"], "registry")
         cleared = self.run_follow(now=1_001_200.0)
@@ -1252,7 +1176,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertEqual(self.installs(), 2)
 
     def test_a_copy_that_is_a_directory_is_a_condition_and_nothing_goes_inside_it(self) -> None:
-        # A directory at the copy's path is refused (mv -T), not given the render as a file inside it.
         self.copy.mkdir(parents=True)
         (self.copy / "kept.txt").write_text("a person's file\n")
         messages = self.run_follow()
@@ -1265,7 +1188,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertFalse(self.render_record.exists())
 
     def test_a_copy_that_links_to_a_directory_is_replaced_by_the_render(self) -> None:
-        # The link itself is replaced by a plain file, and the directory it named is left as it was.
         elsewhere = self.home / "elsewhere"
         elsewhere.mkdir()
         self.copy.parent.mkdir(parents=True)
@@ -1276,7 +1198,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_the_footer_names_the_write_in_a_fast_forward_run(self) -> None:
-        # The render writes the copy and the tools step fails in the same run: the one message says both.
         self.first_render()
         new = self.pull_registry_v2()
         os.environ["FAKE_MISE_RC"] = "1"
@@ -1291,7 +1212,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         )
 
     def test_the_footer_names_the_write_in_a_run_that_does_not_move(self) -> None:
-        # The first run of this code renders, and its tools step fails in the same run.
         os.environ["FAKE_MISE_RC"] = "1"
         messages = self.run_follow()
         self.assert_copy_renders(REGISTRY_V1)
@@ -1316,11 +1236,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         return [call.args[0] for call in logged.call_args_list]
 
     def test_a_checkout_that_is_not_home_dotfiles_writes_no_copy(self) -> None:
-        # The copy is the machine's knives configuration, so only ~/.dotfiles writes it: git mode
-        # follows any --repo, and DOTFILES_DIR names the default one. A run in another clone at its
-        # main writes no copy when there is none yet, leaves the one ~/.dotfiles wrote as it was,
-        # named by --repo or by DOTFILES_DIR, and writes none in a HOME with no ~/.dotfiles. Each
-        # run logs why.
         other = self.other_checkout()
         skipped = f"registry: {other} is not ~/.dotfiles; knives registry copy not written"
         provision = other / "devbox/sami-devbox-provision"
@@ -1328,7 +1243,6 @@ class KnivesRegistry(RegistryCopy, Harness):
             lines = self.logged_run(1_000_000.0, repo=other, provision=provision)
             self.assertFalse(self.copy.exists(), lines)
             self.assertIn(skipped, lines)
-        # ~/.dotfiles writes the copy, over any copy a failed row above left.
         self.assertEqual(self.run_follow(now=1_000_300.0), [])
         self.assert_copy_renders(REGISTRY_V1)
         written = (self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record))
@@ -1350,11 +1264,6 @@ class KnivesRegistry(RegistryCopy, Harness):
             self.assertIn(skipped, lines)
 
     def test_home_dotfiles_writes_a_stale_copy_by_any_spelling_of_its_path(self) -> None:
-        # The control of the case above: ~/.dotfiles writes the copy, followed by default (no --repo
-        # and no DOTFILES_DIR), as --repo ~/.dotfiles, $HOME/../<home's name>/.dotfiles (which
-        # pathlib keeps, where it collapses /./) or $HOME//.dotfiles/, and, with ~/.dotfiles a
-        # symlink, by its real path or as ~/.dotfiles. A copy that holds the render's bytes already
-        # gets the record alone, so each row first gives the copy other bytes and removes the record.
         self.first_render()
         sha = hashlib.sha256(REGISTRY_V1.encode()).hexdigest()
         wrote = f"registry: knives-registry-render: wrote ~/.config/knives/repos.toml from knives/repos.toml (sha256 {sha[:12]})"
@@ -1382,13 +1291,6 @@ class KnivesRegistry(RegistryCopy, Harness):
 
     @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
     def test_another_checkout_leaves_an_open_registry_condition_open(self) -> None:
-        # Review 19: a run of another clone on the state ~/.dotfiles uses cleared KNIVES REGISTRY NOT
-        # WRITTEN and said no action was needed, though it rendered nothing. That state file is
-        # ~/.dotfiles's (Harness), so the run records nothing there (rule B). ~/.dotfiles opens the
-        # condition with a read-only ~/.config/knives, which is writable again before the other
-        # clone's run. Two things keep the condition open there: rule B leaves the file unchanged,
-        # and the other clone's registry step never renders, so it does not judge the condition.
-        # The control: the next ~/.dotfiles run clears it.
         self.first_render()
         self.pull_registry_v2()
         knives = self.copy.parent
@@ -1404,7 +1306,6 @@ class KnivesRegistry(RegistryCopy, Harness):
         )
         incident = self.state_data()["incidents"]["registry"]
         held = (self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record))
-        # ~/.dotfiles holds REGISTRY_V2 now, so the other clone's own commit goes back to REGISTRY_V1.
         other = self.other_checkout(**{"knives/repos.toml": REGISTRY_V1})
         with self.subTest(run="another checkout"):
             lines = self.logged_run(1_001_200.0, repo=other, provision=other / "devbox/sami-devbox-provision")
@@ -1419,11 +1320,6 @@ class KnivesRegistry(RegistryCopy, Harness):
             self.assert_copy_renders(REGISTRY_V2)
 
     def test_a_home_dotfiles_symlinked_out_of_home_keeps_secrets_env_moves_and_renders(self) -> None:
-        # SECRET_FILES names .dotfiles/secrets.env relative to HOME. With ~/.dotfiles a symlink to a
-        # directory outside HOME, kept_paths took the checkout's resolved path, ../real-dotfiles/,
-        # as the prefix, kept nothing, and every run refused the step-2 secrets.env as UNCOMMITTED
-        # CHANGES. Now the run keeps it, fast-forwards and renders, whether it names the checkout
-        # ~/.dotfiles or by its real path. The plain ~/.dotfiles row is the control: as before.
         registries = iter((REGISTRY_V2, REGISTRY_V1, REGISTRY_V2))
 
         def moves_and_renders(repo: Path, now: float) -> None:
@@ -1449,10 +1345,6 @@ class KnivesRegistry(RegistryCopy, Harness):
             moves_and_renders(real, 1_001_200.0)
 
 
-# shims/omp as a stand-in for the one-rule table: it records each call with the checkout it runs in,
-# lists one registration, verification-skills of the team catalog's repository (Oh My Pi's text), so
-# the team catalog step fetches that catalog and moves nothing, and an upgrade sets the installed
-# record to the version the lock asks for.
 RECORDING_OMP = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -1461,6 +1353,19 @@ with open(os.environ["FAKE_LOG"], "a") as log:
     log.write("omp " + " ".join(sys.argv[1:]) + " in " + str(repo) + "\\n")
 if sys.argv[1:] == ["plugin", "marketplace", "list"]:
     sys.stdout.write("Configured Marketplaces:\\n\\n  verification-skills  theorem-labs/verification-skills\\n")
+if sys.argv[1:] == ["plugin", "marketplace", "update", "verification-skills"]:
+    cached = repo / "omp/plugins/cache/marketplaces/verification-skills"
+    plugin = cached / "dev-infra"
+    manifest = plugin / ".claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({"name": "dev-infra", "version": "2.0.0"}))
+    skill = plugin / "skills/example/SKILL.md"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    skill.write_text("Synthetic dev-infra skill\\n")
+    (cached / "marketplace.json").write_text(json.dumps({
+        "name": "verification-skills",
+        "plugins": [{"name": "dev-infra", "source": "./dev-infra", "version": "2.0.0"}],
+    }))
 if sys.argv[1:3] == ["plugin", "upgrade"]:
     plugins = repo / "omp/plugins"
     want = json.loads((plugins / "omp-plugins.lock.json").read_text())["plugins"][sys.argv[3].rpartition("@")[0]]
@@ -1468,8 +1373,6 @@ if sys.argv[1:3] == ["plugin", "upgrade"]:
     installed["plugins"][sys.argv[3]][0]["version"] = want["version"]
     (plugins / "installed_plugins.json").write_text(json.dumps(installed))
 """
-# One registered marketplace plugin whose lock entry is above its installed record: the tools step
-# of a run that upgrades marketplace plugins calls shims/omp for it.
 MATRIX_LOCK = json.dumps({"plugins": {"dev-infra": {"version": "2.0.0"}}}) + "\n"
 MATRIX_INSTALLED = json.dumps({"plugins": {"dev-infra@verification-skills": [{"version": "1.0.0"}]}})
 
@@ -1489,7 +1392,7 @@ class OneRule(RegistryCopy, Harness):
     The other checkout is a clone at ~/.dotfiles' HEAD, so ~/.dotfiles's pass is a pass at its HEAD.
     Each row has a DEFAULT_STATE of its own and starts with the plugin below its lock entry."""
 
-    maxDiff = None  # a failure names each cell that differs
+    maxDiff = None
 
     HOME = {
         "A: registry copy written": True,
@@ -1539,7 +1442,7 @@ class OneRule(RegistryCopy, Harness):
             "knives/repos.toml": REGISTRY_V1,
             "scripts/omp-link-rules": RECORDING_LINKER,
             "omp/plugins/omp-plugins.lock.json": MATRIX_LOCK,
-            ".gitignore": ignored + "omp/plugins/installed_plugins.json\n",
+            ".gitignore": ignored + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n",
         })
         self.sh("git", "pull", "-q", "--ff-only", cwd=self.repo)
         self.other = Path(self.tmp.name) / "other"
@@ -1592,7 +1495,6 @@ class OneRule(RegistryCopy, Harness):
             """One run of the row's checkout; returns its time."""
             stray(repo, dirty)
             os.environ["FAKE_MISE_RC"] = mise
-            # No copy before the run, so any render writes one.
             self.copy.unlink(missing_ok=True)
             self.render_record.unlink(missing_ok=True)
             logged = len(self.fake_lines())
@@ -1626,23 +1528,17 @@ class OneRule(RegistryCopy, Harness):
 
         with unittest.mock.patch.object(FOLLOW, "DEFAULT_STATE", home_file):
             used = home_file if named else FOLLOW.default_state(repo)
-            # A failing tools step on a fresh state file, then a dirty checkout, then a failing tools
-            # step again: what opens, and what clears.
             checkout_run(mise="1")
             checkout_run(dirty=True)
             checkout_run(mise="1")
             if repo != self.repo and named:
-                # ~/.dotfiles opens both conditions on its file: its first run fails its tools step,
-                # the next is dirty.
                 home_run(mise="1")
                 home_run(dirty=True)
                 self.assertEqual(sorted(recorded(home_file)["incidents"]), ["dirty", "tools"])
-            # A passing tools step, and two more runs at that HEAD.
             passed = checkout_run()
             data = recorded(used)
             checkout_run()
             checkout_run()
-            # ~/.dotfiles passes at that HEAD on its file, then two more runs of the row's checkout.
             home_cleared = set()
             if recorded(home_file).get("tools_ok_head") != self.head():
                 for report in home_run():
@@ -1664,9 +1560,6 @@ class OneRule(RegistryCopy, Harness):
         }
 
     def test_the_one_rule(self) -> None:
-        # Review 20's first measured case is a cell here. On its own default state file another
-        # checkout's failing tools run opened TOOLS NOT INSTALLED and no run cleared it (B: cleared,
-        # tools_ok_head recorded). ~/.dotfiles's rows are the controls of every cell.
         for k, (checkout, state_file, want) in enumerate(self.TABLE):
             with self.subTest(checkout=checkout, state_file=state_file):
                 got = self.row(k, checkout, state_file)
@@ -1677,11 +1570,6 @@ class OneRule(RegistryCopy, Harness):
 
     @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
     def test_another_checkout_on_a_shared_state_file_leaves_the_registry_condition_open(self) -> None:
-        # Review 21: on a --state file that is not DEFAULT_STATE, which another checkout's run owns
-        # (rule B), that run cleared the KNIVES REGISTRY NOT WRITTEN ~/.dotfiles opened there, though
-        # it never renders. KNIVES REGISTRY NOT WRITTEN is judged only by a run that renders, which
-        # a run of another checkout never is, so that run leaves it open; the control, a ~/.dotfiles
-        # run that renders, clears it.
         shared = Path(self.tmp.name) / "shared" / "state.json"
         self.assertNotEqual(shared.resolve(), FOLLOW.DEFAULT_STATE.resolve())
         headline = FOLLOW.HEADLINE["registry"]
@@ -1700,7 +1588,6 @@ class OneRule(RegistryCopy, Harness):
         with self.subTest(run="another checkout, on the shared file"):
             reports, lines = self.main_run(self.other, shared, 1_000_600.0)
             data = json.loads(shared.read_text())
-            # The run owns the file (rule B): it recorded its run there, and cleared nothing.
             self.assertEqual(data["last_run"], 1_000_600.0)
             self.assertIn(f"registry: {self.other} is not ~/.dotfiles; knives registry copy not written", lines)
             self.assertEqual(reports, [])
@@ -1719,9 +1606,6 @@ class SendsNothing(Harness):
     condition, started as each unit starts it, makes no request to an Envoy listener, and its report
     is in its own output, which journald keeps."""
 
-    # Each command line a unit runs, with the routes the removed alert code took from it: the
-    # dev box's unit with a BOX_HEALTH_OWNER drop-in, and oryx's drop-in as its user manager loaded
-    # it, which passes --no-hook-sweep until oryx reloads it.
     UNITS = (
         ("devbox/dotfiles-follow.service", [], {"BOX_HEALTH_OWNER": "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"}),
         ("oryx's loaded drop-in", ["--no-hook-sweep"], {}),
@@ -1756,7 +1640,6 @@ class SendsNothing(Harness):
         for unit, argv, routes in self.UNITS:
             with self.subTest(unit=unit):
                 requests.clear()
-                # A fresh state for each, so the condition opens in each run.
                 state = self.state.with_name(f"state-{len(argv)}.json")
                 env = {
                     **os.environ,
@@ -1772,7 +1655,6 @@ class SendsNothing(Harness):
                 output = run.stdout + run.stderr
                 print(f"\n===== {unit}: the run's output, as journald keeps it:\n{output}", file=sys.stderr)
                 self.assertEqual(run.returncode, 0, output)
-                # The condition opened, so the removed code would have sent here.
                 self.assertIn("dirty", json.loads(state.read_text())["incidents"])
                 self.assertEqual(requests, [], "dotfiles-follow sent a request to Envoy")
                 self.assertIn("DOTFILES NOT FOLLOWING MAIN", run.stdout)

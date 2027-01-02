@@ -88,7 +88,6 @@ class GoEnvInstaller(unittest.TestCase):
             self.skipTest("no Go toolchain on PATH")
         self.nvme.mkdir()
         self.scratch.mkdir()
-        # What omp's Python eval kernel passes on (runtime.ts's allow-list): no GOCACHE, no GOMODCACHE.
         kernel_env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "TMPDIR": str(self.root),
                       "GOTOOLCHAIN": "local"}
 
@@ -97,7 +96,6 @@ class GoEnvInstaller(unittest.TestCase):
                                env=kernel_env, cwd=self.root, check=True, timeout=60)
             return r.stdout.split()
 
-        # Without the file such a command uses Go's defaults, which nothing caps.
         self.assertEqual(caches(), [str(self.home / ".cache" / "go-build"), str(self.home / "go" / "pkg" / "mod")])
         self.install()
         self.assertEqual(caches(), [f"{self.scratch}/gocache", f"{self.nvme}/gomodcache"])

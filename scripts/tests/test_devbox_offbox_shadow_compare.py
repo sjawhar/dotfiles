@@ -68,7 +68,7 @@ def test_a_pass_with_no_partner_is_reported_not_dropped(tmp_path: Path) -> None:
     done = run(tmp_path, [record(1_000_000), record(1_000_300)], [record(1_000_000)])
     assert "UNPAIRED A" in done.stdout
     assert "1 pass(es) compared" in done.stdout
-    assert done.returncode == 0  # unpaired is not a disagreement; --min-passes is the gate
+    assert done.returncode == 0
     strict = run(tmp_path, [record(1_000_000), record(1_000_300)], [record(1_000_000)],
                  "--min-passes", "2")
     assert strict.returncode == 1

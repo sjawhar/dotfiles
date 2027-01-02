@@ -17,17 +17,13 @@ GENERATOR = REPO / "scripts" / "gcloud-global-flags"
 SHIM = REPO / "shims" / "gcloud"
 FIXTURE = REPO / "shims" / "tests" / "gcloud_global_flags_589.json"
 
-# Logs its own name and argv, so the test can see every command a run started.
 RECORDER = """#!/bin/sh
 printf '%s\\n' "${0##*/} $*" >> "$RECORD_LOG"
 """
-# python3 on PATH: logged, then the real interpreter, which the preamble needs.
 PYTHON_RECORDER = """#!/bin/sh
 printf '%s\\n' "python3 $*" >> "$RECORD_LOG"
 exec /usr/bin/python3 "$@"
 """
-# The stub SDK's bundled interpreter: it ignores the extraction script it is
-# handed and prints the parser table the test chose.
 STUB_SDK_PYTHON = """#!/bin/sh
 exec /bin/cat "${0%/*}/flags.json"
 """
@@ -97,7 +93,6 @@ class GcloudGlobalFlags(unittest.TestCase):
                 self.assertNotIn("gcloud", commands)
                 self.assertEqual(set(commands) - {"python3"}, set())
                 if launcher in (["/bin/bash"], ["/bin/sh"], ["/usr/bin/dash"]):
-                    # The preamble's exec, with the file and every argument intact.
                     self.assertEqual(
                         self.recorded(),
                         [f"python3 {GENERATOR} --sdk-root {self.sdk}"],
@@ -121,9 +116,9 @@ class GcloudGlobalFlags(unittest.TestCase):
 
     def test_check_names_each_drift_in_the_stub_parser(self):
         flags = fixture_nargs()
-        flags["--authority-selector"] = 0  # a value flag turned boolean
-        flags["--new-global"] = None  # a flag a later SDK added
-        del flags["--trace-token"]  # a flag a later SDK dropped
+        flags["--authority-selector"] = 0
+        flags["--new-global"] = None
+        del flags["--trace-token"]
         self.set_parser(flags)
         result = self.run_generator([], "--check")
         self.assertEqual(result.returncode, 1, result.stdout)

@@ -1,15 +1,4 @@
 #!/bin/bash
-# The browser for ssh oryx's Cloudflare Access sign-in. Host oryx in
-# laptop/ssh-config puts this directory first on cloudflared's PATH, and
-# cloudflared opens the sign-in URL with the first xdg-open it finds.
-#
-# It prints the URL on the terminal: Host * sets ControlPersist, and with it ssh
-# sends cloudflared's own output, which also holds the URL, to /dev/null. It
-# opens the URL in Brave, which holds Sami's CyberMonk login; the default
-# browser does not. The URL works only in the browser that opens it first, so a
-# copy taken from another browser's address bar fails. Brave keeps its profiles
-# under the account's home, so it starts with that home even when the caller
-# set HOME elsewhere: with another HOME it opens an empty profile instead.
 set -euo pipefail
 
 url="${1:?usage: xdg-open URL}"

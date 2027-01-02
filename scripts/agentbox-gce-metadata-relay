@@ -118,7 +118,6 @@ class Identity:
         return None if wanted == self.vm_account() else wanted
 
     def vm_account(self) -> str | None:
-        # The VM's account changes only while the VM is stopped, which stops this process too.
         if self._vm_account is None:
             try:
                 self._vm_account = upstream_get(ACCOUNTS + "default/email").strip()
@@ -172,14 +171,10 @@ class Identity:
                               .replace(token, "<token>").replace(own, "<token>")) from None
             log(f"minted {method} for {target}, expires {time.strftime('%FT%TZ', time.gmtime(until))}")
             self._tokens[key] = (token, until)
-            # From a clock read now, not before the two network calls: a slow mint must not
-            # lengthen the lifetime a client is told.
             return token, int(until - time.time())
 
 
 def _refusal(method: str, target: str, error: urllib.error.HTTPError, own: str) -> str:
-    # IAM errors can echo the request, including an audience URL with credentials. Only the
-    # fixed status vocabulary is safe to copy to an HTTP body or the journal.
     reason = ""
     try:
         status = json.loads(error.read()).get("error", {}).get("status")
@@ -226,7 +221,6 @@ class Relay(BaseHTTPRequestHandler):
 
     def serve(self, target: str, rest: str, query: dict[str, list[str]]) -> tuple[int, str, str]:
         """(status, content type, body) for a service-account path, answered as `target`."""
-        # The real server also takes the legacy header X-Google-Metadata-Request: True.
         if self.headers.get("Metadata-Flavor") != "Google" and self.headers.get("X-Google-Metadata-Request", "").lower() != "true":
             return 403, TEXT, "Missing Metadata-Flavor: Google"
         info = {"aliases": ["default"], "email": target, "scopes": SCOPES}
@@ -298,7 +292,7 @@ class Relay(BaseHTTPRequestHandler):
 
     do_GET = do_POST = do_PUT = do_HEAD = relay
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - http.server's name
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
 
 

@@ -56,8 +56,10 @@ class RegistryAuth(unittest.TestCase):
             body = "    # Artifact Registry:" + self.source.split("    # Artifact Registry:", 1)[1]
             body = body.split("    moved_gcloud_config_check", 1)[0]
         else:
+            end = '    got="$(timeout 200 omp '
             tools = self.source.split("tools_check() {", 1)[1]
-            body = tools.split("    knives_check\n", 1)[1].split("    # agent.db", 1)[0]
+            self.assertIn(end, tools)
+            body = tools.split("    knives_check\n", 1)[1].split(end, 1)[0]
         result = subprocess.run(
             ["bash"], input=self.prefix + '\nout=""; got=""\n' + body + '\nprintf "fails=%s\\n" "$fails"\n',
             capture_output=True, text=True, timeout=30,

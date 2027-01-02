@@ -1,38 +1,4 @@
 #!/bin/bash
-# Arm every user timer in devbox/expected-timers.txt: link its units, then `enable --now`. Disarm every
-# timer whose unit file this repository has removed, and remove every service link left leading to
-# a unit file this repository has removed.
-#
-# A linked .service is not an armed timer. This installer asks systemd to enable and start
-# each user timer in the list. It is idempotent: enabling an enabled timer and starting a running
-# one change nothing. A timer someone disabled and stopped stays stopped, and the run names
-# it and counts it as left alone; take its line out of the list to retire it. Each timer it could
-# not arm is named on a line of its own ("expected-timers: could not arm <name>: ..."), with the
-# systemctl command that failed, its exit status and its stderr, before the run's count line.
-#
-# A timer this repository retired by deleting its unit files is still armed on a box that linked
-# it: its link in ~/.config/systemd/user points at ~/.dotfiles/omp/<name>.timer or
-# ~/.dotfiles/devbox/<name>.timer, which is gone. Each such timer is stopped, and its links and its
-# service's are removed (disarm_user_timer), so an update that deletes a timer turns it off on the
-# box. Its service follows the rule below: .wants links first, and none while the service runs.
-#
-# A service linked with no timer (a box watch's installer linked its .service, and `enable` a link
-# in a .wants directory) is left the same way when its unit file goes. Each such link, top-level or
-# in a .wants directory, that leads to ~/.dotfiles/omp/<name>.service or
-# ~/.dotfiles/devbox/<name>.service, which is gone, is removed and named. A link to a unit outside
-# ~/.dotfiles is not this repository's and stays. A service still running keeps its links and the
-# run fails, naming it: stopping it is a person's call.
-#
-# The root timer is listed for the watch; its own installer, run last, installs and arms it.
-#
-# Standalone installer, not sourced by install.sh. Run it on the host (never inside an
-# agentbox, which has its own ~/.config/systemd that the host manager never reads) after a
-# reset, after adding a name to the list, or whenever you want to be sure. scripts/dotfiles-sync
-# runs it after every update of a dev box's ~/.dotfiles.
-#
-#   installers/expected-timers.sh            arm listed user timers, disarm every retired one,
-#                                            remove every retired service link
-#   installers/expected-timers.sh --check    say what is wrong, change nothing
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -50,20 +16,12 @@ if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]];
     exit 1
 fi
 
-# A unit file an update changed in place takes effect only once the manager reads it again, and a
-# timer already enabled and running is counted below without being touched, so reload first: a
-# timer whose schedule changed, or a service whose command did, then runs as its file now says.
 if [[ "$check" == no ]]; then
     systemctl --user daemon-reload
 fi
 
 armed=0 already=0 left=0 failed=0 retired=0 services=0
 
-# Arm the timer NAME (BASE without .timer) by the command after them: its stdout passes through and
-# its stderr is kept. On success its stderr passes through too. On failure the timer is named on a
-# line of its own with what the command said on stderr (each line without its "BASE: " prefix,
-# joined with "; "): arm_user_timer and systemctl_reporting say which systemctl step failed, its exit
-# status and its stderr. Returns the command's exit status.
 arm() {
     local name="$1" base="$2" err status=0 said="" line
     shift 2
@@ -79,8 +37,6 @@ arm() {
     return "$status"
 }
 
-# The retired timers first: a link that leads, however it is written (relative, or through another
-# name of ~/.dotfiles), to a unit file ~/.dotfiles no longer has.
 for link in "$HOME/.config/systemd/user"/*.timer; do
     [[ -L "$link" && ! -e "$link" ]] || continue
     name="${link##*/}"
@@ -103,8 +59,6 @@ for link in "$HOME/.config/systemd/user"/*.timer; do
     done
 done
 
-# Then the retired service links the timers above did not take with them. The .wants links go first:
-# one that leads through the top-level link resolves to the unit file only while that link stands.
 for link in "$HOME/.config/systemd/user"/*.wants/*.service "$HOME/.config/systemd/user"/*.service; do
     [[ -L "$link" && ! -e "$link" ]] || continue
     name="${link##*/}"
@@ -121,8 +75,6 @@ for link in "$HOME/.config/systemd/user"/*.wants/*.service "$HOME/.config/system
             failed=$((failed + 1))
             continue
         fi
-        # An answer that is none of systemd's states (the manager unreachable, say) keeps the link,
-        # so a later run still finds it and tries again.
         state="$(systemctl --user is-active "$name" 2>/dev/null)" || true
         if [[ "$state" != inactive && "$state" != failed ]]; then
             echo "$name: is ${state:-unknown}, but ~/.dotfiles/$candidate no longer has its unit; $link stays until it is stopped" >&2
@@ -142,7 +94,6 @@ if ((services)); then
 fi
 
 while read -r line; do
-    # System timers are installed separately, not in the user manager.
     name="${line%%#*}"
     name="${name%% *}"
     name="${name// /}"
@@ -155,8 +106,6 @@ while read -r line; do
     [[ "$name" == *.timer ]] || name="$name.timer"
     base="${name%.timer}"
 
-    # Where its unit files live, if this repository has them. A timer whose units are only in
-    # ~/.config/systemd/user (a lane's own) is enabled where it stands.
     dir=""
     for candidate in omp devbox; do
         [[ -f "$HOME/.dotfiles/$candidate/$name" ]] && dir="$candidate" && break
@@ -177,7 +126,6 @@ while read -r line; do
         continue
     fi
     if [[ -n "$dir" ]]; then
-        # Links both units and proves systemd scheduled the timer.
         if arm "$name" "$base" arm_user_timer "$dir" "$base"; then
             armed=$((armed + 1))
         else
@@ -198,15 +146,6 @@ while read -r line; do
         failed=$((failed + 1))
     fi
 done < "$list"
-
-root_timer="$(dirname "${BASH_SOURCE[0]}")/agent-clean-timer.sh"
-if [[ -f "$root_timer" ]]; then
-    if [[ "$check" == yes ]]; then
-        bash "$root_timer" --check || failed=$((failed + 1))
-    else
-        bash "$root_timer" || failed=$((failed + 1))
-    fi
-fi
 
 echo "expected-timers: $already already armed, $armed armed now, $left left alone, $failed could not be armed, $retired retired timers disarmed, $services retired service links removed"
 [[ "$failed" -eq 0 ]]

@@ -35,7 +35,6 @@ class HostToken(unittest.TestCase):
         stubs, real = self.tmp / "stubs", self.tmp / "real"
         stubs.mkdir()
         real.mkdir()
-        # Prints an App token, or the personal fallback token for owner `upstream`.
         executable(stubs / "gh-app-token",
                    f'echo "gh-app-token $* life=$GH_APP_TOKEN_MIN_LIFETIME" >> "{self.calls}"\n'
                    'if [[ "$3" == upstream ]]; then echo ghp_PERSONAL; else echo "ghs_APP_$3"; fi')
@@ -119,19 +118,18 @@ class HostToken(unittest.TestCase):
         self.gh("auth", "status")
         self.assertEqual(self.recorded(), ["real gh auth status token=none"])
 
-    # INFRA-1538, and its review: a command over SSH with no terminal in its session is an
-    # agent's, and a host profile is NOT an exception to that. The host token below is for a
-    # person's own shell and for the machine's own units; an agent's call takes the agent route,
-    # with every agent safeguard (test_gh_ssh_agent_context.py), and mints no owner-wide host token here.
     def test_a_call_over_ssh_takes_the_agent_route_and_mints_no_host_token(self):
+        """An agent's gh has only a placeholder login, so with KNIVES_GH_BYPASS (this class's knives-free route) the
+        agent route refuses the call before gh runs: the refusal is that route's, and no host token is minted."""
         self.machine_config()
         result = run_without_tty(["gh", "api", "repos/theorem-labs/x"],
                                  env={**self.env, "SSH_CONNECTION": SSH_CONNECTION,
                                       "DOTFILES_DIR": str(SHIMS.parent)},
                                  cwd=self.tmp, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse([c for c in self.recorded() if c.startswith("gh-app-token")], self.recorded())
-        self.assertEqual(self.recorded()[-1], "real gh api repos/theorem-labs/x token=none")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("gh shim: REFUSED: `gh api …`", result.stderr)
+        self.assertIn("KNIVES_GH_BYPASS is set", result.stderr)
+        self.assertEqual(self.recorded(), [])
 
     def test_a_persons_ssh_session_still_gets_the_host_token(self):
         self.machine_config()
@@ -141,9 +139,6 @@ class HostToken(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.recorded()[-1], "real gh api repos/theorem-labs/x token=ghs_APP_theorem-labs")
 
-    # dispatch://INFRA-4089, on this machine's own shape: Sami's pane of a tmux server that never
-    # carried SSH_TTY holds SSH_CONNECTION and no SSH_TTY, and his `gh auth status` there said
-    # "non-interactive SSH, so an agent's call". The pane's terminal makes every call in it his.
     def test_gh_auth_status_in_a_persons_pane_with_no_ssh_tty_is_the_persons(self):
         self.machine_config()
         result = run_with_tty(["gh", "auth", "status"], env={**self.env, "SSH_CONNECTION": SSH_CONNECTION},

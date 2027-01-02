@@ -29,7 +29,7 @@ import requests
 LOCATION = "global"
 MODEL = "gemini-3.1-flash-tts-preview"
 SAMPLE_RATE = 24000
-CHUNK_CHARS = 1600  # keep each call well under the 16k audio-token output cap
+CHUNK_CHARS = 1600
 STYLE = ("Read the following as a natural, engaging two-host podcast conversation. "
          "Keep it brisk and clear; do not add words that are not in the script.\n\n")
 

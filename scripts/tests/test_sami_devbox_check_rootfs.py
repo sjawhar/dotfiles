@@ -25,7 +25,6 @@ FAKE_DF = """#!/bin/sh
 echo Used
 cat "$FAKE_DIR/df"
 """
-# du -x -B1 -0 /: the records of the case, its stderr, its exit code.
 FAKE_DU = """#!/bin/sh
 cat "$FAKE_DIR/du.out"
 cat "$FAKE_DIR/du.err" >&2
@@ -54,7 +53,6 @@ class HostRootfsTest(unittest.TestCase):
         out = subprocess.run(["bash", "-c", body], env=self.env, capture_output=True, text=True, timeout=60)
         return out.returncode, out.stdout
 
-    # A root like sami-devbox's on 2026-11-03 after the lane trees moved: 6.8G, most of it /usr.
     CLEAN = {"/usr": 6 * GIB, "/var/log": GIB // 2, "/var": GIB // 2 + GIB // 4, "/root": GIB // 10, "/": 7 * GIB}
 
     def test_os_only_root_passes(self) -> None:
