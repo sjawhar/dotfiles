@@ -28,6 +28,7 @@ import pwd
 import re
 import shutil
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -37,19 +38,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SHIMS = ROOT / "shims"
 PASSWD_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-PIN = re.compile(r'^\s*"?(?P<key>[^"=\s]+)"?\s*=\s*"(?P<pin>[0-9][0-9A-Za-z.+-]*)"')
-SECTION = re.compile(r"^\s*\[([^]]*)\]")
+EXACT = re.compile(r"[0-9][0-9A-Za-z.+-]*")
 
 
 def pinned_version(tool: str, config: Path = ROOT / "mise.toml") -> str | None:
-    section = ""
-    for line in config.read_text(encoding="utf-8").splitlines():
-        if (header := SECTION.match(line)) is not None:
-            section = header.group(1)
-        elif (pin := PIN.match(line)) is not None and (section, pin.group("key")) in (
-                ("tools", tool), (f'tools."{tool}"', "version")):
-            return pin.group("pin")
-    return None
+    """The exact version CONFIG's [tools] pins for TOOL, written as a string or as a table's `version`."""
+    pin: object = tomllib.loads(config.read_text(encoding="utf-8")).get("tools", {}).get(tool)
+    if isinstance(pin, dict):
+        pin = pin.get("version")
+    return pin if isinstance(pin, str) and EXACT.fullmatch(pin) else None
 
 
 def machine_install(tool: str, binary: str) -> Path:
@@ -393,7 +390,14 @@ class SiblingShimsInATestPane(MovedHome):
                 (self.bin / shim).unlink()
 
     def test_omp(self) -> None:
-        real = mise_which("omp")
+        # Without this checkout's pinned omp in the passwd home's data dir, shims/omp hands the call to agent-session,
+        # which runs `mise install` of this checkout's whole mise.toml there: on 2027-01-02 a run in a copy of main
+        # installed that copy's knives and legion pins into ~/.mise. So the case fails instead of running the shim.
+        _ = mise_which("omp")
+        try:
+            real = machine_install("github:sjawhar/oh-my-pi", "omp")
+        except unittest.SkipTest as missing:
+            self.fail(f"{missing}; shims/omp would install this checkout's pins into {PASSWD_HOME / '.mise'}")
         want = self.first_line([str(real), "--version"], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
         env = {**self.pane(SHIMS / "omp", "omp"), "OMP_MEMORY_SCOPE": "off"}
         got = self.first_line(["omp", "--version"], env)
