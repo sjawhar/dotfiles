@@ -34,12 +34,27 @@ The state, `~/.local/state/box-cleanup/state.json`, holds each step's failure st
 alert, and the freed-nothing count. The state of a step the script no longer has is dropped at the
 next run.
 
+### When a notice comes
+
+The line in `#fleet-alerts` names the machine. On that machine, read the whole text:
+
+```bash
+journalctl --user -t box-cleanup --since -2d -g fleet-alerts
+```
+
+- **A cleaner has stopped working.** Run that step by hand,
+  `~/.dotfiles/devbox/box-cleanup --only <step>`, read its error, and repair the step. The other
+  steps still run.
+- **The daily cleanup has freed nothing.** Look at `df -h` and
+  `~/.dotfiles/devbox/box-cleanup --report`. A cleaner whose disk has room is right to free nothing.
+  Act only if a disk fills up: find what fills it, and whether one of the steps should have removed it.
+
 ### When it speaks
 
 **Where notices go.** The daily sweeps post in Slack's `#fleet-alerts` through
 `scripts/fleet-alert`, as program `box-cleanup`: dispatch://INFRA-7300's approved R2 has alerts
-reach each fan through Slack, and no alert route names a fan's role. The alert sink posts a notice
-as `agent-infra alert from <program>: <message>`, once per key and UTC day.
+reach each fan through Slack, and no alert route names a fan's role. The alert sink posts the first
+200 characters of a notice with a link to the section above, once per key and UTC day.
 `superfans/alert-areas.yaml` in theorem-labs/agent-infra gives each program its fan: the box's
 owner, the cloud fan, whose area is the infrastructure that agents run on, VMs among them, and which
 holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at version 13).

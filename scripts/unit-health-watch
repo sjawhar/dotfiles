@@ -36,10 +36,10 @@ What one run does:
      Say when an expected timer is missing, disabled, has not fired, or has no completed
      run in three periods plus max_run. Lines marked scope=system use the system manager and
      journal via sudo -n; a failed read is UNKNOWN, not healthy.
-  5. Say each new condition once, all of one run's news in one message of at most 600
-     characters that ends with the report file holding the counts, the last error systemd
-     logged, the last line the unit printed, and what to read. A condition that still holds is
-     not said again; its clear is one line.
+  5. Say each new condition once, all of one run's news in one line of at most 200 characters.
+     The log has each of them and names the report file, which holds the counts, the last error
+     systemd logged, the last line the unit printed, and what to read. A condition that still
+     holds is not said again; its clear is one line.
 
 Notices go to Slack's #fleet-alerts through scripts/fleet-alert beside this file, as program
 unit-health-watch, whose fan superfans/alert-areas.yaml in theorem-labs/agent-infra names; they go
@@ -66,6 +66,7 @@ from pathlib import Path
 
 FLEET_ALERT = Path(__file__).resolve().parent / "fleet-alert"
 PROGRAM = "unit-health-watch"
+ALERT_URL = "https://github.com/sjawhar/dotfiles/blob/main/scripts/unit-health-watch.md#when-a-notice-comes"
 POST_TIMEOUT = 120.0
 DELIVERY_BUDGET = 150.0
 POST_MIN_SECONDS = 10.0
@@ -132,7 +133,7 @@ EXPECTED_PERIODS = 3.0
 
 RUN_TIME_LOOKBACK = 2 * 86400.0
 RUN_TIME_REFRESH = 3600.0
-MESSAGE_LIMIT = 600
+MESSAGE_LIMIT = 200
 REPORT_KEEP = 7 * 86400.0
 
 DEAD_SESSION_SILENCE = 900.0
@@ -171,7 +172,7 @@ def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]
     status and its last line on stderr."""
     try:
         done = subprocess.run(
-            [str(FLEET_ALERT), "--program", PROGRAM, "--key", key, "--message-file", "-"],
+            [str(FLEET_ALERT), "--program", PROGRAM, "--key", key, "--url", ALERT_URL, "--message-file", "-"],
             input=text,
             capture_output=True,
             text=True,
@@ -363,8 +364,8 @@ def dead_sessions(
     a `no` means "do not bring me back", not "do not tell anyone I am gone", and a session that
     will not come back by itself is exactly the one whose promises are most likely to be
     inherited by nobody. His near-case that day: a build-trial session died about 11:28Z with
-    one of Sami's measured reruns due at 18:00. `auto_restart` decides only whether anything
-    would restart it, and the message says which it was.
+    one of Sami's measured reruns due at 18:00. Nothing restarts a session now,
+    and the message gives the value of `auto_restart`.
 
     One dict per gone session: its id, title, owner_note, its own role, the `lead=` its entry
     names, its transcript and its last write. The cheap test (the file's mtime) runs before the
@@ -411,35 +412,22 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     session that just died, and a `lead=` names a standing lead's role, and those leads are retired
     (dispatch://INFRA-2397).
 
-    The owner_note is the point of the message -- it is the promise that is about to be
-    inherited by nobody -- so it gets whatever room is left after the facts, and the entry file
-    is named for the rest of it and for the resume command.
+    The owner_note is the promise that is about to be inherited by nobody. fleet-alert posts the
+    first 200 characters, which say who is gone, and the log keeps the whole text.
     """
-    restart = (
-        "The registry says auto_restart=yes, so devbox-offbox-watch (on sami-rocqperf, every"
-        " 5 min) should bring it back; if it has not within about 10 minutes, its refusal says"
-        " why -- a flap window, the restart rate limit, or a box mid-relaunch"
-        if item["auto_restart"] == "yes"
-        else f"The registry says auto_restart={item['auto_restart']}, so nothing would have"
-        " brought it back in any case"
-    )
     who = item["title"]
     if item["role"]:
         who += f", role {item['role']}"
     if item["lead"]:
         who += f", lead={item['lead']}"
-    head = (
+    return (
         f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']} ({who})."
         f" Last transcript write {iso(item['written'])}; no process holds it open."
-        f" {restart} (dispatch://INFRA-993). It stays down until a person resumes it:"
-        f" {registry}/{item['session']}.entry has the resume command. What it had promised: "
+        f" Nothing restarts sessions now, whatever the registry says (auto_restart={item['auto_restart']}),"
+        f" so it stays down until a person resumes it:"
+        f" {registry}/{item['session']}.entry has the resume command. What it had promised:"
+        f" {item['note'] or 'the entry records no owner_note.'}"
     )
-    tail = " […]"
-    room = MESSAGE_LIMIT - len(head)
-    note = item["note"] or "the entry records no owner_note."
-    if room <= len(tail):
-        return head[:MESSAGE_LIMIT]
-    return head + (note if len(note) <= room else note[: room - len(tail)] + tail)
 
 
 def report_dead_sessions(
@@ -474,7 +462,7 @@ def report_dead_sessions(
             known[item["session"]] = now
             log(f"session {item['session']} gone, not said: {options.reboot_window} exists")
             continue
-        message = dead_session_message(item, str(options.registry), host)
+        message = dead_session_message(item, str(options.registry), host.split(".")[0])
         if options.print_alert or options.dry_run:
             print(f"to #fleet-alerts:\n{message}\n")
         if options.dry_run:
@@ -2088,16 +2076,16 @@ def prune_reports(options: argparse.Namespace) -> None:
             continue
 
 
-def fit(head: str, items: list[str], tail: str, limit: int = MESSAGE_LIMIT) -> str:
-    """`head`, as many of `items` as fit, and `tail`, in at most `limit` characters.
+def fit(head: str, items: list[str], limit: int = MESSAGE_LIMIT) -> str:
+    """`head` and as many of `items` as fit, in at most `limit` characters.
 
-    Items that do not fit are counted; a first item longer than the room left is cut.
+    Items that do not fit are counted; a first item longer than the room left is cut at a word.
     """
 
     def compose(shown: list[str], left: int) -> str:
-        body = "; ".join(shown) + "." if shown else ""
-        more = f" {left} more in the report." if left else ""
-        return f"{head}{body}{more} {tail}"
+        body = ("; ".join(shown) + ".").replace("….", "…") if shown else ""
+        more = f" {left} more in the log." if left else ""
+        return f"{head}{body}{more}"
 
     shown: list[str] = []
     for index, item in enumerate(items):
@@ -2107,7 +2095,8 @@ def fit(head: str, items: list[str], tail: str, limit: int = MESSAGE_LIMIT) -> s
             continue
         if not shown:
             room = limit - len(compose([""], left)) - 1
-            shown.append(item[: max(0, room)].rstrip() + "…")
+            cut = item[: max(0, room)]
+            shown.append((cut.rpartition(" ")[0] or cut) + "…")
             continue
         return compose(shown, len(items) - len(shown))
     return compose(shown, 0)
@@ -2464,11 +2453,8 @@ def run_once(options: argparse.Namespace) -> int:
         sections.append(f"How it judges: {Path(os.path.realpath(__file__))}.md")
         report = "\n\n".join(sections)
         path, error = write_report(options, now, "open" if any_opened else "clear", report)
-        tail = (
-            f"Full report: {path}"
-            if not error
-            else f"No report ({error}); `unit-health-watch --report` reads every timer now."
-        )
+        if not error and not options.dry_run:
+            log(f"report: {path}")
         if any_opened:
             items = [
                 f"{service} {HEADLINE[kind]} - {why}"
@@ -2493,11 +2479,14 @@ def run_once(options: argparse.Namespace) -> int:
             )
             short = host.split(".")[0]
             head = (
-                f"UNIT RUNS NOT COMPLETING on {short}, for the box's owner: "
+                f"UNIT RUNS NOT COMPLETING on {short}: "
                 if opened
-                else f"{HEADLINE[first_kind]} on {short}, for the box's owner: "
+                else f"{HEADLINE[first_kind]} on {short}: "
             )
-            message = fit(head, items + [f"also {line}" for line in cleared], tail)
+            items += [f"also {line}" for line in cleared]
+            for item in items:
+                log(f"condition: {item}")
+            message = fit(head, items)
     prune_reports(options)
 
     if not options.dry_run:

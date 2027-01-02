@@ -36,7 +36,7 @@ import unittest.mock
 from pathlib import Path
 
 from envoy_cli_stub import Listener, envoy_cli_env
-from gcloud_stub import gcloud_env, published
+from gcloud_stub import gcloud_env, opens_a_section, published
 
 SCRIPT = Path(
     os.environ.get("UNIT_HEALTH_WATCH_SCRIPT")
@@ -61,13 +61,13 @@ RUN_KEY = "unit-health-watch/sami-devbox/20261102T110000Z"
 
 class Told:
     """What one run said: each post the stand-in gcloud published for #fleet-alerts, as (key,
-    summary), each request the Envoy listener stand-in got, as (path, body), and the text of each
+    subject), each request the Envoy listener stand-in got, as (path, body), and the text of each
     report file the run wrote, which is where a run that only clears says it."""
 
     def __init__(self, notifications: list[dict], envoy: list[tuple[str, dict]], reports: list[str]) -> None:
         self.notifications = notifications
-        self.posts = [(notification["key"], notification["summary"]) for notification in notifications]
-        self.texts = [summary for _, summary in self.posts]
+        self.posts = [(notification["key"], notification["subject"]) for notification in notifications]
+        self.texts = [subject for _, subject in self.posts]
         self.envoy = envoy
         self.reports = reports
 
@@ -330,13 +330,6 @@ class Harness(unittest.TestCase):
         ):
             WATCH.run_once(options(self.state, **overrides))
         return self.told_since(*before)
-
-    def report_of(self, text: str) -> str:
-        """The report file a message names in its `Full report: <path>` ending."""
-        self.assertIn("Full report: ", text)
-        path = Path(text.rsplit("Full report: ", 1)[1].strip())
-        self.assertEqual(path.parent, self.state.parent / "reports")
-        return path.read_text()
 
 
 class UserManagerReadFailures(Harness):
@@ -723,15 +716,15 @@ class UserManagerReadFailures(Harness):
     def test_list_timers_timeout_does_not_open_missing(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
         told, output = self.drive("list-timeout")
-        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts))
-        self.assertFalse(any("NO RUN COMPLETED" in text for text in told.texts))
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts + told.reports))
+        self.assertFalse(any("NO RUN COMPLETED" in text for text in told.texts + told.reports))
         self.assertIn("UNKNOWN", output)
 
     def test_list_timers_nonzero_with_output_is_unknown(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
         told, output = self.drive("list-error-with-output")
         self.assertIn("UNKNOWN", output)
-        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts))
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts + told.reports))
 
     def test_discovered_service_show_failure_freezes_user_incidents(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
@@ -740,7 +733,7 @@ class UserManagerReadFailures(Harness):
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
         self.assertIn("UNKNOWN", output)
         self.assertFalse(any("cleared" in text or "closed" in text or "EXPECTED TIMER MISSING" in text
-                             for text in told.texts))
+                             for text in told.texts + told.reports))
 
     def test_user_show_nonzero_is_unknown_not_missing(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
@@ -796,7 +789,7 @@ class UserManagerReadFailures(Harness):
                 self.assertEqual(after["expected_first_seen"], data["expected_first_seen"])
                 self.assertIn("UNKNOWN", output)
                 self.assertFalse(any(f"{self.present_service} RUNS KILLED AT THE TIME LIMIT cleared" in text
-                                     or f"{self.present_timer} NO RUN COMPLETED" in text for text in told.texts))
+                                     or f"{self.present_timer} NO RUN COMPLETED" in text for text in told.texts + told.reports))
                 self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED" in text for text in told.texts))
 
     def test_failed_user_journal_does_not_prevent_system_clear(self) -> None:
@@ -893,21 +886,21 @@ class UserManagerReadFailures(Harness):
                 self.assertTrue(self.user_journal_calls)
                 self.assertIn("UNKNOWN", output)
                 self.assertNotIn(f"{self.present_service}|stuck", incidents)
-                self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts))
+                self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts + told.reports))
 
     def test_coalesced_active_exited_service_is_not_a_running_hang(self) -> None:
         told, output = self.drive("coalesced-exited")
         incidents = json.loads(self.state.read_text())["incidents"]
         self.assertNotIn("UNKNOWN", output)
         self.assertNotIn(f"{self.present_service}|stuck", incidents)
-        self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts))
+        self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts + told.reports))
 
     def test_coalesced_service_without_substate_is_unknown(self) -> None:
         told, output = self.drive("coalesced-no-substate")
         incidents = json.loads(self.state.read_text())["incidents"]
         self.assertIn("UNKNOWN", output)
         self.assertNotIn(f"{self.present_service}|stuck", incidents)
-        self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts))
+        self.assertFalse(any("RUN NEVER ENDS" in text for text in told.texts + told.reports))
 
     def test_failed_journal_is_visible_without_expected_user_timer(self) -> None:
         self.expected.write_text(f"{self.system_timer} scope=system\n")
@@ -965,14 +958,14 @@ class UserManagerReadFailures(Harness):
         self.expected.write_text(f"{self.present_timer}\n")
         told, _ = self.drive("own-success")
         self.assertTrue(self.user_own_calls)
-        self.assertTrue(any(f"{self.present_service} RUNS KILLED AT THE TIME LIMIT" in text for text in told.texts))
+        self.assertRegex(told.reports[0], rf"(?m)^{self.present_service}: .*RUNS KILLED AT THE TIME LIMIT")
 
     def test_service_output_accepts_unicode_line_separators(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
         told, output = self.drive("own-unicode-separators")
         self.assertTrue(self.user_own_calls)
         self.assertNotIn("UNKNOWN", output)
-        self.assertTrue(any(f"{self.present_service} RUNS KILLED AT THE TIME LIMIT" in text for text in told.texts))
+        self.assertRegex(told.reports[0], rf"(?m)^{self.present_service}: .*RUNS KILLED AT THE TIME LIMIT")
 
     def test_failed_runtime_history_read_preserves_cache_and_incidents(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -988,7 +981,7 @@ class UserManagerReadFailures(Harness):
         self.assertEqual(after["run_times"], cache)
         self.assertEqual(after["incidents"], original)
         self.assertIn("UNKNOWN", output)
-        self.assertFalse(any("RUN NEVER ENDS" in text or "cleared" in text for text in told.texts))
+        self.assertFalse(any("RUN NEVER ENDS" in text or "cleared" in text for text in told.texts + told.reports))
 
     def test_empty_valid_history_read_keeps_existing_cache(self) -> None:
         cache = {self.present_service: {"at": TEN_Z - 86400, "p99": 3600, "longest": 3600, "runs": 1}}
@@ -1127,7 +1120,7 @@ class UserManagerReadFailures(Harness):
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
         self.assertIn("user manager read failed", output)
         self.assertFalse(any("cleared" in text or "closed" in text or "EXPECTED TIMER MISSING" in text
-                             for text in told.texts))
+                             for text in told.texts + told.reports))
 
     def test_supplemental_show_failure_marks_discovered_user_timer_unknown(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n{self.missing_timer}\n")
@@ -1148,7 +1141,7 @@ class UserManagerReadFailures(Harness):
         self.expected.write_text(f"{self.missing_timer}\n")
         told, output = self.drive("show-no-load")
         self.assertIn("UNKNOWN", output)
-        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts))
+        self.assertFalse(any("EXPECTED TIMER MISSING" in text for text in told.texts + told.reports))
 
     def test_discovery_missing_schedule_or_service_state_does_not_clear(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
@@ -1159,7 +1152,7 @@ class UserManagerReadFailures(Harness):
                 told, output = self.drive(failure)
                 self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
                 self.assertIn("UNKNOWN", output)
-                self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+                self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts + told.reports))
 
     def test_missing_timer_timestamps_do_not_clear_dead_timer_incident(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -1168,14 +1161,14 @@ class UserManagerReadFailures(Harness):
         told, output = self.drive("timer-no-times")
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
         self.assertIn("UNKNOWN", output)
-        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts + told.reports))
 
     def test_missing_inactive_timestamp_does_not_open_stopped_timer(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
         told, output = self.drive("service-no-inactive")
         self.assertIn("UNKNOWN", output)
         self.assertFalse(any("TIMER STOPPED FIRING" in text or "EXPECTED TIMER HAS NOT RUN" in text
-                             for text in told.texts))
+                             for text in told.texts + told.reports))
 
     def test_missing_onfailure_does_not_clear_service_incident(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -1184,7 +1177,7 @@ class UserManagerReadFailures(Harness):
         told, output = self.drive("service-no-onfailure")
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
         self.assertIn("UNKNOWN", output)
-        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts + told.reports))
 
     def test_present_empty_timer_timestamps_are_not_a_failed_read(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -1200,13 +1193,13 @@ class UserManagerReadFailures(Harness):
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
         self.assertIn("UNKNOWN", output)
         self.assertFalse(any("cleared" in text or "closed" in text or "EXPECTED TIMER MISSING" in text
-                             for text in told.texts))
+                             for text in told.texts + told.reports))
 
     def test_alert_report_marks_discovered_users_unknown_when_supplemental_show_fails(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
         told, _ = self.drive("show-error", system_enabled=False)
         self.assertEqual(len(told.texts), 1)
-        report = self.report_of(told.texts[0])
+        [report] = told.reports
         row = next(line for line in report.splitlines() if line.startswith(self.present_service))
         self.assertIn("UNKNOWN", row)
 
@@ -1215,7 +1208,7 @@ class UserManagerReadFailures(Harness):
         original = self.seed_user_incidents()
         told, _ = self.drive("list-timeout")
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
-        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts))
+        self.assertFalse(any("cleared" in text or "closed" in text for text in told.texts + told.reports))
 
     def test_failed_user_read_preserves_cached_observations(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
@@ -1239,7 +1232,7 @@ class UserManagerReadFailures(Harness):
         self.assertEqual(json.loads(self.state.read_text())["incidents"], original)
         self.assertIn("UNKNOWN", output)
         self.assertFalse(any("EXPECTED TIMER MISSING" in text or "NO RUN COMPLETED" in text
-                             or "cleared" in text or "closed" in text for text in told.texts))
+                             or "cleared" in text or "closed" in text for text in told.texts + told.reports))
 
     def test_empty_user_show_is_unknown(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
@@ -1272,7 +1265,7 @@ class UserManagerReadFailures(Harness):
         self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED" in text for text in opened.texts))
         self.assertEqual({key: state[key] for key in original}, original)
         self.assertNotIn(f"{self.missing_timer}|timer-missing", state)
-        self.assertFalse(any(f"{self.missing_timer} EXPECTED TIMER MISSING" in text for text in opened.texts))
+        self.assertFalse(any(f"{self.missing_timer} EXPECTED TIMER MISSING" in text for text in opened.texts + opened.reports))
         self.assertIn(f"{self.system_timer}|timer-disabled", state)
         cleared, _ = self.drive("list-timeout", system_enabled=True)
         state = json.loads(self.state.read_text())["incidents"]
@@ -1452,8 +1445,8 @@ class ExpectedCompletion(Harness):
             told = self.run_watch([], [], self.at)
         self.assertEqual(len(told.texts), 1)
         self.assertIn("NO RUN COMPLETED IN 3 PERIODS", told.texts[0])
-        self.assertIn(self.condition, told.texts[0])
-        self.assertIn("2026-12-20T18:05:10Z", told.texts[0])
+        self.assertIn(self.condition, told.reports[0])
+        self.assertIn("2026-12-20T18:05:10Z", told.reports[0])
 
     def test_failed_calendar_period_is_unknown_and_preserves_open_incident(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1475,7 +1468,7 @@ class ExpectedCompletion(Harness):
                 self.assertIn("UNKNOWN", WATCH.expected_text(states, found, error))
                 self.assertIn(f"{self.timer}: UNKNOWN", output.getvalue())
                 self.assertIn(f"{self.timer}|timer-no-completion", json.loads(self.state.read_text())["incidents"])
-                self.assertFalse(any("cleared" in text for text in told.texts))
+                self.assertFalse(any("cleared" in text for text in told.texts + told.reports))
 
     def test_user_service_incident_survives_unknown_calendar_period(self) -> None:
         self.state.write_text(json.dumps({
@@ -1484,7 +1477,7 @@ class ExpectedCompletion(Harness):
         unit = timer_unit(period=None, trigger="unknown period: OnCalendar=hourly")
         told = self.run_watch([unit], [], self.at)
         self.assertIn(f"{UNIT}|killed", json.loads(self.state.read_text())["incidents"])
-        self.assertFalse(any("closed" in text or "cleared" in text for text in told.texts))
+        self.assertFalse(any("closed" in text or "cleared" in text for text in told.texts + told.reports))
 
     def test_empty_journal_cannot_prove_a_simple_service_completed(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1543,7 +1536,7 @@ class ExpectedCompletion(Harness):
             told = self.run_watch([], [], self.at + 1)
         self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
         self.assertIn(f"{self.timer}|timer-no-completion", json.loads(self.state.read_text())["incidents"])
-        self.assertFalse(any("cleared" in text for text in told.texts))
+        self.assertFalse(any("cleared" in text for text in told.texts + told.reports))
 
     def test_rearmed_timer_preserves_open_incident_during_first_window(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1553,7 +1546,7 @@ class ExpectedCompletion(Harness):
             told = self.run_watch([], [], self.at + 1)
         self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
         self.assertIn(f"{self.timer}|timer-no-completion", json.loads(self.state.read_text())["incidents"])
-        self.assertFalse(any("cleared" in text for text in told.texts))
+        self.assertFalse(any("cleared" in text for text in told.texts + told.reports))
 
     def test_newly_armed_timer_gives_first_run_its_allowed_time(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1635,7 +1628,7 @@ class ExpectedCompletion(Harness):
             with contextlib.redirect_stdout(output):
                 self.run_watch([], [], self.at + 23 * 3600 + 1, report=True)
             later = self.run_watch([], [], self.at + 23 * 3600 + 1)
-        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in first.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in first.texts + first.reports))
         self.assertIn("NO RUN COMPLETED IN 3 PERIODS", output.getvalue())
         self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in later.texts))
 
@@ -1646,7 +1639,7 @@ class ExpectedCompletion(Harness):
         )
         with self.system_commands(self.system_records()):
             told = self.run_watch([unit], self.system_records(), self.at)
-        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts + told.reports))
 
     def test_expected_timer_may_count_condition_skips_as_completion(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
@@ -1688,7 +1681,7 @@ class ExpectedCompletion(Harness):
                    "old-id", JOB_TYPE="start", JOB_RESULT="done")
         ]
         told = self.run_watch([unit], records, self.at)
-        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts + told.reports))
 
     def test_skip_ok_clears_an_open_condition_and_does_not_repeat(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1699,7 +1692,7 @@ class ExpectedCompletion(Harness):
             quiet = self.run_watch([], [], self.at + 2)
         self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
         self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS cleared" in text for text in cleared.texts + cleared.reports))
-        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in quiet.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in quiet.texts + quiet.reports))
 
     def test_skip_ok_does_not_count_a_skip_before_the_completion_window(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h skip_ok=yes\n")
@@ -1727,7 +1720,7 @@ class ExpectedCompletion(Harness):
         self.assertEqual(error, "")
         self.assertNotIn("unknown", states[self.timer])
         self.assertNotIn("timer-no-completion", found.get(self.timer, {}))
-        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts + told.reports))
 
     def test_system_timer_without_sudo_is_unknown_not_healthy(self) -> None:
         self.expected.write_text(f"{self.timer} scope=system max_run=5h\n")
@@ -1912,7 +1905,7 @@ class ExpectedCompletion(Harness):
         unit = timer_unit(unit_file_state="disabled", active_state="inactive", period=6 * 3600)
         told = self.run_watch([unit], [], self.at)
         self.assertTrue(any("EXPECTED TIMER NOT ENABLED" in text for text in told.texts))
-        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts))
+        self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in told.texts + told.reports))
 
 
 class TheIncidentHour(Harness):
@@ -1937,13 +1930,11 @@ class TheIncidentHour(Harness):
         )
         key, text = told.posts[0]
         self.assertEqual(key, RUN_KEY)
-        self.assertIn(", for the box's owner: ", text)
-        self.assertNotIn("lead-box-health", text)
-        self.assertLessEqual(len(text), 600)
+        self.assertLessEqual(len(text), 200)
         self.assertTrue(text.startswith("UNIT RUNS NOT COMPLETING on "))
         self.assertIn("NO RUN COMPLETED - completed 0 of 118 runs", text)
-        self.assertIn("RUNS KILLED AT THE TIME LIMIT - 116 of 118 runs", text)
-        report = self.report_of(text)
+        self.assertIn("1 more in the log.", text)
+        [report] = told.reports
         self.assertIn(
             "118 started, 0 completed, 116 killed at its 25s start limit (TimeoutStartSec)",
             report,
@@ -2080,7 +2071,7 @@ class ADeadTimer(Harness):
         told = self.run_watch([unit], [], ELEVEN_Z)
         self.assertEqual(len(told.posts), 1)
         self.assertIn("TIMER STOPPED FIRING", told.texts[0])
-        self.assertIn("last fired 3.0h ago", told.texts[0])
+        self.assertIn("last fired 3.0h ago", told.reports[0])
 
     def test_an_enabled_timer_that_is_not_active_alerts(self) -> None:
         unit = timer_unit(
@@ -2204,10 +2195,10 @@ class ALongRunAgainstItsOwnHistory(Harness):
     def test_a_run_over_twice_its_p99_alerts(self) -> None:
         told = self.run_long(40 * 60)
         self.assertEqual(len(told.posts), 1)
-        text = told.texts[0]
-        self.assertIn(f"{IMPORT} RUN NEVER ENDS", text)
+        self.assertIn(f"{IMPORT} RUN NEVER ENDS", told.texts[0])
+        self.assertTrue(told.texts[0].endswith("over its 36min limit (2 x its p99…"), told.texts[0])
         self.assertIn(
-            "over its 36min limit (2 x its p99 run time of 18min over 20 runs, longest 18min)", text
+            "over its 36min limit (2 x its p99 run time of 18min over 20 runs, longest 18min)", told.reports[0]
         )
 
     def test_a_run_that_ends_within_the_units_own_range_is_quiet(self) -> None:
@@ -2220,13 +2211,12 @@ class ALongRunAgainstItsOwnHistory(Harness):
         """The same unit, one run 3 h on: past twice the longest run it ever completed."""
         told = self.run_long(3 * 3600, durations=self.ARCHIVE_RUNS, **self.ARCHIVE)
         self.assertEqual(len(told.posts), 1)
-        text = told.texts[0]
-        self.assertIn("agent-files-archive.service RUN NEVER ENDS", text)
-        self.assertIn("over its 80min limit (2 x its p99 run time of 40min", text)
+        self.assertIn("agent-files-archive.service RUN NEVER ENDS", told.texts[0])
+        self.assertIn("over its 80min limit (2 x its p99 run time of 40min", told.reports[0])
 
     def test_the_limit_stops_where_systemd_should_have_ended_the_run(self) -> None:
         self.assertEqual(self.run_long(50 * 60, durations=[2400.0] * 20).said, [])
-        text = self.run_long(53 * 60, durations=[2400.0] * 20).texts[0]
+        [text] = self.run_long(53 * 60, durations=[2400.0] * 20).reports
         self.assertIn("over its 52min limit (its TimeoutStartSec + TimeoutStopSec)", text)
 
     def test_a_oneshot_past_its_timeout_alerts_even_under_the_floor(self) -> None:
@@ -2241,9 +2231,9 @@ class ALongRunAgainstItsOwnHistory(Harness):
             "on_failure": ["omp-session-sql-sweep-failed.service"],
         }
         self.assertEqual(self.run_long(40 * 60, durations=[600.0] * 20, **sweep).said, [])
-        text = self.run_long(50 * 60, durations=[600.0] * 20, **sweep).texts[0]
-        self.assertIn("omp-session-sql-sweep.service RUN NEVER ENDS", text)
-        self.assertIn("(its TimeoutStartSec + TimeoutStopSec)", text)
+        told = self.run_long(50 * 60, durations=[600.0] * 20, **sweep)
+        self.assertIn("omp-session-sql-sweep.service RUN NEVER ENDS", told.texts[0])
+        self.assertIn("(its TimeoutStartSec + TimeoutStopSec)", told.reports[0])
 
     def test_a_simple_service_is_not_held_to_its_start_limit(self) -> None:
         """infra977-trial-feed: Type=simple, TimeoutStartSec 2 min, runs for hours by design."""
@@ -2260,7 +2250,7 @@ class ALongRunAgainstItsOwnHistory(Harness):
     def test_the_two_period_floor_holds_when_twice_the_p99_is_shorter(self) -> None:
         runs = [1200.0] * 20
         self.assertEqual(self.run_long(41 * 60, durations=runs, **self.ARCHIVE).said, [])
-        text = self.run_long(43 * 60, durations=runs, **self.ARCHIVE).texts[0]
+        [text] = self.run_long(43 * 60, durations=runs, **self.ARCHIVE).reports
         self.assertIn("over its 42min limit (two periods, at least 15min)", text)
 
     def test_the_history_is_read_once_an_hour_and_only_for_a_long_run(self) -> None:
@@ -2314,7 +2304,7 @@ class AUnitWithItsOwnOnFailureHandler(Harness):
 
 
 class EveryMessage(Harness):
-    """At most 600 characters, ending with the report file that holds the detail."""
+    """One line of at most 200 characters; the report file holds the rest."""
 
     NAMES = [f"lane-{index}-watch" for index in range(6)]
 
@@ -2326,32 +2316,38 @@ class EveryMessage(Harness):
             service_inactive_since=ELEVEN_Z - 3 * 3600,
         )
 
-    def test_every_message_is_at_most_600_chars_and_names_its_report(self) -> None:
-        sent: list[str] = []
+    def test_every_message_is_whole_in_200_characters_and_the_report_holds_the_rest(self) -> None:
         stopped = [self.stopped(name) for name in self.NAMES]
-        sent += self.run_watch(stopped, [], ELEVEN_Z).texts
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            told = self.run_watch(stopped, [], ELEVEN_Z)
+        sent = told.texts
         self.assertEqual(len(sent), 1, "six units, one message")
-        self.assertIn("more in the report", sent[0])
-        first = self.report_of(sent[0])
+        self.assertIn("more in the log", sent[0])
+        [first] = told.reports
+        [path] = self.reports_now()
+        self.assertIn(f"report: {path}\n", out.getvalue())
         for name in self.NAMES:
             self.assertIn(f"{name}.service: TIMER STOPPED FIRING", first)
+            self.assertIn(f"condition: {name}.service TIMER STOPPED FIRING - ", out.getvalue())
         fine = [
             timer_unit(service=f"{name}.service", timer=f"{name}.timer", last_trigger=ELEVEN_Z + 290)
             for name in self.NAMES[:3]
         ]
         sent += self.run_watch(fine + stopped[3:], [], ELEVEN_Z + 300).texts
-        sent += self.run_watch(
+        last = self.run_watch(
             [timer_unit(last_trigger=ELEVEN_Z + 590)] + stopped[3:4],
             incident_hour(),
             ELEVEN_Z + 600,
-        ).texts
+        )
+        sent += last.texts
         self.assertEqual(len(sent), 2, "the pass that only clears posts nothing")
         self.assertEqual(len(sorted((self.state.parent / "reports").glob("*-clear.txt"))), 1)
         for text in sent:
-            self.assertLessEqual(len(text), 600, text)
-            self.report_of(text)
+            self.assertLessEqual(len(text), 200, text)
+            self.assertFalse(text.endswith("…"), text)
         self.assertTrue(sent[1].startswith("UNIT RUNS NOT COMPLETING on "))
-        self.assertIn("also lane-4-watch.service TIMER STOPPED FIRING closed", sent[1])
+        self.assertIn("3 more in the log.", sent[1])
+        self.assertIn("lane-4-watch.service TIMER STOPPED FIRING closed", last.reports[0])
 
     def test_reports_older_than_a_week_are_pruned(self) -> None:
         reports = self.state.parent / "reports"
@@ -2380,9 +2376,10 @@ class Routing(Harness):
             told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
         [notification] = told.notifications
         self.assertEqual((notification["program"], notification["key"]), ("unit-health-watch", RUN_KEY))
-        self.assertTrue(notification["summary"].startswith(
-            "UNIT RUNS NOT COMPLETING on sami-devbox, for the box's owner: "), notification)
-        self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out.getvalue())
+        self.assertTrue(opens_a_section(notification["url"]), notification["url"])
+        self.assertTrue(notification["subject"].startswith(
+            "UNIT RUNS NOT COMPLETING on sami-devbox: "), notification)
+        self.assertIn(f"told #fleet-alerts: {notification['subject']}\n", out.getvalue())
         self.assertEqual(told.envoy, [])
 
     def test_a_post_that_fails_is_said_with_fleet_alerts_last_line(self) -> None:
@@ -2484,9 +2481,9 @@ class DeadSessions(Harness):
         told, said, data, out = self.report()
         [notification] = told.notifications
         self.assertEqual((notification["program"], notification["key"]), ("unit-health-watch", self.KEY))
-        self.assertTrue(notification["summary"].startswith(
-            f"SESSION GONE AND NOT RESTARTED on {DEVBOX_FQDN}: {self.SESSION} (SOMEONE)."), notification)
-        self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out)
+        self.assertTrue(notification["subject"].startswith(
+            f"SESSION GONE AND NOT RESTARTED on sami-devbox: {self.SESSION} (SOMEONE)."), notification)
+        self.assertIn(f"told #fleet-alerts: {notification['subject'].removesuffix('…')}", out)
         self.assertEqual(told.envoy, [])
         self.assertEqual(said, [self.SESSION])
         self.assertIn(self.SESSION, data["dead_sessions"])
@@ -2504,7 +2501,7 @@ class DeadSessions(Harness):
             told, said, data, out = self.report()
         self.assertEqual(len(told.posts), 1)
         self.assertIn(Routing.REFUSED, out)
-        self.assertIn(f"refusals.log): SESSION GONE AND NOT RESTARTED on {DEVBOX_FQDN}: {self.SESSION}", out)
+        self.assertIn(f"refusals.log): SESSION GONE AND NOT RESTARTED on sami-devbox: {self.SESSION}", out)
         self.assertEqual(said, [])
         self.assertNotIn(self.SESSION, data["dead_sessions"])
         told, said, data, _ = self.report(data=data)

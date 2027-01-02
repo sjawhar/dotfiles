@@ -6,10 +6,10 @@ state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup"
 log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/log.jsonl}"
 fleet_alert="$here/../scripts/fleet-alert"
 ALERT_PROGRAM="box-cleanup"
+ALERT_URL="https://github.com/sjawhar/dotfiles/blob/main/devbox/box-cleanup.md#when-a-notice-comes"
 ALERT_SECONDS=120
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 
-MESSAGE_LIMIT=600
 ZERO_DAYS=3
 STEP_FAIL_RUNS=3
 
@@ -233,8 +233,7 @@ alerted() {
 
 tell() {
     local key="$1" message="$2"
-    message="${message:0:$MESSAGE_LIMIT}"
-    if alerted "$message" --program "$ALERT_PROGRAM" --key "$key" --message-file -; then
+    if alerted "$message" --program "$ALERT_PROGRAM" --key "$key" --url "$ALERT_URL" --message-file -; then
         say "told #fleet-alerts: $message"
         return 0
     fi

@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from gcloud_stub import gcloud_env, published
+from gcloud_stub import gcloud_env, opens_a_section, published
 
 WATCH_PATH = Path(__file__).resolve().parent.parent / "devbox-offbox-watch"
 SESSION = "01a1a7fc-a94f-72f8-9651-bd5ecd335709"
@@ -392,8 +392,9 @@ def test_a_box_notice_is_posted_once_to_fleet_alerts(
     [post] = published(gcloud)
     notification = post["notification"]
     assert (notification["program"], notification["key"]) == ("devbox-offbox-watch", STALL_REFUSAL_KEY)
-    assert notification["summary"].startswith("NOT RESTARTED, 1 dead session(s) on sami-devbox: UTIL"), notification
-    assert f"told #fleet-alerts: {notification['summary']}" in capsys.readouterr().out
+    assert opens_a_section(notification["url"]), notification["url"]
+    assert notification["subject"].startswith("NOT RESTARTED, 1 dead session(s) on sami-devbox: UTIL"), notification
+    assert f"told #fleet-alerts: {notification['subject'].removesuffix('…')}" in capsys.readouterr().out
     assert not record.exists(), record.read_text()
     assert not (tmp_path / "undelivered").exists()
 
