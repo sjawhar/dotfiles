@@ -4,7 +4,7 @@ name: x1-proof
 # scripts/agentbox's ensure_box_dns against a real systemd-resolved and Docker.
 on:
   push:
-    branches: [INFRA-7414/x1-proof]
+    branches: [INFRA-7414/x1-proof, INFRA-7414/x1-proof-red]
 
 permissions:
   contents: read

@@ -114,4 +114,26 @@ for proto in udp tcp; do
     sudo ss -Hlnutp 'sport = :53'
 done
 
+iface="$(ip -o -4 addr show | awk -v g="$gateway" 'index($4, g "/") == 1 {print $2; exit}')"
+step "another program holds $gateway%$iface:53/udp beside systemd-resolved: no box servers, and the launch fails"
+sudo python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, sys.argv[2].encode())
+s.bind((sys.argv[1], 53))
+time.sleep(900)' "$gateway" "$iface" &
+squatter=$!
+sleep 1
+sudo ss -Hlnutp 'sport = :53'
+sudo ss -Hlnup 'sport = :53' | grep -F "$gateway%$iface:53" | grep -qvF '"systemd-resolve"' || { echo "FAIL: the interface squatter did not bind"; exit 1; }
+sudo ss -Hlnup 'sport = :53' | grep -F " $gateway:53 " | grep -qF '"systemd-resolve"' || { echo "FAIL: systemd-resolved does not hold $gateway:53/udp beside the squatter"; exit 1; }
+if out="$(ensure 2>&1)"; then printf '%s\n' "$out"; echo "FAIL: the launch chose servers while another program held $gateway%$iface:53/udp"; exit 1; fi
+printf '%s\n' "$out"
+grep -qF "does not answer on $gateway:53" <<<"$out" || { echo "FAIL: not the listener refusal"; exit 1; }
+sudo kill "$squatter"; wait "$squatter" 2>/dev/null || true
+sleep 1
+step "the interface squatter stops; the next launch gets $gateway"
+out="$(ensure)"
+[[ "$out" == $'--dns\n'"$gateway" ]] || { echo "FAIL: not the gateway"; exit 1; }
+
 step "PASS"
