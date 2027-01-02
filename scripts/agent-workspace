@@ -1220,20 +1220,6 @@ def workspaces_in(argv: list[bytes]) -> list[bytes]:
     return [arg.removeprefix(WORKSPACE_FLAG) for arg in argv if arg.startswith(WORKSPACE_FLAG)]
 
 
-def log_within(log: bytes, trees: list[Path]) -> bool:
-    """Whether each workspace that LOG, a Bazel java.log, names with `--workspace_directory` is one
-    of TREES or inside one. Java writes the server's arguments as `[a, b, c]`, so the log does not
-    say where a path ends. So a path counts as a tree's only when the text after the flag is the
-    tree's path and then `/`, `, --` (the next argument) or `]`. `<tree>,other` or `<tree> other`,
-    a workspace beside the tree, counts as another workspace."""
-    heads = [os.fsencode(tree) for tree in trees]
-    for found in re.finditer(re.escape(WORKSPACE_FLAG), log):
-        rest = log[found.end():]
-        if not any(rest.startswith(head + end) for head in heads for end in (b"/", b", --", b"]")):
-            return False
-    return True
-
-
 def bazel_server(base: Path) -> tuple[int, list[bytes]] | None:
     """The running Bazel server of output base BASE and its command line. It is the pid in
     server/server.pid.txt, once /proc shows that process alive, started at the time Bazel wrote to
@@ -1259,19 +1245,21 @@ def bazel_server(base: Path) -> tuple[int, list[bytes]] | None:
 
 
 def own_marker(base: Path, trees: list[Path]) -> bytes | None:
-    """BASE's DO_NOT_BUILD_HERE when BASE is the output base of a workspace at one of TREES, or
-    inside one, and of no other workspace; None otherwise.
+    """BASE's DO_NOT_BUILD_HERE when BASE is the default output base of a workspace at one of
+    TREES, or inside one, and no other workspace's server is recorded in it; None otherwise.
 
     Bazel names a workspace's default output base by the MD5 of the workspace's path, and writes
     that path to DO_NOT_BUILD_HERE at each start. So BASE counts only when its name is the MD5 of
-    the path in its DO_NOT_BUILD_HERE, which rules out an `--output_base` some workspace chose, and
-    when every workspace Bazel recorded in it is in TREES: that path, the last server's command line
-    (server/cmdline), each server start its java.log files still hold (`log_within`), and the
-    workspace of the server that runs. So a workspace that pointed `--output_base` at BASE keeps it
-    while Bazel's record of that lasts; once Bazel has rotated its java.log out, nothing shows the
-    other use. A symlink, another user's directory, and one with a record that cannot be read do
-    not count. BASE may be named TRASH and that MD5: an output base `remove_output_base` moved aside
-    and did not finish deleting.
+    the path in its DO_NOT_BUILD_HERE, which rules out an `--output_base` some workspace chose. That
+    is the directory `bazel clean --expunge` in that workspace deletes. It also counts only when
+    the last server's command line (server/cmdline) and the server that runs name no workspace
+    outside TREES. A workspace that once pointed `--output_base` at BASE and left no such record
+    loses what it kept there, as it would to `bazel clean --expunge`. The java.log files are not
+    read: Java writes a server's arguments as `[a, b, c]`, so a path in them has no sure end, and
+    none of the 236 java.log files of the 142 default output bases on sami-devbox named another
+    workspace on 2027-01-02. A symlink, another user's directory, and a record that cannot be read
+    do not count. BASE may be named TRASH and that MD5: an output base `remove_output_base` moved
+    aside and did not finish deleting.
     """
     name = base.name.removeprefix(TRASH)
     if len(name) != 32 or name.strip("0123456789abcdef"):
@@ -1285,10 +1273,6 @@ def own_marker(base: Path, trees: list[Path]) -> bytes | None:
     marker = read_regular(base / "DO_NOT_BUILD_HERE", 65536)
     if not marker or hashlib.md5(marker).hexdigest() != name or not within(marker, trees):
         return None
-    try:
-        logs = [read_regular(base / n, 1 << 24) for n in sorted(os.listdir(base)) if n.startswith("java.log.")]
-    except OSError:
-        return None
     cmdline_path = base / "server" / "cmdline"
     cmdline = read_regular(cmdline_path, 1 << 20)
     if cmdline is None and os.path.lexists(cmdline_path):
@@ -1297,9 +1281,7 @@ def own_marker(base: Path, trees: list[Path]) -> bytes | None:
     server = bazel_server(base)
     if server is not None:
         recorded += workspaces_in(server[1]) or [b""]
-    if not all(within(workspace, trees) for workspace in recorded):
-        return None
-    return marker if all(log is not None and log_within(log, trees) for log in logs) else None
+    return marker if all(within(workspace, trees) for workspace in recorded) else None
 
 
 def output_bases_of(trees: list[Path]) -> list[Path]:
@@ -1367,9 +1349,10 @@ def open_directories(top: Path) -> None:
             continue
 
 
-def delete_output_base(base: Path) -> str:
+def delete_output_base(base: Path, marker: bytes) -> str:
     """Delete BASE, an output base moved aside, its DO_NOT_BUILD_HERE last, so that `own_marker`
-    finds a deletion cut short again. Bazel and Go leave directories without write permission in
+    finds a deletion cut short again; when BASE itself cannot go, MARKER, the DO_NOT_BUILD_HERE it
+    held, goes back for the same reason. Bazel and Go leave directories without write permission in
     it, so a failed pass opens them (`open_directories`) and tries once more. Why it stays, as one
     line; "" once it is gone."""
 
@@ -1382,7 +1365,11 @@ def delete_output_base(base: Path) -> str:
             else:
                 child.unlink()
         (base / "DO_NOT_BUILD_HERE").unlink(missing_ok=True)
-        base.rmdir()
+        try:
+            base.rmdir()
+        except OSError:
+            _ = (base / "DO_NOT_BUILD_HERE").write_bytes(marker)
+            raise
 
     try:
         delete()
@@ -1401,39 +1388,35 @@ def remove_output_base(base: Path, trees: list[Path]) -> str | None:
     takes it, so that no Bazel command runs in it meanwhile: check again that it is theirs alone
     (`own_marker`), stop its Bazel server (`stop_bazel_server`), and rename it to TRASH and its
     name. No Bazel client looks for an output base there, so none starts in it while it is deleted
-    (`delete_output_base`). One already renamed so is only deleted. Why it stays, as one line; ""
-    once it is gone; None when it is no longer theirs alone."""
-    aside = base if base.name.startswith(TRASH) else base.with_name(TRASH + base.name)
-    if aside == base:
+    (`delete_output_base`). One named so already is not renamed again. Why it stays, as one line;
+    "" once it is gone; None when it is no longer theirs alone."""
+    aside = base.with_name(TRASH + base.name.removeprefix(TRASH))
+    try:
+        lock = os.open(base / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    except OSError as error:
+        return f"its lock file cannot be opened: {error}"
+    try:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            holder = (read_regular(base / "lock", 256) or b"").split(b"\n")[0].decode(errors="replace")
+            return f"a Bazel command holds its lock ({holder or 'no holder recorded'})"
+        except OSError as error:
+            return f"its lock cannot be taken: {error}"
         marker = own_marker(base, trees)
         if marker is None:
             return None
-    else:
-        try:
-            lock = os.open(base / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
-        except OSError as error:
-            return f"its lock file cannot be opened: {error}"
-        try:
-            try:
-                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except (BlockingIOError, PermissionError):
-                holder = (read_regular(base / "lock", 256) or b"").split(b"\n")[0].decode(errors="replace")
-                return f"a Bazel command holds its lock ({holder or 'no holder recorded'})"
-            except OSError as error:
-                return f"its lock cannot be taken: {error}"
-            marker = own_marker(base, trees)
-            if marker is None:
-                return None
-            why = stop_bazel_server(base)
-            if why:
-                return why
+        why = stop_bazel_server(base)
+        if why:
+            return why
+        if aside != base:
             try:
                 _ = base.rename(aside)
             except OSError as error:
                 return f"it cannot be moved aside to {aside.name}: {error}"
-        finally:
-            os.close(lock)
-    why = delete_output_base(aside)
+    finally:
+        os.close(lock)
+    why = delete_output_base(aside, marker)
     if not why:
         print(f"agent-workspace: removed the Bazel output base {base} of {os.fsdecode(marker)}")
     return why

@@ -1752,14 +1752,6 @@ class BazelOutputBaseTest(WorkspaceCase):
         self.assertEqual(command.stdout.readline(), b"locked\n")
         return command
 
-    @staticmethod
-    def java_log(base: Path, workspace: str) -> None:
-        """A java.log in BASE of a server start in WORKSPACE, as Bazel writes one."""
-        (base / "java.log.host.tester.log.java.20270102-120000.42").write_text(
-            "I [BlazeRuntime.main] Starting Bazel server with pid 42 and , args "
-            f"[--max_idle_secs=10800, --workspace_directory={workspace}, --default_system_javabase=]\n"
-        )
-
     def tree(self, name: str, *flags: str) -> Path:
         self.assertEqual(self.run_aw("new", "proj", name, *flags)[0], 0)
         return self.wt / "proj" / name
@@ -1787,7 +1779,6 @@ class BazelOutputBaseTest(WorkspaceCase):
         tree = self.tree("alpha")
         own = self.output_base(tree)
         nested = self.output_base(tree / "tools", root=self.home_root)
-        self.java_log(nested, f"{os.path.realpath(tree)}/tools")
         server = self.server(own, tree)
         code, out = self.rm("proj", "alpha")
         self.assertEqual(code, 0, out)
@@ -1828,33 +1819,15 @@ class BazelOutputBaseTest(WorkspaceCase):
         other = os.path.realpath(sibling)
         kept = {
             "the source checkout's": self.output_base(self.source),
-            "one that `<tree>,other`, a workspace beside the tree, used, as its java.log records": self.output_base(
-                tree / "comma"
-            ),
-            "one that `<tree> other`, a workspace beside the tree, used, as its java.log records": self.output_base(
-                tree / "space"
-            ),
             "a sibling whose name starts with the tree's": self.output_base(sibling),
             "an --output_base the workspace chose, not named by its MD5": self.output_base(tree, name="custom"),
             "an --output_base the workspace chose, named like an MD5 but not its": self.output_base(
                 tree, name=hashlib.md5(b"/some/other/workspace").hexdigest()
             ),
             "another user's": self.output_base(tree, root=self.root.with_name("_bazel_someone")),
-            "one another workspace started a server in, as its java.log records": self.output_base(
-                tree, root=self.home_root
-            ),
             "one whose last server served another workspace": self.output_base(tree / "cmdline"),
             "one whose running server serves another workspace": self.output_base(tree / "running"),
         }
-        self.java_log(kept["one another workspace started a server in, as its java.log records"], other)
-        self.java_log(
-            kept["one that `<tree>,other`, a workspace beside the tree, used, as its java.log records"],
-            f"{os.path.realpath(tree)},other",
-        )
-        self.java_log(
-            kept["one that `<tree> other`, a workspace beside the tree, used, as its java.log records"],
-            f"{os.path.realpath(tree)} other",
-        )
         cmdline = kept["one whose last server served another workspace"] / "server" / "cmdline"
         cmdline.parent.mkdir()
         cmdline.write_bytes(b"bazel\0" + os.fsencode(f"--workspace_directory={other}") + b"\0--foo\0")
@@ -1920,11 +1893,27 @@ class BazelOutputBaseTest(WorkspaceCase):
                 self.assertEqual(code, 0, out)
                 self.assertFalse(own.exists(), out)
 
+    def test_a_bazel_command_that_starts_while_rm_deletes_keeps_its_own_files(self) -> None:
+        tree = self.tree("alpha")
+        base = self.output_base(tree)
+        delete = AW.delete_output_base
+
+        def command_starts(aside: Path, marker: bytes) -> str:
+            base.mkdir(exist_ok=True)
+            (base / "lock").write_text("pid=1\nowner=client\n")
+            (base / "started.txt").write_text("a file of the Bazel command that started\n")
+            return delete(aside, marker)
+
+        with mock.patch.object(AW, "delete_output_base", side_effect=command_starts):
+            code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((base / "started.txt").is_file(), out)
+        self.assertEqual(list(self.root.glob(AW.TRASH + "*")), [], out)
+
     def test_rm_of_a_tree_whose_path_has_a_space_removes_its_output_base(self) -> None:
         tree = self.wt / "proj" / "own space"
         self.assertEqual(self.run_aw("new", "proj", "own", "--independent", "--path", str(tree))[0], 0)
         own = self.output_base(tree)
-        self.java_log(own, os.path.realpath(tree))
         server = self.server(own, tree)
         code, out = self.rm(str(tree))
         self.assertEqual(code, 0, out)
@@ -1939,6 +1928,25 @@ class BazelOutputBaseTest(WorkspaceCase):
         code, out = self.rm(str(gone))
         self.assertEqual(code, 0, out)
         self.assertFalse(aside.exists(), out)
+
+    def test_rm_stops_the_server_of_an_output_base_named_like_one_moved_aside(self) -> None:
+        tree = self.tree("alpha")
+        base = self.output_base(tree)
+        aside = base.with_name(AW.TRASH + base.name)
+        base.rename(aside)
+        server = self.server(aside, tree)
+        command = self.hold_lock(aside)
+        code, out = self.rm("proj", "alpha")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"a Bazel command holds its lock (pid={command.pid})", out)
+        self.assertTrue((aside / "DO_NOT_BUILD_HERE").is_file(), out)
+        self.assertIsNone(server.poll(), "rm stopped a server a Bazel command runs in")
+        command.kill()
+        _ = command.wait()
+        code, out = self.rm(str(tree))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(aside.exists(), out)
+        self.assertEqual(server.wait(timeout=5), -signal.SIGTERM)
 
     def test_rm_by_path_finishes_a_worktree_deleted_by_hand(self) -> None:
         tree = self.tree("gone")
@@ -2018,18 +2026,22 @@ class BazelOutputBaseTest(WorkspaceCase):
         self.assertFalse(right_base.exists(), out)
 
     def test_a_base_that_cannot_go_keeps_what_the_next_rm_needs(self) -> None:
-        tree = self.tree("alpha")
-        base = self.output_base(tree)
-        self.root.chmod(0o555)
-        self.addCleanup(self.root.chmod, 0o755)
-        code, out = self.rm("proj", "alpha")
-        self.assertEqual(code, 1, out)
-        self.assertIn("Bazel output bases of it stay", out)
-        self.assertTrue((base / "DO_NOT_BUILD_HERE").is_file(), out)
-        self.root.chmod(0o755)
-        code, out = self.rm("proj", "alpha")
-        self.assertEqual(code, 0, out)
-        self.assertFalse(base.exists(), out)
+        for name, moved_aside in (("alpha", False), ("beta", True)):
+            with self.subTest(moved_aside=moved_aside):
+                tree = self.tree(name)
+                base = self.output_base(tree)
+                if moved_aside:
+                    base = base.rename(base.with_name(AW.TRASH + base.name))
+                self.root.chmod(0o555)
+                self.addCleanup(self.root.chmod, 0o755)
+                code, out = self.rm("proj", name)
+                self.assertEqual(code, 1, out)
+                self.assertIn("Bazel output bases of it stay", out)
+                self.assertTrue((base / "DO_NOT_BUILD_HERE").is_file(), out)
+                self.root.chmod(0o755)
+                code, out = self.rm(str(tree))
+                self.assertEqual(code, 0, out)
+                self.assertFalse(base.exists(), out)
 
     def test_rm_changes_no_file_outside_the_output_base(self) -> None:
         outside = self.base / "outside.txt"
