@@ -88,7 +88,7 @@ elif [[ -n "$loaded" ]]; then line udp UNCONN "$loaded" systemd-resolve 9; fi
 if [[ -n "${STUB_OTHER_TCP_LISTENER:-}" ]]; then line tcp LISTEN "$STUB_GATEWAY" dnsmasq 7
 elif [[ -n "$loaded" ]]; then line tcp LISTEN "$loaded" systemd-resolve 9; fi
 [[ -z "${STUB_IFACE_LISTENER:-}" ]] || line udp UNCONN "$STUB_GATEWAY%br-box" dnsmasq 7
-exit 0
+exit "${STUB_SS_EXIT:-0}"
 """
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
@@ -233,6 +233,12 @@ class AgentboxDns(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{GATEWAY}:53", result.stderr)
                 self.assertFalse(self.run_args.exists(), "a box was started with another program as its resolver")
+
+    def test_no_box_starts_when_ss_fails_after_printing_resolved_s_rows(self) -> None:
+        result = self.launch(STUB_SS_EXIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{GATEWAY}:53", result.stderr)
+        self.assertFalse(self.run_args.exists(), "a box was started on a failed listener scan")
 
     def test_two_boxes_that_start_at_once_restart_resolved_once(self) -> None:
         """Both launches find no drop-in. Each would write it and restart resolved unless one lock
