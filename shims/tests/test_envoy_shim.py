@@ -32,6 +32,9 @@ class EnvoyShimTest(BoundedTestCase):
         pinned = write_executable(self.root / "installed/bin/envoy", """#!/bin/bash
 printf '%s\n' "$@"
 /bin/cat
+if [[ -n "${TEST_ENVOY_STDERR:-}" ]]; then
+    printf '%s\\n' "$TEST_ENVOY_STDERR" >&2
+fi
 exit 75
 """)
         _ = write_executable(self.root / "bin/mise", """#!/bin/bash
@@ -43,6 +46,11 @@ case "$*" in
         printf '%s\n' "$TEST_BINARY"
         ;;
     'install -C / envoy')
+        echo "mise downloading envoy" >&2
+        if [[ ! -f "${TEST_ARCHIVE:-}" ]]; then
+            echo "mise could not install envoy: archive unavailable" >&2
+            exit 1
+        fi
         mv -- "$TEST_ARCHIVE" "$TEST_BINARY" || exit 1
         echo "mise installed envoy"
         ;;
@@ -66,12 +74,20 @@ esac
     def test_installs_the_checkout_pin_on_first_use(self) -> None:
         pinned = Path(self.env["TEST_BINARY"])
         archive = pinned.rename(self.root / "archived-envoy")
-        env = {**self.env, "TEST_ARCHIVE": str(archive)}
+        env = {**self.env, "TEST_ARCHIVE": str(archive), "TEST_ENVOY_STDERR": "Envoy diagnostic"}
         args = ["session", "send", "11111111-1111-4111-8111-111111111111", "--message-file", "-"]
         result = self.launch([str(self.command), *args], cwd=self.root, env=env, input="first call\n")
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [*args, "first call"])
+        self.assertEqual(result.stderr, "Envoy diagnostic\n")
         self.assertTrue(pinned.is_file())
+
+    def test_reports_the_first_use_install_error(self) -> None:
+        Path(self.env["TEST_BINARY"]).unlink()
+        result = self.launch([str(self.command), "--version"], cwd=self.root, env=self.env)
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("mise could not install envoy: archive unavailable", result.stderr)
 
     def test_rejects_resolution_to_the_shim_itself(self) -> None:
         self.assertTrue(self.shim.is_file(), "the Envoy shim must exist")

@@ -10,8 +10,14 @@ pinned_mise() {
 
 if ! binary="$(pinned_mise which -C / envoy --tool envoy 2>/dev/null)"; then
     binary="$(
-        pinned_mise install -C / envoy >&2 &&
-        pinned_mise which -C / envoy --tool envoy
+        install_log="$(mktemp)" || exit 1
+        trap 'rm -f -- "$install_log"' EXIT
+        if pinned_mise install -C / envoy >"$install_log" 2>&1 &&
+            pinned_mise which -C / envoy --tool envoy 2>>"$install_log"; then
+            exit 0
+        fi
+        cat -- "$install_log" >&2
+        exit 1
     )" || binary=""
 fi
 if [[ ! -x "$binary" || "$binary" -ef "$self" ]]; then
