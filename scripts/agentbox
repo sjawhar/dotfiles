@@ -5426,11 +5426,14 @@ move_to_daemon_dir() {
     [[ -n "$1" ]] && /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --omp-daemon "$PROC/$1" 2>/dev/null || true
 }
 # Each service of session $1 that has not ended in omp 19 daemon directory $2, one "<unit id>\t<name>\t<project dir>"
-# per line: a persisted or detached service outlives its session's omp. Fails when `omp ps` fails or prints no board.
+# per line: a persisted or detached service outlives its session's omp. Fails when `omp ps` fails or prints no board,
+# and with 3 when no daemon answered and the store shows a service of the session as ended with the daemon: omp ps
+# prints that for a service that may still run.
 move_to_session_services() {
     OMP_DAEMON_DIR="$2" omp ps --all --json | jq -r --arg sid "$1" '
-        .reports[].units[] | select(.kind == "proc" and .owner == $sid and .state != "exited" and .state != "failed")
-        | [.id, .key, .scope.dir] | @tsv'
+        (has("daemon") | not) as $offline | .reports[].units[] | select(.kind == "proc" and .owner == $sid)
+        | if $offline and .exitReason == "daemon exited" then "" | halt_error(3) else . end
+        | select(.state != "exited" and .state != "failed") | [.id, .key, .scope.dir] | @tsv'
 }
 move_to_session_scopes() {
     systemctl --user list-units --type=scope --no-legend --plain 2>/dev/null \
@@ -5438,11 +5441,12 @@ move_to_session_scopes() {
 }
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
-    local sid="$1" daemon="$2" box="${3:-}" services="" id name dir scope why="" left=() found=0
+    local sid="$1" daemon="$2" box="${3:-}" services="" id name dir scope why="" rc=0 left=() found=0
     (( MOVE_TO_STOP_SERVICES )) || return 0
     if [[ -n "$box" ]]; then :    # the box ended with the hang-up, and its daemon and services with it
     elif [[ -z "$daemon" ]]; then why="the environment of its omp could not be read"
-    elif ! services="$(move_to_session_services "$sid" "$daemon")"; then why="omp ps --all --json failed"; fi
+    else services="$(move_to_session_services "$sid" "$daemon")" || rc=$?; fi
+    case "$rc" in 0) ;; 3) why="no omp daemon answered omp ps" ;; *) why="omp ps --all --json failed" ;; esac
     while IFS=$'\t' read -r id name dir; do
         [[ -n "$id" ]] || continue
         found=1
@@ -7886,6 +7890,13 @@ move_to_wait_flight() {
     done
 }
 
+# Whether docker knows no container named $1 any more. A docker that does not answer says nothing about the box.
+move_to_box_gone() {
+    local err
+    err="$(docker inspect "$1" 2>&1 >/dev/null)" && return 1
+    [[ "${err,,}" == *"no such "* ]]
+}
+
 move_to_run() {
     local job="$1" target group n i stamp me reason=""
     MOVE_TO_STATE="reading the job"
@@ -8147,8 +8158,8 @@ move_to_run() {
         if [[ -n "${boxes[i]}" ]]; then
             box_reclaim "${boxes[i]}"
             docker kill -s SIGHUP "${boxes[i]}" >/dev/null 2>&1 || true
-            while (( waited < MOVE_TO_HANGUP_WAIT )) && docker inspect "${boxes[i]}" >/dev/null 2>&1; do sleep 1; waited=$((waited + 1)); done
-            if docker inspect "${boxes[i]}" >/dev/null 2>&1; then alive+=("$i"); else down+=("$i"); fi
+            while (( waited < MOVE_TO_HANGUP_WAIT )) && ! move_to_box_gone "${boxes[i]}"; do sleep 1; waited=$((waited + 1)); done
+            if move_to_box_gone "${boxes[i]}"; then down+=("$i"); else alive+=("$i"); fi
         else
             if [[ "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" == omp ]]; then kill -HUP "${pids[i]}" 2>/dev/null || true; fi
             while (( waited < MOVE_TO_HANGUP_WAIT )) && kill -0 "${pids[i]}" 2>/dev/null; do sleep 1; waited=$((waited + 1)); done

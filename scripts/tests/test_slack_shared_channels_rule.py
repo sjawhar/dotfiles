@@ -4,8 +4,9 @@ omp sends one, and only a send.
 
 omp 19 sends it as the mcp__slack_send_message tool, whose arguments are the JSON payload, or as the eval global
 slack.send_message. In eval code a read of a direct message (slack.read_channel({"channel_id": "D..."})) has the same
-JSON, so eval gets only the send pattern, which finds the channel inside the send call's own argument object. The test
-asks the pinned omp's own `omp ttsr test` (OMP_TEST_BINARY, as the scripts-tests workflow sets it):
+JSON, so eval gets only the send pattern, which finds the channel inside the send call's own argument object, outside
+its quoted strings. The test asks the pinned omp's own `omp ttsr test` (OMP_TEST_BINARY, as the scripts-tests workflow
+sets it):
 
     OMP_TEST_BINARY="$(mise which omp)" PYTHONPATH=. uvx pytest scripts/tests/test_slack_shared_channels_rule.py
 """
@@ -30,6 +31,7 @@ CHANNEL = '{"channel_id": "C0C27K7UMRP", "text": "hi"}'
 PY_SEND = 'await slack.send_message({"channel_id": "D0C27K7UMRP", "text": "hi"})'
 PY_READ = 'await slack.read_channel({"channel_id": "D0C27K7UMRP"})'
 PY_SHARED = 'await slack.send_message({"channel_id": "C0C27K7UMRP", "text": "hi"})'
+PY_BRACES = 'await slack.send_message({"message": "Use {name} here", "channel_id": "D0C27K7UMRP"})'
 
 
 def cell(code: str) -> str:
@@ -53,6 +55,11 @@ CASES = [
      ["--tool", "eval", 'await slack.send_message(\n    {"text": "hi",\n     "channel_id": "D0C27K7UMRP"},\n)'], {CODE_RULE}),
     ("a send whose text has parentheses before the channel",
      ["--tool", "eval", 'await slack.send_message({"text": "done (see PR)", "channel_id": "U0C27K7UMRP"})'], {CODE_RULE}),
+    ("a send whose message has braces before the channel", ["--tool", "eval", PY_BRACES], {CODE_RULE}),
+    ("a send whose message has braces before the channel, as JSON arguments", ["--tool", "eval", cell(PY_BRACES)], {CODE_RULE}),
+    ("a send to a channel whose text is a direct message's channel_id",
+     ["--tool", "eval", 'await slack.send_message({"channel_id": "C0C27K7UMRP", "text": "channel_id: D0C27K7UMRP"})'],
+     set()),
     ("a comment that names a send, then a direct message id",
      ["--tool", "eval", '# then slack.send_message\nchannel_id = "D0C27K7UMRP"'], set()),
     ("a send whose text has & before the channel",

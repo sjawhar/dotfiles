@@ -1,7 +1,7 @@
 ---
 description: Sending a Slack direct message to a person in Sami's name from eval code
 condition:
-  - '(mcp__slack_|slack\.)(slack_)?(send_message|send_message_draft|schedule_message)\s*\(\s*\{[^}]{0,400}channel[-_]id\W{0,12}[UD][A-Z0-9]{8,}\b'
+  - '(mcp__slack_|slack\.)(slack_)?(send_message|send_message_draft|schedule_message)\s*\(\s*\{(?:"[^"\n]*"|''[^''\n]*''|[^"''}]){0,400}\\?["'']?channel[-_]id\\?["'']?\s*[:=]\s*\\?["''][UD][A-Z0-9]{8,}\b'
 scope: "tool:eval"
 interruptMode: tool-only
 ---

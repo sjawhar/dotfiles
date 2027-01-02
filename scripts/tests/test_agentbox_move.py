@@ -4897,10 +4897,13 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual((out.returncode, out.stdout.rstrip("\n")), (0, daemon), out.stderr)
 
     def test_services_that_omp_ps_cannot_show_are_unknown(self) -> None:
-        """When `omp ps --all --json` fails, or the moved omp named no daemon, the session's services are UNKNOWN: said to
-        the session and the box owner, never that nothing is left. A board leaves another session's service alone."""
+        """When `omp ps --all --json` fails, or the moved omp named no daemon, or no daemon answered and the store shows
+        a service of the session as ended with the daemon (omp ps prints that for one that may still run), the session's
+        services are UNKNOWN: said to the session and the box owner, never that nothing is left. A board leaves another
+        session's service alone, and a daemon that answered shows its own history of an earlier shutdown."""
         web = {"id": "u1", "kind": "proc", "key": "Web", "owner": self.TO, "state": "running", "scope": {"dir": "/x"}}
         theirs = {**web, "id": "u9", "key": "u9", "owner": self.TO2}
+        ended = {"id": "u0", "kind": "proc", "key": "Loop", "owner": self.TO, "state": "exited", "exitReason": "daemon exited"}
         board, calls, daemon = self.root / "BOARD", self.root / "OMP_PS", self.root / "daemon"
         write_stub(self.stubs, "systemctl", "exit 0")
 
@@ -4924,6 +4927,12 @@ class AgentboxMove(unittest.TestCase):
         out, asked, sent = stop({"daemon": {"pid": 4242}, "reports": []})
         self.assertIn(f"{self.TO}: no service or scope of this session is left running here", out)
         self.assertEqual(sent, "")
+        out, asked, sent = stop({"reports": [{"units": [ended]}]})
+        self.assertEqual(asked, [f"{daemon} ps --all --json"])
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN: no omp daemon answered omp ps", out)
+        self.assertIn(f"services that could not be read under {daemon} (no omp daemon answered omp ps)", sent)
+        out, asked, sent = stop({"daemon": {"pid": 4242}, "reports": [{"units": [ended]}]})
+        self.assertIn(f"{self.TO}: no service or scope of this session is left running here", out)
         out, asked, sent = stop({"reports": []}, "")
         self.assertEqual(asked, [])
         self.assertIn(f"{self.TO}: its services here are UNKNOWN: the environment of its omp could not be read", out)
@@ -6658,7 +6667,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(member["spec"], ["-e", "OMP_PROFILE=pbc", "--dir", str(self.lane)])
         [call] = [c for c in self.local_tmux.read_text(encoding="utf-8").splitlines() if "run-shell" in c]
         self.assertIn(f"run-shell -b -t %81 setsid --fork {AGENTBOX} move --to-run {job}", call)
-        write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && exit 1; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
+        write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && { echo "Error: No such object: $2" >&2; exit 1; }; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
         calls = self.root / "OMP_PS"
         write_stub(self.stubs, "omp", f'printf "%s\\n" "$*" >>"{calls}"')
         run = self.run_bash(f'move_to_run "{job}"')
@@ -6669,6 +6678,16 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"{self.TO}: no service or scope of this session is left running here", run.stdout)
         self.assertNotIn("UNKNOWN", run.stdout)
         self.assertEqual(self.move_log()[0][5], "moved")
+
+    def test_a_box_is_gone_only_when_docker_knows_no_such_container(self) -> None:
+        """A docker that does not answer says nothing about the box, so the hang-up waits for it as for a live box."""
+        for error, gone in (("Error: No such object: agentbox-01", 0), ("Error response from daemon: No such container: agentbox-01", 0),
+                            ("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?", 1)):
+            with self.subTest(error=error):
+                write_stub(self.stubs, "docker", f'echo "{error}" >&2; exit 1')
+                self.assertEqual(self.run_bash("move_to_box_gone agentbox-01").returncode, gone)
+        write_stub(self.stubs, "docker", "exit 0")
+        self.assertEqual(self.run_bash("move_to_box_gone agentbox-01").returncode, 1)
 
     def test_a_box_that_cannot_write_host_paths_moves_to_another_machine_into_one(self) -> None:
         """`move --to` from a --no-host-writes box writes the spec the target's launcher and a
@@ -6697,7 +6716,7 @@ class AgentboxMove(unittest.TestCase):
         spec = member["spec"]
         self.assertIn("--no-host-writes", spec, spec)
         self.assertNotIn("--", spec, "the spec holds no separator: the flag cannot land after it")
-        write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && exit 1; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
+        write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && { echo "Error: No such object: $2" >&2; exit 1; }; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         [started] = [c for c in (self.remote / "TMUX").read_text(encoding="utf-8").splitlines() if c.startswith("new-")]
