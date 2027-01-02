@@ -6088,7 +6088,7 @@ move_to_rsync() {
                 waited=0
                 read -r -t 1 -u "$tick_fd" || waited=$?
                 (( waited > 128 )) || break
-                (( ++n % MOVE_TO_RSYNC_TICK == 0 )) || continue
+                (( ++n % 10#$MOVE_TO_RSYNC_TICK == 0 )) || continue
                 line="rsync $kind: ${label:-copying} for $((SECONDS - start))s: $(move_to_rsync_progress "$stats")"
                 say "$line"
                 for sid in ${MOVE_TO_ACTIVE_SIDS[@]+"${MOVE_TO_ACTIVE_SIDS[@]}"}; do
