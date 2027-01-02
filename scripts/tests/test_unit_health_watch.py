@@ -36,7 +36,7 @@ import unittest.mock
 from pathlib import Path
 
 from envoy_cli_stub import Listener, envoy_cli_env
-from gcloud_stub import gcloud_env, published
+from gcloud_stub import gcloud_env, opens_a_section, published
 
 SCRIPT = Path(
     os.environ.get("UNIT_HEALTH_WATCH_SCRIPT")
@@ -1933,7 +1933,7 @@ class TheIncidentHour(Harness):
         self.assertLessEqual(len(text), 200)
         self.assertTrue(text.startswith("UNIT RUNS NOT COMPLETING on "))
         self.assertIn("NO RUN COMPLETED - completed 0 of 118 runs", text)
-        self.assertIn("1 more in the report.", text)
+        self.assertIn("1 more in the log.", text)
         [report] = told.reports
         self.assertIn(
             "118 started, 0 completed, 116 killed at its 25s start limit (TimeoutStartSec)",
@@ -2322,12 +2322,13 @@ class EveryMessage(Harness):
             told = self.run_watch(stopped, [], ELEVEN_Z)
         sent = told.texts
         self.assertEqual(len(sent), 1, "six units, one message")
-        self.assertIn("more in the report", sent[0])
+        self.assertIn("more in the log", sent[0])
         [first] = told.reports
         [path] = self.reports_now()
         self.assertIn(f"report: {path}\n", out.getvalue())
         for name in self.NAMES:
             self.assertIn(f"{name}.service: TIMER STOPPED FIRING", first)
+            self.assertIn(f"condition: {name}.service TIMER STOPPED FIRING - ", out.getvalue())
         fine = [
             timer_unit(service=f"{name}.service", timer=f"{name}.timer", last_trigger=ELEVEN_Z + 290)
             for name in self.NAMES[:3]
@@ -2345,7 +2346,7 @@ class EveryMessage(Harness):
             self.assertLessEqual(len(text), 200, text)
             self.assertFalse(text.endswith("…"), text)
         self.assertTrue(sent[1].startswith("UNIT RUNS NOT COMPLETING on "))
-        self.assertIn("3 more in the report.", sent[1])
+        self.assertIn("3 more in the log.", sent[1])
         self.assertIn("lane-4-watch.service TIMER STOPPED FIRING closed", last.reports[0])
 
     def test_reports_older_than_a_week_are_pruned(self) -> None:
@@ -2375,6 +2376,7 @@ class Routing(Harness):
             told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
         [notification] = told.notifications
         self.assertEqual((notification["program"], notification["key"]), ("unit-health-watch", RUN_KEY))
+        self.assertTrue(opens_a_section(notification["url"]), notification["url"])
         self.assertTrue(notification["subject"].startswith(
             "UNIT RUNS NOT COMPLETING on sami-devbox: "), notification)
         self.assertIn(f"told #fleet-alerts: {notification['subject']}\n", out.getvalue())

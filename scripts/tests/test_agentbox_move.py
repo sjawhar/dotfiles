@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from envoy_cli_stub import ENVOY_CLI, NO_CREDENTIAL, NOT_MINTED, Listener, envoy_cli_env
-from gcloud_stub import gcloud_env, published
+from gcloud_stub import gcloud_env, opens_a_section, published
 
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
@@ -283,6 +283,7 @@ class AgentboxMove(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual((notification["program"], notification["key"], notification["subject"]),
                          ("agentbox", "agentbox/oldbox/move-down/S1", "a notice"))
+        self.assertTrue(opens_a_section(notification["url"]), notification["url"])
 
     def test_a_notice_fleet_alert_could_not_post_is_said_and_fails_nothing(self) -> None:
         r = self.run_bash('tell_box_owner "move-down/S1" "a notice"; echo went-on',
@@ -4490,7 +4491,7 @@ class AgentboxMove(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual((notification["program"], notification["key"]),
                          ("agentbox", f"agentbox/oldbox/move-refused/devbox/{self.TO}"))
-        self.assertIn("did NOT start and these sessions were not hung up", notification["subject"])
+        self.assertIn("the move from oldbox to devbox did NOT start and these sessions were not hung up", notification["subject"])
 
     def refused_job(self) -> Path:
         """One session's move job whose first copy fails, so its move is refused before the hang-up."""

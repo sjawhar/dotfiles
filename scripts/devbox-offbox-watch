@@ -129,6 +129,9 @@ FLEET_ALERTS = "fleet-alerts"
 FLEET_ALERT_PROGRAM = "devbox-offbox-watch"
 FLEET_ALERT_URL = "https://github.com/sjawhar/dotfiles/blob/main/scripts/devbox-offbox-watch.md#when-a-notice-comes"
 FLEET_ALERT_TIMEOUT = 120
+ENDS = {"box-up": "box-down", "stall-over": "stall", "train-gate-back": "train-gate-gone",
+        "train-procs-back": "train-procs-gone"}
+RECORDS = {"restart", "after-sent"}
 DEFAULT_OWNER = FLEET_ALERTS
 DEFAULT_CHIEF = "notifications.role.chief-of-staff"
 DEFAULT_TRAIN_OWNER = "notifications.role.legion-linux-controller"
@@ -464,12 +467,16 @@ class Reporter:
         return True, f"{answer['event_id']} to {answer['topic']}"
 
     def post(self, kind: str, about: str, text: str) -> str:
-        """Post TEXT in #fleet-alerts through scripts/fleet-alert, under the key
-        devbox-offbox-watch/<watched host>/KIND[/ABOUT]: "" when Pub/Sub took it, else why not,
-        which names fleet-alert's exit status and its last line on stderr."""
-        key = f"{FLEET_ALERT_PROGRAM}/{self.host.split('.')[0]}/{kind}" + (f"/{about}" if about else "")
+        """Send TEXT to #fleet-alerts through scripts/fleet-alert, under the key
+        devbox-offbox-watch/<watched host>/KIND[/ABOUT], where a kind in ENDS takes the key of the
+        notice that it ends: "" when Pub/Sub took it, else why not, which names fleet-alert's exit
+        status and its last line on stderr."""
+        key = (f"{FLEET_ALERT_PROGRAM}/{self.host.split('.')[0]}/{ENDS.get(kind, kind)}"
+               + (f"/{about}" if about else ""))
         try:
             done = subprocess.run([str(FLEET_ALERT), "--program", FLEET_ALERT_PROGRAM, "--key", key,
+                                   "--level", "record" if kind in RECORDS else "notification",
+                                   "--state", "cleared" if kind in ENDS else "firing",
                                    "--url", FLEET_ALERT_URL, "--message-file", "-"],
                                   input=text, capture_output=True, text=True, errors="replace",
                                   timeout=FLEET_ALERT_TIMEOUT)
@@ -1054,9 +1061,9 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
 
     if once(state, "stall_refusal_reported", bool(left_for_stall)):
         report.send([args.owner], "refuse-stall",
-                    f"NOT RESTARTED, {len(left_for_stall)} dead session(s) on {args.host}:"
-                    f" {', '.join(left_for_stall)}. The box is in a writeback stall"
-                    f" ({stall_detail}), where a resume hangs instead of starting -- a restarter"
+                    f"NOT RESTARTED, {len(left_for_stall)} dead session(s) on {args.host}, which is"
+                    f" in a writeback stall: {', '.join(left_for_stall)}. Evidence: {stall_detail}."
+                    f" A resume hangs there instead of starting -- a restarter"
                     f" without this rule would have made 87 useless resumes on 2026-11-04."
                     f" They are restarted on the first run after the stall clears. Nothing was"
                     f" killed.", about=session_set(refused_ids["stall"]))
@@ -1064,8 +1071,8 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         ten = len([r for r in state["restarts"] if now - r["at"] < 600])
         hour = len([r for r in state["restarts"] if now - r["at"] < 3600])
         report.send([args.owner], "refuse-limit",
-                    f"NOT RESTARTED, {len(left_for_limit)} dead session(s) on {args.host}:"
-                    f" {', '.join(left_for_limit)}. The restart limit is reached: {ten} restart(s)"
+                    f"NOT RESTARTED, {len(left_for_limit)} dead session(s) on {args.host}, at the"
+                    f" restart limit: {', '.join(left_for_limit)}. {ten} restart(s)"
                     f" in the last 10 min (limit {RESTARTS_PER_10_MIN}) and {hour} in the last hour"
                     f" (limit {RESTARTS_PER_HOUR}). devbox-offbox-watch has stopped restarting."
                     f" It starts again by itself once those windows empty, so if this repeats,"
@@ -1073,16 +1080,16 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     about=session_set(refused_ids["limit"]))
     if left_for_budget:
         report.send([args.owner], "defer-budget",
-                    f"DEFERRED TO THE NEXT RUN, {len(left_for_budget)} dead session(s) on"
-                    f" {args.host}: {', '.join(left_for_budget)}. This run had no wall-clock room"
-                    f" left: under {MIN_USEFUL_SECONDS} s remained of the unit's"
+                    f"DEFERRED TO THE NEXT RUN for want of time, {len(left_for_budget)} dead session(s) on"
+                    f" {args.host}: {', '.join(left_for_budget)}. Under {MIN_USEFUL_SECONDS} s remained of the unit's"
                     f" {UNIT_TIMEOUT_SECONDS} s (TimeoutStartSec). Nothing is wrong with"
                     f" these sessions; the next run in 5 min restarts them. If the SAME session is"
                     f" deferred run after run, the liveness leg has outgrown the budget -- measure"
                     f" a run and either make it cheaper or raise both limits together.", about=this_run)
     if once(state, "box_restart_reported", bool(left_for_box_restart)):
         report.send([args.owner], "refuse-box-restart",
-                    f"NOT RESTARTED, {len(left_for_box_restart)} dead session(s) on {args.host}:"
+                    f"NOT RESTARTED, {len(left_for_box_restart)} session(s) on {args.host} whose box is"
+                    f" starting again by itself:"
                     f" {'; '.join(left_for_box_restart)}. Each one's box is being relaunched in"
                     f" place right now (`agentbox restart` hangs omp up and spawns a fresh one in"
                     f" the same container, and in that gap the session is dead by every reading"

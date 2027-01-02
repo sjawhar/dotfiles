@@ -5,7 +5,8 @@ first on PATH, record each call in DIRECTORY/gcloud.calls, name a test topic and
 the helper's refusal log in DIRECTORY/refusals.log. `published(directory)` reads back each publish:
 its topic, the access token it was given, the file that held the token, and its notification. `calls(directory)` reads back the
 kind of each call: `mint <account>`, `adc` or `publish`. `refusals(directory)` reads back the
-refusal log's lines.
+refusal log's lines. `opens_a_section(url)` says whether a notice's link opens a heading of a page
+in this checkout.
 
 The stand-in answers `auth application-default print-access-token` with a token (`minted-token`
 with --impersonate-service-account, `adc-token` without), and `pubsub topics publish TOPIC
@@ -20,9 +21,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 FLEET_ALERT = Path(__file__).resolve().parents[1] / "fleet-alert"
+PAGES = "https://github.com/sjawhar/dotfiles/blob/main/"
 TOPIC = "projects/test-project/topics/alerts-to-slack"
 PUBLISHER = "publisher@test-project.example"
 
@@ -106,3 +109,11 @@ def refusals(directory: Path) -> list[str]:
     """The lines of the helper's refusal log: one per notice it could not post."""
     log = directory / "refusals.log"
     return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def opens_a_section(url: str) -> bool:
+    path, _, section = url.removeprefix(PAGES).partition("#")
+    page = FLEET_ALERT.parents[1] / path
+    return url.startswith(PAGES) and section in {
+        re.sub(r"[^\w -]", "", line.lstrip("#").strip().lower()).replace(" ", "-")
+        for line in page.read_text(encoding="utf-8").splitlines() if line.startswith("#")}

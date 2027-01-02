@@ -37,9 +37,9 @@ What one run does:
      run in three periods plus max_run. Lines marked scope=system use the system manager and
      journal via sudo -n; a failed read is UNKNOWN, not healthy.
   5. Say each new condition once, all of one run's news in one line of at most 200 characters.
-     The report file, which the log names, holds the counts, the last error systemd logged, the
-     last line the unit printed, and what to read. A condition that still holds is not said
-     again; its clear is one line.
+     The log has each of them and names the report file, which holds the counts, the last error
+     systemd logged, the last line the unit printed, and what to read. A condition that still
+     holds is not said again; its clear is one line.
 
 Notices go to Slack's #fleet-alerts through scripts/fleet-alert beside this file, as program
 unit-health-watch, whose fan superfans/alert-areas.yaml in theorem-labs/agent-infra names; they go
@@ -2091,7 +2091,7 @@ def fit(head: str, items: list[str], limit: int = MESSAGE_LIMIT) -> str:
 
     def compose(shown: list[str], left: int) -> str:
         body = ("; ".join(shown) + ".").replace("….", "…") if shown else ""
-        more = f" {left} more in the report." if left else ""
+        more = f" {left} more in the log." if left else ""
         return f"{head}{body}{more}"
 
     shown: list[str] = []
@@ -2102,7 +2102,8 @@ def fit(head: str, items: list[str], limit: int = MESSAGE_LIMIT) -> str:
             continue
         if not shown:
             room = limit - len(compose([""], left)) - 1
-            shown.append(item[: max(0, room)].rpartition(" ")[0] + "…")
+            cut = item[: max(0, room)]
+            shown.append((cut.rpartition(" ")[0] or cut) + "…")
             continue
         return compose(shown, len(items) - len(shown))
     return compose(shown, 0)
@@ -2489,7 +2490,10 @@ def run_once(options: argparse.Namespace) -> int:
                 if opened
                 else f"{HEADLINE[first_kind]} on {short}: "
             )
-            message = fit(head, items + [f"also {line}" for line in cleared])
+            items += [f"also {line}" for line in cleared]
+            for item in items:
+                log(f"condition: {item}")
+            message = fit(head, items)
     prune_reports(options)
 
     if not options.dry_run:

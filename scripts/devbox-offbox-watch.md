@@ -189,7 +189,8 @@ box with too few of them looks healthy and fails hours later at one path (CURL, 
 
 ## When a notice comes
 
-The line in #fleet-alerts says what the watch saw on the watched box. The whole text is in the
+The line in #fleet-alerts says what the watch saw on the watched box. When a box that was down or
+stalled works again, the same post says so, and nothing is left to do. The whole text is in the
 watch's own log, on the machine that runs the watch and not on the watched box:
 
 ```sh
@@ -198,9 +199,12 @@ journalctl --user -u devbox-offbox-watch --since -1d -g fleet-alerts
 
 - **The box is down or stalled:** look at the machine first. The watch restarts no session while the
   box is down or its disks stall.
-- **A session was not restarted:** the text says why. Repair that, or resume the session by hand with
-  the `resume=` line of its entry in the restart registry.
-- **A session was restarted:** nothing is left to do.
+- **A session was not restarted:** the text says why. First run
+  `~/.dotfiles/scripts/omp-session-live <session-id>; echo $?` on the watched box: the watch also
+  refuses when it cannot tell whether the session runs, and a resume then makes a second copy. Only
+  the status 1 says that the session is dead. Then repair what the text names, or resume the session
+  by hand with the `resume=` line of its entry in the restart registry.
+- **The merge train:** the text names the process that is gone and the file that says how to start it.
 
 ## Where notices go
 
@@ -216,7 +220,10 @@ sent), and for a notice about several (`refuse-untestable`, `refuse-stall`, `ref
 `refuse-box-restart`) their set, the one id or `<n>-sessions-<digest of the sorted ids>`, so an
 episode for other sessions the same day is a post of its own. `report-only` and `defer-budget`,
 which speak every pass, take the run's UTC stamp instead, `run-<YYYYmmddTHHMMSSZ>`, so every pass
-posts. A box that goes down twice in one UTC day is posted once.
+posts. An end goes out as `cleared` under the key of the notice that it ends, so the sink closes that
+post, and the next one is new: `box-up` ends `box-down`, `stall-over` ends `stall`, `train-gate-back`
+ends `train-gate-gone`, and `train-procs-back` ends `train-procs-gone`. A restart and its after
+message ask nobody for anything, so they go out as `record`: the sink counts them and posts nothing.
 
 The route is fleet-alert's own default, so the machine the watch runs on needs nothing installed
 for it beyond `gcloud`, `jq` and `timeout`; `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the

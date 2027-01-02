@@ -27,7 +27,7 @@ from typing import cast, final, override
 
 from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
 from gcloud_stub import calls as gcloud_calls
-from gcloud_stub import gcloud_env, published, refusals
+from gcloud_stub import gcloud_env, opens_a_section, published, refusals
 
 DOTFILES = Path(__file__).resolve().parents[2]
 DEVBOX = DOTFILES / "devbox"
@@ -217,6 +217,7 @@ class DailySweeps(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual((notification["program"], notification["key"]),
                          ("box-cleanup", f"box-cleanup/{HOST}/freed-nothing"))
+        self.assertTrue(opens_a_section(notification["url"]), notification["url"])
         self.assertTrue(notification["subject"].startswith(f"THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS on {HOST}: "),
                         notification)
         self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['subject'].removesuffix('…')}", r.stdout)

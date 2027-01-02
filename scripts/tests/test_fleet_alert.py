@@ -27,10 +27,11 @@ class FleetAlert(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = {"HOME": str(self.root / "home"), **gcloud_env(self.root)}
 
-    def post(self, message: str = "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", **env: str) -> subprocess.CompletedProcess[str]:
+    def post(self, message: str = "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", *options: str,
+             **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(FLEET_ALERT), "--program", "box-cleanup", "--key", "box-cleanup/box/failed",
-             "--url", URL, "--message-file", "-"],
+             "--url", URL, "--message-file", "-", *options],
             input=message, capture_output=True, text=True, check=False, timeout=60,
             env={**self.env, **env},
         )
@@ -46,6 +47,20 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(post["notification"], {
             "origin": "agent-infra", "program": "box-cleanup", "key": "box-cleanup/box/failed", "state": "firing",
             "level": "notification", "subject": "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", "url": URL})
+
+    def test_a_caller_can_end_its_alert_or_send_a_record_and_no_other_level_or_state(self) -> None:
+        for option, value, status in (("--state", "cleared", 0), ("--level", "record", 0),
+                                      ("--state", "ended", 2), ("--level", "page", 2)):
+            with self.subTest(option=option, value=value):
+                before = len(published(self.root)) if calls(self.root) else 0
+                r = self.post("m", option, value)
+                self.assertEqual(r.returncode, status, r.stderr)
+                after = published(self.root)
+                self.assertEqual(len(after) - before, 1 - status // 2)
+                if status == 0:
+                    sent = after[-1]["notification"]
+                    default = {"level": "notification", "state": "firing"}
+                    self.assertEqual({key: sent[key] for key in default}, {**default, option[2:]: value})
 
     def test_the_token_is_in_memory_where_the_machine_can_and_gone_after_the_post(self) -> None:
         tmpdir = self.root / "tmp"
@@ -73,11 +88,13 @@ class FleetAlert(unittest.TestCase):
                 self.assertEqual(published(self.root)[-1]["notification"]["subject"], subject)
 
     def test_a_message_of_blanks_alone_is_refused_and_counted(self) -> None:
-        r = self.post(" \n\t")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("fleet-alert: NOT POSTED: the message is empty", r.stderr)
-        self.assertEqual(calls(self.root), [])
-        self.assertEqual(len(refusals(self.root)), 1)
+        for refused, message in enumerate((" \n\t", "\u00a0\u3000\u200b"), 1):
+            with self.subTest(message=message):
+                r = self.post(message, LC_ALL="C", LANG="C")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("fleet-alert: NOT POSTED: the message is empty", r.stderr)
+                self.assertEqual(calls(self.root), [])
+                self.assertEqual(len(refusals(self.root)), refused)
 
     def test_a_mint_that_fails_falls_back_to_the_application_default_token(self) -> None:
         r = self.post(STUB_GCLOUD_MINT_EXIT="1")

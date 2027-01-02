@@ -186,16 +186,17 @@ this watch only reports.
 1. On that machine, read the whole text and the report's path:
 
    ```sh
-   journalctl --user -u unit-health-watch --since -1d -g 'fleet-alerts|report:'
+   journalctl --user -u unit-health-watch --since -1d -g 'fleet-alerts|condition:|report:'
    ```
 
-2. For a timer or its service, open the report. For each condition it gives the counts, the last
-   error, the command that shows more, and the advice. Repair the unit. If the timer should be
-   gone, take its line out of `devbox/expected-timers.txt`. With no report, run
-   `unit-health-watch --report`.
+2. For a timer or its service, open the report. The log lists each condition, and for each the
+   report gives the counts, the last error, the command that shows more, and the advice. Repair the
+   unit. If the timer should be gone, take its line out of `devbox/expected-timers.txt`. With no
+   report, run `~/.dotfiles/scripts/unit-health-watch --report`.
 3. For `SESSION GONE AND NOT RESTARTED`, open the entry file that the text names. It has the resume
-   command and what the session had promised. Resume the session, or delete the entry when nobody
-   needs the session again.
+   command and what the session had promised. Run
+   `~/.dotfiles/scripts/omp-session-live <session-id>; echo $?`: only the status 1 says that the
+   session is dead. Then resume it, or delete the entry when nobody needs the session again.
 
 The condition ends by itself once it is repaired, and no second line says so.
 
@@ -204,7 +205,7 @@ The condition ends by itself once it is repaired, and no second line says so.
 All of one run's news is one line of at most 200 characters:
 
 - `UNIT RUNS NOT COMPLETING on <host>:` and one item per new condition,
-  `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the report.`);
+  `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the log.`);
   conditions that cleared in the same run follow as `also <service> <CONDITION> cleared after
   <time>`;
 - when the run found nothing about a unit's runs and only something about the expected list,
@@ -212,11 +213,12 @@ All of one run's news is one line of at most 200 characters:
   journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>: <timer> EXPECTED TIMER
   MISSING - <timer> (owner <who>) is in <list> but this user manager has no such timer`.
 
-The line's link opens "When a notice comes" above. The log names the run's report: `report: <path>`.
+The line's link opens "When a notice comes" above. The log has each item of the run,
+`condition: <item>`, and names its report, `report: <path>`.
 
-A run that only clears posts nothing: fleet-alert cannot reply in the thread of the alert it
-clears, and a clear posted alone in #fleet-alerts reads as a new alert there. Its
-`-clear.txt` report below keeps it.
+A run that only clears posts nothing: one post can hold several conditions, so the end of one of
+them is not the end of the post, and a clear posted alone in #fleet-alerts reads as a new alert
+there. Its `-clear.txt` report below keeps it.
 
 The report, `reports/<UTC YYYYmmddTHHMMSSZ>-open.txt` or `-clear.txt` beside the state file
 (kept 7 days, pruned by each run), holds what the message used to: for each new condition the

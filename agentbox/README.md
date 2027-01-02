@@ -189,11 +189,12 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
 was on. On that machine, read the whole text and the log of the move:
 
 ```sh
-grep -rl <session-id> ~/.cache/omp/agentbox/move-to/*.log | xargs -r tail -n 60
+grep -h <session-id> ~/.cache/omp/agentbox/move-to/*.log | tail -n 20
 ```
 
-- **The session is DOWN:** the move hung it up and the other machine did not start it. The text says why. Resume it
-  on one of the two machines, on one only.
+- **The session is DOWN:** the move did not leave exactly one running copy. The text says why. Run
+  `~/.dotfiles/scripts/omp-session-live <session-id>; echo $?` on both machines first. Only when both give the status
+  1, which means dead, resume the session, and on one machine only. When two processes hold it, end the older one.
 - **The move did NOT start:** the session still runs where it was. Repair what the text names, then start the move again.
 - **Background services did not stop:** the session moved. Each service that the text names can now run twice. End it
   on the machine that the session left.

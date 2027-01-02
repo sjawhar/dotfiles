@@ -42,11 +42,12 @@ The line in `#fleet-alerts` names the machine. On that machine, read the whole t
 journalctl --user -t box-cleanup --since -2d -g fleet-alerts
 ```
 
-- **A cleaner has stopped working.** Run that step by hand, `box-cleanup --only <step>`, read its
-  error, and repair the step. The other steps still run.
-- **The daily cleanup has freed nothing.** Look at `df -h` and `box-cleanup --report`. A cleaner
-  whose disk has room is right to free nothing. Act only if a disk fills up: find what fills it, and
-  whether one of the steps should have removed it.
+- **A cleaner has stopped working.** Run that step by hand,
+  `~/.dotfiles/devbox/box-cleanup --only <step>`, read its error, and repair the step. The other
+  steps still run.
+- **The daily cleanup has freed nothing.** Look at `df -h` and
+  `~/.dotfiles/devbox/box-cleanup --report`. A cleaner whose disk has room is right to free nothing.
+  Act only if a disk fills up: find what fills it, and whether one of the steps should have removed it.
 
 ### When it speaks
 
