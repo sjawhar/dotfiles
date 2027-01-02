@@ -2,7 +2,7 @@
 """scripts/agent-new: the first message of a session started on an issue key teaches the reads it needs.
 
 An issue key as REQUEST gives omp a message that names the Dispatch command that reads the issue. The
-command is `dispatch read KEY`: `dispatch read --issue KEY` is retired (dispatch://INFRA-3469).
+command is `dispatch read KEY`: the form with `--issue` is retired (dispatch://INFRA-3469).
 
 Technique: a stub tmux on PATH has no session, so agent-new opens one with `tmux new-session ... bash -ic
 PANE_CMD`; the stub runs PANE_CMD with bash, where a stub omp writes its message to a file.

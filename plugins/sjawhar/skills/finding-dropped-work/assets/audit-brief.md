@@ -17,7 +17,7 @@ You are read-only. Write nothing except the report file. Send no message to any 
 ## Tools
 
 - Read skill://using-transcript-store, then use `tq` (recipe below) to find the user's messages, the session's reports and its tool calls. Open the raw transcript only at the FILE:LINE that `tq` gives. Read a session the store does not hold, and the tail it has not loaded, in its raw file ("When the store does not have it" in that skill), and say so.
-- `dispatch read`, `dispatch ask list` and `dispatch search` (each with its `--help`) to check whether an item reached Dispatch. A `dispatch ask create` tool call in the transcript (`dispatch ask` in a transcript from before the Go `dispatch`) is an ask the session opened.
+- `dispatch read`, `dispatch ask list` and `dispatch search` (each with its `--help`) to check whether an item reached Dispatch. A `dispatch ask create` tool call in the transcript is an ask the session opened; in a transcript from before the Go `dispatch`, that call has no word `create`.
 - `gh pr view`, `git log` to check a claim of "merged" or "committed".
 - Read only this session's transcript and its own subagents' transcripts. Do not read other audits of this session.
 
