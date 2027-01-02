@@ -1812,8 +1812,8 @@ class AgentboxMove(unittest.TestCase):
             time.sleep(0.1)
         self.assertTrue(launched.exists(), "the real tmux respawn did not run the launcher")
         self.assertFalse(cache.exists(), "the old box cache was not discarded")
-        self.assertIn(f"send\n--source\nenvoy\n--message-file\n-\n{sid}\n", (self.root / "STUB_ENVOY").read_text(),
-                      "the resumed session got no wake after the old box cache disappeared")
+        sends, _ = envoy_targets((self.root / "STUB_ENVOY").read_text())
+        self.assertIn(sid, sends, "the resumed session got no wake after the old box cache disappeared")
 
     def test_each_named_session_gets_the_notice_with_its_own_launch_line(self) -> None:
         lane = self.root / "lane"
