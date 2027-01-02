@@ -1226,25 +1226,30 @@ ensure_network() {
 ensure_box_dns() {
     "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null || return 0
     [[ "$(awk '$1 == "nameserver" { print $2 }' "$HOST_RESOLV_CONF" 2>/dev/null)" == 127.0.0.53 ]] || return 0
-    local lock want="# Written by scripts/agentbox (ensure_box_dns).
-[Resolve]
+    local lock want="[Resolve]
 DNSStubListenerExtra=$NETWORK_GATEWAY"
     mkdir -p "$RUN_BASE"
     exec {lock}>>"$RUN_BASE/box-dns.lock" || die "cannot open $RUN_BASE/box-dns.lock; no box was started"
     flock -w 120 "$lock" || die "another launch held $RUN_BASE/box-dns.lock for 120 s; no box was started"
-    if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]]; then
-        # shellcheck disable=SC2016 # the inner sh expands $1 and $t
-        printf '%s\n' "$want" \
-            | sudo -n sh -c 'umask 022 && mkdir -p "${1%/*}" && t="$(mktemp "$1.XXXXXX")" && cat >"$t" && chmod 0644 "$t" && mv -f "$t" "$1"' sh "$BOX_DNS_DROP_IN" \
-            || die "could not write $BOX_DNS_DROP_IN with 'sudo -n', so systemd-resolved cannot answer boxes on $NETWORK_GATEWAY; no box was started"
+    if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]] || ! resolved_answers_on_gateway; then
+        if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]]; then
+            # shellcheck disable=SC2016
+            printf '%s\n' "$want" \
+                | sudo -n sh -c 'umask 022 && mkdir -p "${1%/*}" && t="$(mktemp "$1.XXXXXX")" && cat >"$t" && chmod 0644 "$t" && mv -f "$t" "$1"' sh "$BOX_DNS_DROP_IN" \
+                || die "could not write $BOX_DNS_DROP_IN with 'sudo -n', so systemd-resolved cannot answer boxes on $NETWORK_GATEWAY; no box was started"
+        fi
         sudo -n systemctl restart systemd-resolved \
-            || die "systemd-resolved did not restart after $BOX_DNS_DROP_IN changed (journalctl -u systemd-resolved); no box was started"
+            || die "systemd-resolved did not restart to load $BOX_DNS_DROP_IN (journalctl -u systemd-resolved); no box was started"
         echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
     fi
     exec {lock}>&-
-    wait_for bash -c "ss -Hlnu 'sport = :53' | grep -qF ' $NETWORK_GATEWAY:53 '" \
+    wait_for resolved_answers_on_gateway \
         || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53, which $BOX_DNS_DROP_IN asks of it (journalctl -u systemd-resolved); no box was started"
     BOX_DNS_ARGS=(--dns "$NETWORK_GATEWAY")
+}
+
+resolved_answers_on_gateway() {
+    sudo -n ss -Hlnup 'sport = :53' 2>/dev/null | grep -F " $NETWORK_GATEWAY:53 " | grep -qF '(("systemd-resolve",'
 }
 
 start_unit() {

@@ -72,12 +72,21 @@ exec "$@"
 """
 SYSTEMCTL_STUB = r"""
 printf '%s\n' "$*" >>"$STUB_SYSTEMCTL_ARGS"
-exit 0
+[[ "$*" == "restart systemd-resolved" ]] || exit 0
+if [[ -n "${STUB_RESTART_FAIL_ONCE:-}" && ! -e "$STUB_RESTART_FAIL_ONCE" ]]; then
+    : >"$STUB_RESTART_FAIL_ONCE"
+    exit 1
+fi
+cp "$AGENTBOX_DNS_DROP_IN" "$STUB_RESOLVED_LOADED" 2>/dev/null || true
 """
 SS_STUB = r"""
+if [[ -n "${STUB_OTHER_LISTENER:-}" ]]; then
+    printf 'UNCONN 0      0      %s:53 0.0.0.0:* users:(("dnsmasq",pid=7,fd=4))\n' "$STUB_GATEWAY"
+    exit 0
+fi
 [[ -z "${STUB_RESOLVED_SILENT:-}" ]] || exit 0
-address="$(sed -n 's/^DNSStubListenerExtra=//p' "$AGENTBOX_DNS_DROP_IN" 2>/dev/null)"
-[[ -z "$address" ]] || printf 'UNCONN 0      0      %s:53 0.0.0.0:*\n' "$address"
+address="$(sed -n 's/^DNSStubListenerExtra=//p' "$STUB_RESOLVED_LOADED" 2>/dev/null)"
+[[ -z "$address" ]] || printf 'UNCONN 0      0      %s:53 0.0.0.0:* users:(("systemd-resolve",pid=9,fd=20))\n' "$address"
 """
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
@@ -135,6 +144,7 @@ class AgentboxDns(unittest.TestCase):
             "STUB_RUN_ARGS": str(self.run_args),
             "STUB_SUDO_ARGS": str(self.sudo_args),
             "STUB_SYSTEMCTL_ARGS": str(self.systemctl_args),
+            "STUB_RESOLVED_LOADED": str(self.root / "resolved-loaded"),
         }
 
     def tearDown(self) -> None:
@@ -206,6 +216,19 @@ class AgentboxDns(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"{GATEWAY}:53", result.stderr)
         self.assertFalse(self.run_args.exists(), "a box was started with no resolver to ask")
+
+    def test_a_failed_restart_is_tried_again_by_the_next_launch(self) -> None:
+        failed = self.launch(STUB_RESTART_FAIL_ONCE=str(self.root / "restart-failed"))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(self.run_args.exists(), "a box was started after resolved failed to restart")
+        self.assertEqual(self.dns_servers(), [GATEWAY])
+        self.assertEqual(self.resolver_calls(self.systemctl_args), ["restart systemd-resolved"] * 2)
+
+    def test_no_box_starts_when_another_program_listens_on_the_gateway(self) -> None:
+        result = self.launch(STUB_OTHER_LISTENER="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{GATEWAY}:53", result.stderr)
+        self.assertFalse(self.run_args.exists(), "a box was started with another program as its resolver")
 
     def test_two_boxes_that_start_at_once_restart_resolved_once(self) -> None:
         """Both launches find no drop-in. Each would write it and restart resolved unless one lock
