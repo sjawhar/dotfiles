@@ -226,8 +226,8 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   server, a box asks that resolver instead, on the box network's gateway, so it resolves every name as the host
   does, the tailnet's names included. The launcher writes `/etc/systemd/resolved.conf.d/agentbox-dns.conf`
   (`DNSStubListenerExtra=<gateway>`) with `sudo -n`, restarts systemd-resolved when that file changes or
-  systemd-resolved does not listen on the gateway, and starts no box until systemd-resolved, and no other program,
-  listens there on UDP and TCP.
+  systemd-resolved does not listen on the gateway, and starts no box until systemd-resolved listens there on UDP
+  and TCP and no other program listens on port 53 at any address but loopback (127.0.0.0/8 or `::1`).
 - **Broker route.** A new box on a Google Cloud VM with the metadata relay gets the `metadata` route
   (`AGENT_SECRETS_MACHINE_IDENTITY` and `AGENT_SECRETS_MACHINE_AUDIENCE`) from this machine's route file:
   `~/.config/agent-secrets/env.local` when it exists, else `/etc/profile.d/agent-secrets.sh`, which
