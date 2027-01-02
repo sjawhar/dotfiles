@@ -157,7 +157,6 @@ if [ -d "${DOTFILES_DIR}/vendor/compound-engineering/.git" ]; then
         git -C "${DOTFILES_DIR}/vendor/compound-engineering" remote add upstream https://github.com/EveryInc/compound-engineering-plugin.git
 fi
 ensure_vendor https://github.com/EveryInc/compound-writing.git compound-writing 90f043ca8c1b7dc86974babc0305cbc64b320e4f
-ensure_vendor https://github.com/github/gh-stack.git gh-stack 2a49e6751238633db504655d8a8eba3e433e827d
 ensure_vendor https://github.com/DataDog/pup.git pup
 find "${DOTFILES_DIR}/vendor/pup/skills" -mindepth 1 -maxdepth 1 -type d -name 'dd-*' ! -name 'dd-pup' -exec rm -rf {} +
 ensure_vendor https://github.com/getsentry/sentry-for-ai.git sentry-for-ai 2c34b9a2ecff03005d381e60013d7d5849801a62
