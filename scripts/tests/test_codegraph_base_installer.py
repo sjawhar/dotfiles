@@ -125,9 +125,16 @@ echo '{"state":"unlisted"}'; exit 10
 # sends telemetry unless DO_NOT_TRACK=1; `query` then finds those functions. The stand-in notes each full build in
 # @FULL_BUILDS@ and the telemetry in @TELEMETRY@, files outside anything the check sets, so a test sees them whatever
 # environment the check gives. It refuses a pod step that could reach the real buckets, the metadata server or a real
-# store.
+# store. While @GC_LOOP@ exists, every call starts the store's gc loop, as the release's launcher does
+# (`codegraph-base gc-loop --ensure`): when the store exists and CODEGRAPH_BASES_GC_LOOP is not off, a loop in a session
+# of its own (setsid) notes its PID in @GC_LOOP@.pids and runs while @GC_LOOP@ exists.
 LAUNCHER = """#!/bin/sh
 d="$(cd "$(dirname "$0")/.." && pwd -P)"
+if [ -e "@GC_LOOP@" ] && [ -d "${CODEGRAPH_BASES_STORE:-/nonexistent}" ] \\
+    && [ "${CODEGRAPH_BASES_GC_LOOP:-}" != off ]; then
+    setsid sh -c 'echo "$$" >> "$0.pids"; while [ -e "$0" ]; do sleep 0.1; done' "@GC_LOOP@" "$CODEGRAPH_BASES_STORE" \\
+        < /dev/null > /dev/null 2>&1 &
+fi
 if [ "$1" = query ]; then
     for symbol do :; done
     if grep -qx "$symbol" .codegraph/symbols 2> /dev/null; then
@@ -213,7 +220,7 @@ class CodegraphBaseInstaller(unittest.TestCase):
         opt = self.images / digest / "opt"
         cg = opt / "codegraph"
         marks = {"@FULL_BUILDS@": str(self.root / "full-builds"), "@TELEMETRY@": str(self.root / "telemetry-sent"),
-                 "@HOLD@": str(self.root / "hold"), "@MISSING@": missing}
+                 "@HOLD@": str(self.root / "hold"), "@GC_LOOP@": str(self.root / "gc-loop"), "@MISSING@": missing}
         launcher, base = LAUNCHER, CODEGRAPH_BASE
         for mark, value in marks.items():
             launcher, base = launcher.replace(mark, value), base.replace(mark, value)
@@ -769,6 +776,21 @@ class CodegraphBaseInstaller(unittest.TestCase):
                 and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         return int(path.read_text(encoding="utf-8"))
+
+    def test_the_check_starts_no_store_gc_loop(self) -> None:
+        """The release's launcher starts the store's gc loop on each call when the store exists, in a session of its own
+        that no process-group kill reaches. The check sets CODEGRAPH_BASES_GC_LOOP=off, so no loop starts on its scratch
+        store and outlives the check."""
+        self.image(DIGEST_A)
+        loop, pids = self.root / "gc-loop", self.root / "gc-loop.pids"
+        loop.touch()
+        try:
+            result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            started = pids.read_text(encoding="utf-8").split() if pids.exists() else []
+            self.assertEqual(started, [], "the check started the store's gc loop")
+        finally:
+            loop.unlink(missing_ok=True)
 
     def test_the_copy_goes_under_home_whatever_xdg_data_home_says(self) -> None:
         """shims/codegraph looks under HOME only, so a run from a pane with another XDG_DATA_HOME serves every

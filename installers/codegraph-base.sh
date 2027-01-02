@@ -54,8 +54,9 @@ listed_repositories=(github.com/cybermonklabs/legion github.com/theorem-labs/age
 probe="" probe_pid="" launching="" stopping=""
 
 # in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): the system's PATH; HOME, TMPDIR, the build
-# lock and the store inside the probe; no Node compile cache, telemetry or update check; no metadata server and an
-# empty file:// bucket; no git configuration or GIT_* setting of the caller, and git looks no higher than the probe;
+# lock and the store inside the probe; no store gc loop, which the launcher would start in a session of its own that
+# outlives the check; no Node compile cache, telemetry or update check; no metadata server and an empty file:// bucket;
+# no git configuration or GIT_* setting of the caller, and git looks no higher than the probe;
 # stdin from /dev/null; at most 120 s, and a KILL 10 s after a TERM it does not end on. CMD runs under `timeout`, in a
 # process group of its own, as a job whose PID is probe_pid while it runs: a stop signal that comes before that PID is
 # kept waits until it is, a signal to the installer ends the `wait` at once, and the EXIT trap stops that job. Once CMD
@@ -67,7 +68,7 @@ in_probe() {
     launching=yes
     (cd "$dir" && PATH="$probe_path" && exec env -i PATH="$probe_path" HOME="$probe/home" TMPDIR="$probe/tmp" \
         LANG=C.UTF-8 NODE_DISABLE_COMPILE_CACHE=1 DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 \
-        CODEGRAPH_BASES_METADATA=off CODEGRAPH_BASES_BACKEND="file://$probe/buckets" \
+        CODEGRAPH_BASES_METADATA=off CODEGRAPH_BASES_BACKEND="file://$probe/buckets" CODEGRAPH_BASES_GC_LOOP=off \
         CODEGRAPH_BASES_STORE="$probe/store" GIT_CEILING_DIRECTORIES="$probe" GIT_CONFIG_NOSYSTEM=1 \
         GIT_CONFIG_GLOBAL=/dev/null timeout -k 10 120 "$@" < /dev/null) &
     probe_pid=$!
