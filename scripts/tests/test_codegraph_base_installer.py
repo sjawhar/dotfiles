@@ -28,6 +28,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -57,6 +58,25 @@ rc=$?
 exit "$rc"
 """
 
+# A DOCKER_HOOK for a daemon that does not answer `docker @CALL@`: while @HOLD@ exists, that call waits, having put
+# its PID in @HOLD@.started, and it makes @HOLD@.removed when it ends by itself. As the docker CLI does, INT and TERM
+# end it whatever its caller ignores; HUP ends it only when its caller does not ignore HUP.
+DOCKER_HOLD = """#!@PYTHON@
+import os
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+if sys.argv[1:3] == "@CALL@".split():
+    with open("@HOLD@.started", "w") as started:
+        started.write(str(os.getpid()))
+    while os.path.exists("@HOLD@"):
+        time.sleep(0.05)
+    open("@HOLD@.removed", "w").close()
+"""
+
 STOCK_CLI = ('#!/bin/sh\nDIR="$(cd "$(dirname "$0")/.." && pwd)"\n'
              'exec "$DIR/node" "$DIR/lib/dist/bin/codegraph.js" "$@"\n')
 # Node: it caches compiled code in $TMPDIR/node-compile-cache unless NODE_DISABLE_COMPILE_CACHE=1, as the real one does
@@ -72,7 +92,8 @@ LISTED = ("github.com/cybermonklabs/legion", "github.com/theorem-labs/agent-infr
 # codegraph-base: it reads its config.json beside itself, or CODEGRAPH_BASE_CONFIG; classify says listed (0) for a
 # checkout whose origin the config names (in any case, as the real one reads it), unlisted (10) otherwise, and error
 # (2) with no config. While @HOLD@ exists, classify first makes @HOLD@.held (its PID) and waits; while
-# @HOLD@.stubborn exists too, it outlives TERM, and notes each TERM in @HOLD@.term.
+# @HOLD@.stubborn exists too, it outlives TERM, and notes each TERM in @HOLD@.term; while @HOLD@.orphan exists too, it
+# first starts a process that ignores TERM, notes its PID in @HOLD@.orphan.pid and runs while @HOLD@.orphan exists.
 CODEGRAPH_BASE = """#!/bin/sh
 d="$(cd "$(dirname "$0")" && pwd -P)"
 config="${CODEGRAPH_BASE_CONFIG:-$d/config.json}"
@@ -80,6 +101,9 @@ config="${CODEGRAPH_BASE_CONFIG:-$d/config.json}"
 [ "$1" = classify ] || exit 2
 [ ! -e "@HOLD@" ] || {
     [ ! -e "@HOLD@.stubborn" ] || trap ': > "@HOLD@.term"' TERM
+    if [ -e "@HOLD@.orphan" ]; then
+        sh -c 'trap "" TERM; echo "$$" > "$0.pid"; while [ -e "$0" ]; do sleep 0.1; done' "@HOLD@.orphan" &
+    fi
     echo "$$" > "@HOLD@.held"
     while [ -e "@HOLD@" ]; do sleep 0.1; done
 }
@@ -592,14 +616,115 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.data.iterdir()), [], "the stopped run left its scratch or staging")
         self.assertIn("rm -f", self.calls(), "the container was not removed")
 
+    def test_a_stopped_check_leaves_no_process_in_its_process_group(self) -> None:
+        """A check that ends on TERM but started a process that ignores it: `timeout` exits with the check, before its
+        -k KILL, and the cleanup kills what is left in the process group that `timeout` made."""
+        self.image(DIGEST_A)
+        hold, orphan = self.root / "hold", self.root / "hold.orphan"
+        hold.touch()
+        orphan.touch()
+        process = subprocess.Popen(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                   env=self.environment(), cwd=self.root, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            _ = self.held_check(process)
+            left = self.noted_pid(self.root / "hold.orphan.pid", process)
+            os.kill(process.pid, signal.SIGTERM)
+            self.assertNotEqual(process.wait(timeout=10), 0)
+            self.assertTrue(gone(left, 3), "a process the check started still runs after the installer exited")
+        finally:
+            hold.unlink(missing_ok=True)
+            orphan.unlink(missing_ok=True)
+            if process.poll() is None:
+                process.kill()
+                _ = process.wait()
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), [], "the stopped run left its scratch")
+
+    def test_a_stop_signal_to_the_process_group_does_not_stop_the_cleanup_s_docker_calls(self) -> None:
+        """INT or TERM to the installer's process group while the cleanup of a run that worked removes its container or
+        the image it pulled (the docker CLI ends on both, whatever its caller ignores): the cleanup's docker calls run
+        in a process group of their own, so both still go, and the run exits 0."""
+        self.image(DIGEST_A)
+        hold, started, removed = self.root / "rm", self.root / "rm.started", self.root / "rm.removed"
+        for name, call, number in (("the container, INT", "rm -f", signal.SIGINT),
+                                   ("the image, TERM", "image rm", signal.SIGTERM)):
+            with self.subTest(name):
+                shutil.rmtree(self.data, ignore_errors=True)
+                started.unlink(missing_ok=True)
+                removed.unlink(missing_ok=True)
+                self.log.unlink(missing_ok=True)
+                hold.touch()
+                process = subprocess.Popen(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                           env=self.environment(DOCKER_HOOK=str(self.docker_hold(call))),
+                                           cwd=self.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
+                try:
+                    _ = self.noted_pid(started, process)
+                    os.killpg(process.pid, number)
+                    time.sleep(0.3)
+                    hold.unlink()
+                    self.assertEqual(process.wait(timeout=30), 0)
+                finally:
+                    hold.unlink(missing_ok=True)
+                    if process.poll() is None:
+                        process.kill()
+                        _ = process.wait()
+                self.assertTrue(removed.exists(), f"the signal stopped `docker {call}`")
+                calls = self.calls()
+                self.assertIn("rm -f", calls, "the container was not removed")
+                self.assertIn("image rm", calls, "the image this run pulled was not removed")
+                self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
+
+    def test_a_docker_daemon_that_does_not_answer_holds_the_cleanup_at_most_35_s(self) -> None:
+        """A `docker rm -f` in the cleanup that never returns, and a HUP to the installer's process group, which the
+        cleanup ignores and so does that call (the docker CLI keeps an ignored HUP ignored): timeout stops the call
+        after 30 s, and the installer says the container is left and exits."""
+        self.image(DIGEST_A)
+        hook, hold = self.docker_hold("rm -f"), self.root / "rm"
+        hold.touch()
+        process = subprocess.Popen(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                   env=self.environment(DOCKER_HOOK=str(hook)), cwd=self.root,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        try:
+            call = self.noted_pid(self.root / "rm.started", process)
+            os.killpg(process.pid, signal.SIGHUP)
+            try:
+                _, stderr = process.communicate(timeout=50)
+            except subprocess.TimeoutExpired:
+                self.fail("the cleanup still waits for docker 50 s after the signal")
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertIn("did not remove the container", stderr)
+            self.assertTrue(gone(call, 5), "the docker call still runs after the installer exited")
+        finally:
+            hold.unlink(missing_ok=True)
+            if process.poll() is None:
+                try:
+                    _ = process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    _ = process.communicate()
+        self.assertFalse((self.root / "rm.removed").exists())
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
+
+    def docker_hold(self, call: str) -> Path:
+        """DOCKER_HOLD as a hook that holds `docker CALL` while ROOT/rm exists."""
+        hook = self.root / "docker-hold"
+        executable(hook, DOCKER_HOLD.replace("@PYTHON@", sys.executable).replace("@HOLD@", str(self.root / "rm"))
+                   .replace("@CALL@", call))
+        return hook
+
     def held_check(self, process: subprocess.Popen[bytes]) -> int:
         """The PID of the check that the stand-in codegraph-base holds, once it is held."""
-        held = self.root / "hold.held"
+        return self.noted_pid(self.root / "hold.held", process)
+
+    def noted_pid(self, path: Path, process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> int:
+        """The PID that a stand-in notes in PATH, once it has, while PROCESS runs (30 s at most)."""
         deadline = time.monotonic() + 30
-        while not (held.exists() and held.read_text(encoding="utf-8").strip()) \
+        while not (path.exists() and path.read_text(encoding="utf-8").strip()) \
                 and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
-        return int(held.read_text(encoding="utf-8"))
+        return int(path.read_text(encoding="utf-8"))
 
     def test_the_copy_goes_under_home_whatever_xdg_data_home_says(self) -> None:
         """shims/codegraph looks under HOME only, so a run from a pane with another XDG_DATA_HOME serves every
