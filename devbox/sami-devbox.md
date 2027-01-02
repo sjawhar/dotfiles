@@ -220,6 +220,25 @@ tmux kill-window -t agents:<N>; agent-workspace rm ~/src/<repo>-<N>   # stop: th
 
 The worktree is a host directory, so it keeps its work after the box closes.
 
+## CodeGraph bases (dispatch://INFRA-6812)
+
+Host sessions start the CodeGraph index of a listed repository (cybermonklabs/legion,
+theorem-labs/agent-infra) from a base built on the build cluster, not from a full build. Agent boxes
+do not (spec R31): they keep a full index for each checkout.
+
+- `installers/codegraph-base.sh` (run by `devbox/install.sh`) copies the `/opt/codegraph` of the
+  legion-worker image in its `LEGION_WORKER_IMAGE` line to
+  `~/.local/share/codegraph-base/<digest>/`, and points `current` at it. While that line is empty, it
+  installs nothing. To move the pin, change that one line and run the installer on the box. To try a
+  candidate first, run it with `CODEGRAPH_BASE_INSTALL_IMAGE=<legion-worker digest>`; that trial
+  stays current until a run with a pin moves `current`.
+- `shims/codegraph` runs the launcher of the digest `current` names, with the store of bases in
+  `~/.cache/codegraph-shared`, on the same disk as `~/src`. Both paths are under HOME whatever
+  `XDG_DATA_HOME` or `XDG_CACHE_HOME` say. In a box it runs the image's codegraph, and
+  `agentbox/Dockerfile` removes codegraph-base from the box image.
+- Rollback: set the earlier digest and run the installer again. To use the codegraph on PATH again,
+  remove `~/.local/share/codegraph-base/current`.
+
 ## The grading farm (retired)
 
 theorem-labs/grading-tools#1926 (2026-11-14, BET-983) removed `grade-farm/` with the grading boxes:

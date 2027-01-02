@@ -7,9 +7,9 @@
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#b519d50ca31a6d4a426fcf1bead900d4a57d0dcb",
         "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.9.6",
-        "@sjawhar/pi-dispatch": "16.1.6",
-        "@sjawhar/pi-envoy": "48.3.0",
-        "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v52.1.6/sjawhar-pi-legion-52.1.6.tgz",
+        "@sjawhar/pi-dispatch": "17.0.10",
+        "@sjawhar/pi-envoy": "49.2.5",
+        "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v52.2.10/sjawhar-pi-legion-52.2.10.tgz",
         "ctx-memory": "github:sjawhar/ctx-memory#v0.4.26",
         "gws-accounts": "github:sjawhar/gws-accounts#v0.2.2",
         "secretsd": "github:sjawhar/forward#v3.9.3",
@@ -152,11 +152,11 @@
 
     "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#2e20eb6ebbd28a7f35108894f9faad690a33fdfd", {}, "sjawhar-knives-2e20eb6", "sha512-i4m5h2OMosV88YnZvf+yG9v08UH40QbJ0vTaMUZAEJjqUprR5T817qqF9uqNNTd7pY86DMunk7QliL/XQqCV2w=="],
 
-    "@sjawhar/pi-dispatch": ["@sjawhar/pi-dispatch@16.1.6", "", {}, "sha512-hDHsyKEw/m8tbZUW2iOSCB3lTWsQ/Xrr8C2/4QHvQ13Jd9fwLhcNL2Cm3BSSJ+d6w31YuLsbAZAoOhVljw1a5A=="],
+    "@sjawhar/pi-dispatch": ["@sjawhar/pi-dispatch@17.0.10", "", {}, "sha512-CgPdIw8zsnEmvbZ2HBd4GBkeXTudzXvwBeDjZaug2LVPL9EPNF2gFZjb8QNkTA56IoirffBvB1fuDtpDgBTuDg=="],
 
-    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@48.3.0", "", {}, "sha512-hdnV/cjaAUl/+ppNtOWFEn8+niE7LWbYsdqC612ht14Jbew/7A+lQ7ifajGnRnA4iXeyTQYyRJJ1X6P4GRGQxw=="],
+    "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@49.2.5", "", {}, "sha512-PBhOy6/mFD7CeWwOZ0p6mB6tlkByLWWcFTbVxC3OHL0RSDFowpfrH7zakQEIhW5EIEHaOSNBaTAZ0lxrM1RtXw=="],
 
-    "@sjawhar/pi-legion": ["@sjawhar/pi-legion@https://github.com/cybermonklabs/legion/releases/download/pi-legion-v52.1.6/sjawhar-pi-legion-52.1.6.tgz", { "dependencies": { "compound-engineering": "https://codeload.github.com/EveryInc/compound-engineering-plugin/legacy.tar.gz/bea80fcea450cae35de947d0e35494c80a62d81d", "superpowers": "https://codeload.github.com/obra/superpowers/legacy.tar.gz/c62ffea8267a70de07583e153544d355b6748a56" } }, "sha512-k8EUMnJERTVCxtl63Vccv3TiLY/67h4yd5SVarUGzls1TGqgsIl6CEQS12ZVqB0yort1Mo1vkIVKjPqxffnDoQ=="],
+    "@sjawhar/pi-legion": ["@sjawhar/pi-legion@https://github.com/cybermonklabs/legion/releases/download/pi-legion-v52.2.10/sjawhar-pi-legion-52.2.10.tgz", { "dependencies": { "compound-engineering": "https://codeload.github.com/EveryInc/compound-engineering-plugin/legacy.tar.gz/bea80fcea450cae35de947d0e35494c80a62d81d", "superpowers": "https://codeload.github.com/obra/superpowers/legacy.tar.gz/c62ffea8267a70de07583e153544d355b6748a56" } }, "sha512-HN4PWuV49AnuLBZUHB7icN6VMUcbI4zOYYOYy0608nLRIPE1l5osuiARTn/8N5rIvQYKUVdjLQwGqv0dl9/jAQ=="],
 
     "@smithy/core": ["@smithy/core@3.33.2", "", { "dependencies": { "@smithy/types": "^4.17.2", "tslib": "^2.6.2" } }, "sha512-CUGXpnPkVdjUCbix+83sWLW9VFgQOm44MDOx/ihITJMAnOZKvL8YYIc7DR9pP/tZ8CIRvMiON/TucvygqbHO3w=="],
 
