@@ -6,7 +6,8 @@ on:
     branches: [main]
   # A pull request runs it when it changes a file the check or the skills' tests read (measured with
   # strace). scripts/tests/test_workflow_paths.py, which scripts-tests runs on every pull request, fails
-  # when a file here is missing, or when a SKILL.md links a file outside the skills that this list misses.
+  # when a file here is missing, or when this list misses a file outside the skills that a SKILL.md
+  # links or a symbolic link in the skills points at.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -40,6 +41,12 @@ on:
       - "plugins/.*"
       - "plugins/sjawhar/*"
       - "plugins/sjawhar/.*"
+      # The checkout applies these to every file the check reads (line endings, encoding). The two
+      # literal .github entries do not depend on whether ** matches a directory that starts with a dot.
+      - ".gitattributes"
+      - "**/.gitattributes"
+      - ".github/.gitattributes"
+      - ".github/actions/.gitattributes"
 
 permissions:
   contents: read

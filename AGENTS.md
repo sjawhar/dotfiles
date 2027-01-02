@@ -33,7 +33,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 - Python, installers included, from the repository root: `PYTHONPATH=. uvx pytest scripts/tests shims/tests` (some tests import `scripts.tests`). One file: `uvx pytest scripts/tests/test_ensure_link.py`. `.github/workflows/` says what CI runs and whether a result holds a merge.
 - Lint with the pinned `shellcheck <file>` and `basedpyright <file>`.
 - A skill in `plugins/sjawhar/skills/`: `uv run --script plugins/sjawhar/skills/writing-agent-skills/scripts/check_skill.py plugins/sjawhar/skills/<name>` after each edit; it exits 1 on a FAIL line. The skills-check workflow runs it on each push to main and on each pull request that changes a file it reads, on every skill there but the copied `skill-creator`, then the skills' tests through `.github/actions/pytest-guarded`, which also fails on an unexpected skip.
-- A workflow with a `paths` filter runs only for a change to a file the filter names. When a workflow's steps or tests start to read another file, add it to the filter and to `INPUTS` in `scripts/tests/test_workflow_paths.py`, which fails when a filter misses a listed file or a file a SKILL.md links.
+- A workflow with a `paths` filter runs only for a change to a file the filter names. When a workflow's steps or tests start to read another file, add it to the filter and to `INPUTS` in `scripts/tests/test_workflow_paths.py`. The test fails when a filter misses a listed file, a `.gitattributes` in a directory above one, or a file outside the skills that a SKILL.md links or a symbolic link in the skills points at.
 
 ## Environment Facts
 

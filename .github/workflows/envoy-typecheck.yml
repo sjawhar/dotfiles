@@ -5,10 +5,13 @@ on:
     branches: [main]
     paths:
       - "envoy/**"
+      - ".gitattributes"
       - ".github/workflows/envoy-typecheck.yml"
+  # The checkout applies .gitattributes to every file tsc reads; envoy/** holds the ones below it.
   pull_request:
     paths:
       - "envoy/**"
+      - ".gitattributes"
       - ".github/workflows/envoy-typecheck.yml"
 
 permissions:

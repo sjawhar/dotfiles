@@ -15,6 +15,9 @@ on:
       - scripts/tests/test_plugin_pins_follow.py
       - .github/workflows/plugin-pins-follow.yml
       - .github/workflows/plugin-pins-ready.yml
+      # The checkout applies these to the script (line endings, encoding).
+      - .gitattributes
+      - scripts/.gitattributes
 
 permissions: {}
 

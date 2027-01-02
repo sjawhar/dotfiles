@@ -5,10 +5,11 @@ The repository requires no status check, so a file the filter misses lets a chan
 that workflow never run. INPUTS lists, for each filtered workflow, the files its steps and tests
 read, including the configuration files bun, pytest and uv look for and did not find; for
 skills-check, omp-extensions-test and omp-plugins-install they were measured with strace on
-2027-01-02 (dispatch://INFRA-10581). A file that a SKILL.md links outside the skills is read from the
-skills themselves, so a new link needs no edit here. scripts-tests and shims-tests have no filter:
-test_omp_pin_named_install.py reads every tracked file, and tests run the scripts and shims from a
-copy of the whole checkout.
+2027-01-02 (dispatch://INFRA-10581). Two kinds of input are found here, so they need no edit to
+INPUTS: the .gitattributes of each directory above an input, which the checkout applies to it, and
+each file outside the skills that a SKILL.md links or a symbolic link in the skills points at.
+scripts-tests and shims-tests have no filter: test_omp_pin_named_install.py reads every tracked
+file, and tests run the scripts and shims from a copy of the whole checkout.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import re
 import shutil
 import subprocess
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import cast
 
 REPO = Path(__file__).resolve().parents[2]
@@ -62,6 +63,10 @@ INPUTS: dict[str, list[str]] = {
         "agent-secrets/broker.env",
         "bunfig.toml",
         *BUN_PARENTS,
+        # bun test loads these from the directory it runs in (NODE_ENV is test, so not .env.local).
+        ".env",
+        ".env.test",
+        ".env.test.local",
         ".github/workflows/omp-extensions-test.yml",
     ],
     "omp-plugins-install.yml": [
@@ -72,6 +77,9 @@ INPUTS: dict[str, list[str]] = {
         "omp/plugins/bunfig.toml",
         "omp/plugins/patches/a.patch",
         *BUN_PARENTS,
+        # A package.json above omp/plugins/ that names it as a workspace makes bun install use this lock.
+        "omp/bun.lock",
+        "bun.lock",
         ".github/workflows/omp-plugins-install.yml",
     ],
     # The dry pass also reads the pin files and .github/CODEOWNERS, and its filter leaves them out:
@@ -91,6 +99,8 @@ INPUTS: dict[str, list[str]] = {
 }
 UNRELATED = ("README.md", "AGENTS.md", "voxtype/config.toml")
 FILTERED_EVENTS = ("push", "pull_request")
+# A pull_request trigger with no `types` starts for these.
+PULL_REQUEST_TYPES = {"opened", "synchronize", "reopened"}
 
 
 def pattern_regex(pattern: str) -> re.Pattern[str]:
@@ -130,49 +140,85 @@ def starts(patterns: list[str] | None, path: str) -> bool:
     return started
 
 
-def filters(workflow: str) -> dict[str, list[str] | None]:
-    """Each push or pull_request trigger of the workflow and its paths (None: no filter)."""
+def triggers(workflow: str) -> dict[str, dict[str, object]]:
+    """Each push or pull_request trigger of the workflow, as the workflow file writes it."""
     yq = shutil.which("yq")
     assert yq, "yq is not on PATH: mise.toml pins it"
     out = subprocess.run([yq, "-o=json", ".on", str(WORKFLOWS / workflow)], capture_output=True, text=True, check=True)
     on = cast(object, json.loads(out.stdout))
     assert isinstance(on, dict), f"{workflow}: `on` is not a mapping"
+    return {event: cast(dict[str, object], spec or {}) for event, spec in cast(dict[str, object], on).items()
+            if event in FILTERED_EVENTS}
+
+
+def filters(workflow: str) -> dict[str, list[str] | None]:
+    """Each push or pull_request trigger of the workflow and its paths (None: no filter)."""
     found: dict[str, list[str] | None] = {}
-    for event, spec in cast(dict[str, object], on).items():
-        if event not in FILTERED_EVENTS:
-            continue
-        spec = cast(dict[str, object], spec or {})
+    for event, spec in triggers(workflow).items():
         assert "paths-ignore" not in spec, f"{workflow}: {event} has paths-ignore, which this test does not read"
         found[event] = cast("list[str] | None", spec.get("paths"))
     return found
 
 
-def skill_links() -> list[str]:
-    """Each file outside the skills that check_skill.py resolves for a link in a SKILL.md, from the
-    checkout root: the check fails when one is gone. The skills-check workflow checks every skill but
-    skill-creator."""
+def attributes(inputs: list[str]) -> list[str]:
+    """The .gitattributes of each directory above each input: the checkout applies it to the input
+    (line endings, encoding). GitHub reads a workflow file from the commit, not the checkout."""
+    found: set[str] = set()
+    for path in inputs:
+        if path.startswith(".github/workflows/"):
+            continue
+        found.update(str(directory / ".gitattributes") for directory in PurePosixPath(path).parents)
+    return sorted(name.removeprefix("./") for name in found)
+
+
+def skill_body(text: str) -> str:
+    """SKILL.md without its frontmatter, as check_skill.py splits it: the check reads links in the body."""
+    end = text.find("\n---", 4) if text.startswith("---\n") else -1
+    return text[end + 4:] if end != -1 else text
+
+
+def in_skills_or_outside_checkout(rel: str) -> bool:
+    """Whether rel, relative to the checkout root, is in the skills or outside the checkout."""
+    return rel == ".." or rel.startswith("../") or rel.startswith(f"{SKILLS}/") or rel == SKILLS
+
+
+def outside_skill_inputs() -> list[str]:
+    """Each file outside the skills that skills-check reads from a skill: a path a SKILL.md links,
+    which check_skill.py resolves from the skill and the checkout root and fails on when it is gone, and
+    the target of a symbolic link in the skills, which the check and the tests read through it. The
+    skills-check workflow checks every skill but skill-creator."""
     tree = ast.parse(CHECK_SKILL.read_text(encoding="utf-8"))
     link_re = next(re.compile(cast(str, ast.literal_eval(node.value.args[0]))) for node in tree.body
                    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
                    and any(isinstance(target, ast.Name) and target.id == "LINK_RE" for target in node.targets))
-    tracked = subprocess.run(["git", "-C", str(REPO), "ls-files"], capture_output=True, text=True, check=True).stdout.splitlines()
+    git = ["git", "-C", str(REPO), "ls-files"]
+    tracked = subprocess.run(git, capture_output=True, text=True, check=True).stdout.splitlines()
     found: set[str] = set()
+
+    def add(path: str) -> None:
+        rel = os.path.relpath(path, REPO)
+        if not os.path.exists(path) or in_skills_or_outside_checkout(rel):
+            return
+        if os.path.isdir(path):
+            found.update(name for name in tracked if name.startswith(f"{rel}/"))
+        else:
+            found.add(rel)
+
     for skill_md in sorted((REPO / SKILLS).glob("*/SKILL.md")):
         if skill_md.parent.name == "skill-creator":
             continue
-        for match in link_re.finditer(skill_md.read_text(encoding="utf-8")):
+        for match in link_re.finditer(skill_body(skill_md.read_text(encoding="utf-8"))):
             target = match.group(1) or match.group(2)
             if re.match(r"^[a-z]+://|^mailto:|^~|^/", target) or re.search(r"[<>*{}]", target):
                 continue
             for base in (skill_md.parent, REPO):
                 for path in {os.path.normpath(base / target), os.path.realpath(base / target)}:
-                    rel = os.path.relpath(path, REPO)
-                    if not os.path.exists(path) or rel.startswith(("..", f"{SKILLS}/")):
-                        continue
-                    if os.path.isdir(path):
-                        found.update(name for name in tracked if name.startswith(f"{rel}/"))
-                    else:
-                        found.add(rel)
+                    add(path)
+    staged = subprocess.run([*git, "--stage", "--", SKILLS], capture_output=True, text=True, check=True).stdout
+    for line in staged.splitlines():
+        mode, _, name = line.partition("\t")
+        if mode.startswith("120000 "):
+            add(os.path.realpath(REPO / name))
     return sorted(found)
 
 
@@ -190,10 +236,31 @@ class WorkflowPaths(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = starts([".?pytest.ini"], "pytest.ini")
 
+    def test_the_input_helpers_find_what_the_check_reads(self) -> None:
+        self.assertEqual(attributes(["a/b/c.txt", ".github/workflows/x.yml"]),
+                         [".gitattributes", "a/.gitattributes", "a/b/.gitattributes"])
+        self.assertEqual(skill_body("---\ndescription: see [x](a.md)\n---\nbody [y](b.md)\n"), "\nbody [y](b.md)\n")
+        self.assertTrue(all(map(in_skills_or_outside_checkout, ["../x", "..", SKILLS, f"{SKILLS}/a/b.md"])))
+        self.assertFalse(any(map(in_skills_or_outside_checkout, ["..x", "scripts/x", "plugins/sjawhar/skillsx"])))
+
     def test_every_filtered_workflow_lists_its_inputs_here(self) -> None:
         filtered = sorted(path.name for path in WORKFLOWS.glob("*.yml")
                           if any(paths is not None for paths in filters(path.name).values()))
         self.assertEqual(filtered, sorted(INPUTS), "a workflow with a paths filter needs its inputs in INPUTS")
+
+    def test_a_filtered_trigger_starts_for_every_pull_request_and_push_to_main(self) -> None:
+        """Only `paths` narrows the trigger: `types` keeps the default ones, and push keeps main."""
+        for workflow in sorted(INPUTS):
+            with self.subTest(workflow=workflow):
+                for event, spec in triggers(workflow).items():
+                    allowed = {"paths", "types"} if event == "pull_request" else {"paths", "branches"}
+                    self.assertLessEqual(set(spec), allowed, f"{workflow}: {event} has a key this test does not read")
+                    types = cast("list[str] | None", spec.get("types"))
+                    if types is not None:
+                        self.assertLessEqual(PULL_REQUEST_TYPES, set(types), f"{workflow}: {event} skips a kind of change")
+                    branches = cast("list[str] | None", spec.get("branches"))
+                    if branches is not None:
+                        self.assertIn("main", branches, f"{workflow}: {event} does not start for main")
 
     def test_a_change_to_an_unrelated_file_starts_no_filtered_workflow(self) -> None:
         """A push to main may run the whole workflow; a pull request runs it only for its inputs."""
@@ -211,12 +278,13 @@ class WorkflowPaths(unittest.TestCase):
                 found = filters(workflow)
                 self.assertIn("pull_request", found, f"{workflow} has no pull_request trigger")
                 missed = sorted((event, path) for event, paths in found.items() if paths is not None
-                                for path in inputs if not starts(paths, path))
+                                for path in [*inputs, *attributes(inputs)] if not starts(paths, path))
                 self.assertEqual(missed, [], f"{workflow} does not start for a change to a file it reads")
 
-    def test_a_change_to_each_file_a_skill_links_starts_skills_check(self) -> None:
-        links = skill_links()
-        self.assertTrue(links, "no SKILL.md links a file outside the skills, so this test saw nothing: UNKNOWN")
+    def test_a_change_to_each_file_the_skills_read_outside_them_starts_skills_check(self) -> None:
+        files = outside_skill_inputs()
+        self.assertTrue(files, "no skill reads a file outside the skills, so this test saw nothing: UNKNOWN")
         paths = filters("skills-check.yml")["pull_request"]
-        missed = [path for path in links if not starts(paths, path)]
-        self.assertEqual(missed, [], "skills-check does not start for a change to a file a skill links")
+        missed = sorted((path, attribute) for path in files for attribute in [path, *attributes([path])]
+                        if not starts(paths, attribute))
+        self.assertEqual(missed, [], "skills-check does not start for a change to a file a skill reads")
