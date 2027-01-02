@@ -34,13 +34,19 @@ Requires Git 2.36+ and an authenticated GitHub CLI.
 ```bash
 gh extension install github/gh-stack
 git config remote.pushDefault origin       # required if the repo has more than one remote
-git config gh-stack.rerere-declined true   # init, rebase and sync stop offering to turn on rerere
+git config rerere.enabled false            # keep rerere off (below)
+git config gh-stack.rerere-declined true   # gh stack stops offering to turn rerere on
 ```
 
 Keep `git rerere` off. A clone that several sessions share has one rerere cache, so a conflict
 resolution that one session records is replayed into another session's merge or rebase, and
-nobody checks it. Without the last line, `init`, `rebase` and `sync` ask to turn rerere on when
-stdout is a TTY, and Enter means yes.
+nobody checks it. Git also turns rerere on when `rerere.enabled` is unset and the clone has an
+`rr-cache` directory, so set it to `false`. Where the repository has its own way to turn rerere
+off, use that instead.
+
+Unless `gh-stack.rerere-declined` or `rerere.enabled` is already `true`, `init`, `sync`, a new
+`rebase` and an `add` that creates a stack ask to turn rerere on when stdout is a TTY. Enter means
+yes, and a command left at the question waits.
 
 ## Non-interactive use
 

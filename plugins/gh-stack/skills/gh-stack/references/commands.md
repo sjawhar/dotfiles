@@ -31,9 +31,8 @@ branch does not exist, it is created from the trunk; each later new branch is cr
 branch immediately before it. There is no separate adopt mode — existence decides. `--base`
 selects a non-default trunk.
 
-When stdout is a TTY, `init` (like `rebase` and `sync`) asks to turn `git rerere` on, and Enter
-means yes, unless rerere is on already or `gh-stack.rerere-declined` is `true`. Answer `n`, or set
-that key beforehand as `SKILL.md`'s Setup says: keep rerere off.
+`init` can ask to turn `git rerere` on. Keep rerere off: `SKILL.md`'s Setup says how, and when
+the question comes.
 
 ## add
 
