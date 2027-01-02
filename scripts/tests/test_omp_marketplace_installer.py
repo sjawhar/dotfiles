@@ -774,20 +774,20 @@ class TeamCatalogCall(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[-1:], ["INSTALLER-STEP-RETURNED"], result.stdout + result.stderr)
         self.assertEqual(self.lock_path.read_text(), fake_omp.TEAM_LOCK)
 
-    def test_in1_a_change_of_name_moves_the_four(self) -> None:
-        self.machine({ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], NEW)
+    def test_in1_a_change_of_name_moves_the_team_plugins(self) -> None:
+        self.machine(fake_omp.installed_at(CATALOG), [[CATALOG, MARKETPLACE]], NEW)
 
         result = self.install()
 
         self.assert_returned(result)
         self.assertEqual(self.calls(), fake_omp.move_calls(CATALOG, NEW))
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW)})
+        self.assertEqual(self.installed(), fake_omp.installed_at(NEW))
         self.assertEqual(self.registrations(), [[NEW, MARKETPLACE]])
         self.assertEqual(result.stderr, "")
 
     def test_in2_a_failed_install_is_reported_and_the_installer_goes_on(self) -> None:
         self.machine(
-            {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], NEW, fail={"install": [f"tasks@{NEW}"]},
+            fake_omp.installed_at(CATALOG), [[CATALOG, MARKETPLACE]], NEW, fail={"install": [f"tasks@{NEW}"]},
         )
 
         result = self.install()
@@ -799,11 +799,11 @@ class TeamCatalogCall(unittest.TestCase):
             result.stderr,
         )
         self.assertTrue([line for line in lines if line.startswith("omp: the team catalog step exited 1")], result.stderr)
-        others = ("verification", "engineering", "dev-infra")
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW, others)})
+        others = ("verification", "engineering", "dev-infra", fake_omp.PINNED)
+        self.assertEqual(self.installed(), fake_omp.installed_at(NEW, plugins=others))
         self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE], [NEW, MARKETPLACE]])
 
-    def test_in3_a_home_with_none_of_the_four_gets_all_four(self) -> None:
+    def test_in3_a_home_with_none_of_the_team_plugins_gets_them_all(self) -> None:
         self.machine({}, [], NEW)
 
         result = self.install()
@@ -815,22 +815,22 @@ class TeamCatalogCall(unittest.TestCase):
             ["plugin", "marketplace", "list"],
             *(["plugin", "install", ident] for ident in fake_omp.ids(NEW)),
         ])
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW)})
+        self.assertEqual(self.installed(), fake_omp.installed_at(NEW))
         self.assertEqual(self.registrations(), [[NEW, MARKETPLACE]])
         self.assertEqual(result.stderr, "")
 
     def test_in4_no_change_of_name_fetches_the_catalog_once(self) -> None:
-        self.machine({ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], CATALOG)
+        self.machine(fake_omp.installed_at(CATALOG), [[CATALOG, MARKETPLACE]], CATALOG)
 
         result = self.install()
 
         self.assert_returned(result)
         self.assertEqual(self.calls(), [["plugin", "marketplace", "list"], ["plugin", "marketplace", "update", CATALOG]])
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)})
+        self.assertEqual(self.installed(), fake_omp.installed_at(CATALOG))
         self.assertEqual(result.stderr, "")
 
     def test_renamed_catalog_respects_the_machine_skip_list(self) -> None:
-        installed = {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}
+        installed = fake_omp.installed_at(CATALOG)
         self.machine(installed, [[CATALOG, MARKETPLACE]], NEW)
         config = self.root / "config"
         self.env["XDG_CONFIG_HOME"] = str(config)

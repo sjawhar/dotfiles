@@ -1803,6 +1803,16 @@ session_env() {
                 printf "%s=%s\n" "$n" "${!n}"
             done' _ "$session_env_file")
     fi
+    # The Ghost Wispr unit's address, as scripts/agent-session finds it: the env file's value above
+    # wins, then the launcher's own, then the name this machine's tailnet gives the unit.
+    local arg ghost_wispr="${GHOST_WISPR_HOST:-}" ghost_wispr_given=false
+    for arg in "${e[@]}"; do [[ "$arg" != GHOST_WISPR_HOST=* ]] || ghost_wispr_given=true; done
+    if ! $ghost_wispr_given; then
+        if [[ -z "$ghost_wispr" && -x "$DOTFILES_DIR/scripts/ghost-wispr-host" ]]; then
+            ghost_wispr="$("$DOTFILES_DIR/scripts/ghost-wispr-host")" || ghost_wispr=""
+        fi
+        [[ -z "$ghost_wispr" ]] || e+=(-e "GHOST_WISPR_HOST=$ghost_wispr")
+    fi
     e+=(-e AGENTBOX_SESSION_ENV_LOADED=1)
     if [[ -s "$SESSION_SQL_DSN" ]]; then
         e+=(-e OMP_SESSION_STORAGE=sql -e "OMP_SESSION_SQL_DSN_FILE=/run/user/$UID_/omp-session-sql/dsn" \

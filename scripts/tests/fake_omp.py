@@ -2,7 +2,8 @@
 installers/omp.sh and of its call from scripts/dotfiles-sync, and the data and readers those tests
 share. write() puts the fake at a path as an executable Python script.
 
-It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that release:
+It models what Oh My Pi 18.18.6 (the pin of mise.toml when this fake was written) does, as measured
+on that release:
 
 - `plugin marketplace list` prints the text of the pin: "No marketplaces configured", or
   "Configured Marketplaces:" and one `  <name>  <source>` line for each registration, in the order
@@ -21,6 +22,9 @@ It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that
 - `plugin uninstall <id>` removes the ID and its lock entry, and exits 1 for an ID that is not
   installed or a marked failure (which leaves it installed).
 - `plugin upgrade <id>` sets the catalog's version and writes the lock entry.
+- A catalog entry that pins a commit and gives no version (the team catalog's ghost-wispr, a
+  `git-subdir` source) installs and upgrades at the commit's first seven characters. That case was
+  measured on Oh My Pi 19.9.0-sami.20270101-230347, with the real team catalog.
 - Any other command exits 99, so a command the code should not run fails its test.
 
 The plugins are $DOTFILES_DIR/omp/plugins/installed_plugins.json and the lock is
@@ -31,8 +35,10 @@ Its state is the JSON file FAKE_OMP_STATE (none: no registration and no catalog)
 
     registrations     [[name, source], ...], in the order they were added
     catalogs          {source: {"name": the catalog's current name,
-                                "versions": {plugin: version}}}; a source with no entry keeps the
-                      name it is registered under
+                                "versions": {plugin: version},
+                                "pins": {plugin: commit}}}; a source with no entry keeps the name
+                      it is registered under. The team catalog pins ghost-wispr at PIN unless
+                      "pins" names another commit.
     version           a plugin's version where its catalog names none (default "0.2.0")
     fail              {"update": [names], "add": true, "remove": [names],
                        "install": [IDs], "install_noop": [IDs] (exit 0 and install nothing),
@@ -81,11 +87,24 @@ OLD_NAME = "agent-skills"
 NEW_NAME = "theorem-skills"
 OTHER_NAME = "other-cat"
 OTHER_SOURCE = "example/other"
-TEAM_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
+# The team step's plugins, as the team catalog lists them. The committed lock names the first four;
+# ghost-wispr's catalog entry pins a commit of sjawhar/ghost-wispr and gives no version.
+TEAM_PLUGINS = ("verification", "tasks", "engineering", "dev-infra", "ghost-wispr")
+LOCKED_PLUGINS = TEAM_PLUGINS[:4]
+PINNED = "ghost-wispr"
+PIN = "e4e77649affb3fd51486029c48295d2be3880f53"
 TEAM_LOCK = json.dumps({
-    "plugins": {plugin: {"version": "0.1.0", "enabledFeatures": None, "enabled": True} for plugin in TEAM_PLUGINS},
+    "plugins": {plugin: {"version": "0.1.0", "enabledFeatures": None, "enabled": True} for plugin in LOCKED_PLUGINS},
     "settings": {},
 }, indent=2) + "\n"
+
+
+def pinned_version(commit: str = PIN) -> str:
+    """The version Oh My Pi records for a catalog entry that pins COMMIT and gives no version, and
+    whose package has no manifest version: the commit's first seven characters, as measured on Oh
+    My Pi 19.9.0-sami.20270101-230347 with the team catalog's ghost-wispr entry."""
+    return commit[:7]
+
 
 SCRIPT = r'''#!/usr/bin/env python3
 # The fake omp of scripts/tests/fake_omp.py, whose docstring says what it models.
@@ -122,6 +141,7 @@ state_path = Path(env["FAKE_OMP_STATE"]) if env.get("FAKE_OMP_STATE") else None
 state = json.loads(state_path.read_text()) if state_path and state_path.exists() else {}
 registrations = state.get("registrations", [])
 fail = state.get("fail", {})
+TEAM_PIN = "@PIN@"
 
 
 def plugins_dir():
@@ -178,9 +198,23 @@ def catalog_name(source, name):
     return found["name"] if found and "name" in found else name
 
 
+def catalog_pins(source):
+    """{plugin: the commit its catalog entry pins}: the team catalog's ghost-wispr at TEAM_PIN unless
+    the state's "pins" says otherwise."""
+    pins = {"ghost-wispr": TEAM_PIN} if bare(source) == "theorem-labs/verification-skills" else {}
+    return {**pins, **(catalog(source) or {}).get("pins", {})}
+
+
 def catalog_version(source, plugin):
+    """The catalog's version of PLUGIN; for an entry that pins a commit and gives no version, the
+    commit's first seven characters, as Oh My Pi records it."""
     found = catalog(source) or {}
-    return found.get("versions", {}).get(plugin, state.get("version", "0.2.0"))
+    if plugin in found.get("versions", {}):
+        return found["versions"][plugin]
+    pins = catalog_pins(source)
+    if plugin in pins:
+        return pins[plugin][:7]
+    return state.get("version", "0.2.0")
 
 
 def save_state():
@@ -216,8 +250,9 @@ def cache_catalog(source, name):
     root.mkdir(parents=True, exist_ok=True)
     found = catalog(source) or {}
     names = found.get("versions", {})
+    pins = catalog_pins(source)
     if bare(source) == "theorem-labs/verification-skills":
-        names = {**dict.fromkeys(("verification", "tasks", "engineering", "dev-infra")), **names}
+        names = {**dict.fromkeys(("verification", "tasks", "engineering", "dev-infra")), **dict.fromkeys(pins), **names}
         remote = env.get("FAKE_OMP_TEAM_REMOTE")
         if remote:
             if not (root / ".git").exists():
@@ -226,6 +261,13 @@ def cache_catalog(source, name):
             subprocess.run(["git", "-C", str(root), "update-ref", "HEAD", "FETCH_HEAD"], check=True)
     entries = []
     for plugin in names:
+        if plugin in pins and plugin not in found.get("versions", {}):
+            # The real catalog's entry: another repository's directory at a commit, with no version.
+            entries.append({"name": plugin, "source": {
+                "source": "git-subdir", "url": "https://github.com/sjawhar/ghost-wispr.git", "path": ".opencode",
+                "sha": pins[plugin],
+            }})
+            continue
         version = catalog_version(source, plugin)
         write_payload(root / "plugins" / plugin, plugin, version, plugin in found.get("manifest_only", []))
         entries.append({"name": plugin, "version": version, "source": f"./plugins/{plugin}"})
@@ -406,7 +448,7 @@ if args[:2] == ["plugin", "upgrade"] and len(args) == 3:
 
 print("unexpected omp arguments: " + repr(args), file=sys.stderr)
 sys.exit(99)
-'''
+'''.replace("@PIN@", PIN)
 
 
 def write(path: Path) -> Path:
@@ -459,10 +501,16 @@ def ids(name: str, plugins: tuple[str, ...] = TEAM_PLUGINS) -> list[str]:
     return [f"{plugin}@{name}" for plugin in plugins]
 
 
+def installed_at(name: str, version: str = "0.2.0", plugins: tuple[str, ...] = TEAM_PLUGINS) -> dict[str, str]:
+    """Installed records: each of PLUGINS as <plugin>@NAME at VERSION, except ghost-wispr, whose
+    catalog entry pins a commit, at the version Oh My Pi records for PIN."""
+    return {f"{plugin}@{name}": pinned_version() if plugin == PINNED else version for plugin in plugins}
+
+
 def move_calls(old: str, new: str) -> list[list[str]]:
-    """The calls of a move of the four from the team catalog's name OLD to NEW (row ST1): the fetch
-    (the update, which Oh My Pi refuses across the change of name, then the add and a second list),
-    every uninstall, every install, then the removal of the old registration."""
+    """The calls of a move of the team step's plugins from the team catalog's name OLD to NEW (row
+    ST1): the fetch (the update, which Oh My Pi refuses across the change of name, then the add and a
+    second list), every uninstall, every install, then the removal of the old registration."""
     return [
         ["plugin", "marketplace", "list"],
         ["plugin", "marketplace", "update", old],

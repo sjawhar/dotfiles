@@ -157,6 +157,14 @@ if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$sessi
         source "$session_env"
     fi
 fi
+
+# The Ghost Wispr unit's address, as session pods get it: a value set already (by the
+# caller or the env file above) wins, else the name this machine's tailnet gives the unit, else none.
+if [[ -z "${GHOST_WISPR_HOST:-}" && -x "$DOTFILES_DIR/scripts/ghost-wispr-host" ]]; then
+    ghost_wispr_host="$("$DOTFILES_DIR/scripts/ghost-wispr-host")" || ghost_wispr_host=""
+    if [[ -n "$ghost_wispr_host" ]]; then export GHOST_WISPR_HOST="$ghost_wispr_host"; fi
+    unset ghost_wispr_host
+fi
 fi
 
 if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; then

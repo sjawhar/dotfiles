@@ -10,6 +10,13 @@ repository. Use the endpoint from the private build service's client config.
 Both `scripts/agent-session` and `scripts/agentbox` read this file for new
 sessions. Keep it owned by the launcher user and not writable by other users.
 
+New sessions also get `GHOST_WISPR_HOST`, the https address of the Ghost Wispr
+unit, from `scripts/ghost-wispr-host`: the MagicDNS name of the peer called
+`ghost-wispr` on this machine's tailnet. A value from this file or from the
+launcher's own environment wins. The helper needs `tailscale`, `jq` and
+`timeout`, a running Tailscale client and MagicDNS on. Without them, or where
+the tailnet has no such peer, the variable stays unset, with no message.
+
 ## omp session store
 
 On a dev box configured for PostgreSQL, a resume without a target imports idle
