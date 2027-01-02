@@ -10,7 +10,7 @@ else's, does not make your issue done.
 
 ## When you start
 
-1. Claim your issue (`dispatch claim`). A stream is a line of work with its own issue, the stream
+1. Claim your issue (`dispatch issue claim KEY`). A stream is a line of work with its own issue, the stream
    issue: the open Dispatch issue labelled `stream` that your brief names or that is an ancestor of your issue
    (`dispatch read` names its parent). When the stream issue holds a `stream.md` record, post on it
    `LEDGER start <ISSUE> <one line> <https link to the issue>`, so that the stream issue lists each piece of work
@@ -52,7 +52,7 @@ else's, does not make your issue done.
   record's order of work and the scheduler's heartbeat file (its path is in the record's header) is under 15
   minutes old; the scheduler then starts a session on a row whose blocker is done. To end:
   1. Write in your issue what is done and what is left.
-  2. Move your issue to `backlog`, blocked by `<BLOCKER>` (`dispatch issue-update --help`).
+  2. Move your issue to `backlog`, blocked by `<BLOCKER>` (`dispatch issue update --help`).
   3. Change your row to "waits on <BLOCKER>, starts when it lands". Post a `LEDGER blocked` line on the stream
      issue that names your issue's key, the issue it waits on, and a link to that issue. End as below.
 - Otherwise stay alive, and write in your issue why you stay and what you wait for. Stay alive too when the record's
@@ -93,7 +93,7 @@ yours. An accepted handoff is not done: your issue stays open and waits on that 
    names (else the record owner that the record's header names) to take it. Before you go on to step 2, confirm
    with `envoy_role_get` (`xd://envoy_role_get` when your tools list it as an `xd://` device) that it holds it.
    Until one holds it, do not exit: a role left on an ended session alerts nobody.
-2. Release your claim (`dispatch claim --help`) and update your row in the record
-   (`dispatch doc-edit`, with the token a fresh `dispatch doc-read` returns).
+2. Release your claim (`dispatch issue release --help`) and update your row in the record
+   (`dispatch artifact edit`, with the token a fresh `dispatch read` returns).
 3. Exit, as your last action. In tmux: `tmux send-keys -t "$TMUX_PANE" /exit Enter`. It ends the session at once
    and aborts the turn, so make every write first. Outside tmux, end your turn with the ledger line.

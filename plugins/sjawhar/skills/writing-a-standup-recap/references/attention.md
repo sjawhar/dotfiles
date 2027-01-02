@@ -20,7 +20,7 @@ read it) or on the team page.
 
 1. Share of his written items and of his words, never "time spent": these records do not measure reading, meetings
    or duration.
-2. One table by project, in his priority order (`dispatch priorities` lists the priorities in rank order), with the
+2. One table by project, in his priority order (`dispatch priority list` lists the priorities in rank order), with the
    projects that are not priorities (managing agents; people and outside parties) below it. Classify an item by the
    priority its Dispatch issue advances (the `Advances:` line a `dispatch read` of the issue prints; many items share an
    issue, so read each distinct key once, in parallel, and classify from those reads), and a typed turn by

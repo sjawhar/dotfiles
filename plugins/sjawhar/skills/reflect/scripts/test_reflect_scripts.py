@@ -102,7 +102,7 @@ DISPATCH_ONLY = """# M9001: Sami's Dispatch comment that reached no agent sessio
 
 Do we want to add a condition or just fix it?
 
-## The issue thread (dispatch read --issue OSSV-257, read 2026-10-31T19:35:52Z)
+## The issue thread (dispatch read OSSV-257, read 2026-10-31T19:35:52Z)
 
 ```
 Comment by the agent: I propose we add a condition to the budget mark.
