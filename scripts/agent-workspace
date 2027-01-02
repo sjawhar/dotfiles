@@ -81,13 +81,19 @@ a remote, and refuses to remove a tree whose HEAD only a stale tracking ref hold
 `--keep-branch` leaves the branch alone.
 
 Once the tree is gone, `rm` also takes away what Bazel keeps for it outside the tree: each output
-base in this user's default output root whose DO_NOT_BUILD_HERE names the tree or a path inside it,
-and whose name is the MD5 of that path, so it is that workspace's own (`output_bases_of`). It stops
-the output base's Bazel server first (`stop_bazel_server`). A refused `rm` leaves the tree and its
-output bases as they are. Before this step every removed tree left its output base behind: on
-2027-01-02, 314 of 877 output bases in 15 session pods named a checkout that was gone, 151 of them
-in one pod, and ten such output bases held 2.65 GB. `rm <path>` of a tree deleted by hand takes
-away the output bases it left.
+base in this user's default output roots, `_bazel_<user>` under `$XDG_CACHE_HOME/bazel` and
+`~/.cache/bazel`, that belongs to the tree alone (`own_marker`). Bazel names such an output base by
+the MD5 of the workspace path it writes to DO_NOT_BUILD_HERE; that path must be the tree's real
+path or one inside it, and so must every other workspace Bazel recorded there. An output base
+under an `--output_user_root` elsewhere, or at an `--output_base` a workspace chose, stays. `rm`
+takes the output base's lock as a Bazel command takes it, so it leaves an output base a Bazel
+command is running in, and stops its Bazel server, which it identifies as Bazel's client does, by
+the pid and the start time the server wrote (`stop_bazel_server`). A refused `rm` leaves the tree
+and its output bases as they are. Before this step every removed tree left its output base
+behind: on 2027-01-02, 314 of 877 output bases in 15 session pods named a checkout that was gone,
+151 of them in one pod, and ten such output bases held 2.65 GB. `rm <path>` of a tree deleted by
+hand takes away the output bases it left, and drops a shared clone from its source's borrowers
+file.
 
 A removal cut short is finished by the same `rm` again. `rm` renames the tree to
 `.agent-workspace-rm.<name>` beside it before anything else changes, then forgets the jj workspace,
@@ -111,18 +117,20 @@ refuses and names AGENT_WORKSPACE_ROOT (`ws_root`).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import pwd
 import re
+import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -136,6 +144,7 @@ TRASH = ".agent-workspace-rm."
 VANISHED = ": No such file or directory"
 NEW_OBJECT_SIZE_TIMEOUT = 3
 BAZEL_SERVER_STOP_SECONDS = 10
+BAZEL_WORKSPACE_ARG = re.compile(rb"--workspace_directory=([^,\]\s\x00]+)")
 
 
 def run(
@@ -1178,95 +1187,183 @@ def bazel_output_user_roots() -> list[Path]:
     return roots
 
 
-def output_bases_of(dest: Path) -> list[tuple[Path, str]]:
-    """The Bazel output bases that belong to the tree at DEST alone, each with the workspace it names.
+def tree_path(dest: Path) -> Path:
+    """The real path of the directory entry rm removes at DEST: its parent's real path, then its
+    name. Bazel records a workspace by its real path. DEST may be gone already, and may hold `..`
+    after a symlink, which the kernel follows before it goes up."""
+    return Path(os.path.realpath(dest.parent)) / dest.name
 
-    An output base counts only when all of this holds, so the source's, another tree's and another
-    user's stay: it is a directory, not a symlink, in one of `bazel_output_user_roots`, owned by
-    this user; its DO_NOT_BUILD_HERE names DEST or a path inside it; and its name is the MD5 of
-    that path, which is how Bazel names a workspace's default output base, so an `--output_base`
-    that some other workspace chose is never taken for it. DEST may be gone already.
+
+def read_regular(path: Path, limit: int) -> bytes | None:
+    """Up to LIMIT bytes of PATH when it is a regular file; None for a symlink, a FIFO or anything
+    else, and when it cannot be read. A read of a FIFO waits for a writer forever."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with open(fd, "rb") as file:
+            return file.read(limit) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    except OSError:
+        return None
+
+
+def within(workspace: bytes, trees: list[Path]) -> bool:
+    """Whether WORKSPACE, a path Bazel recorded, is one of TREES or inside one."""
+    path = Path(os.fsdecode(workspace))
+    return path.is_absolute() and any(path == tree or tree in path.parents for tree in trees)
+
+
+def bazel_server(base: Path) -> tuple[int, bytes] | None:
+    """The running Bazel server of output base BASE and the workspace it serves, found as Bazel's
+    own client finds it: the pid in server/server.pid.txt, once /proc shows that process alive,
+    started at the time Bazel wrote to server/server.starttime, and run with `--output_base` set to
+    BASE. None when no such process runs: a process the system gave that pid since started later."""
+    server = base / "server"
+    try:
+        pid = int(read_regular(server / "server.pid.txt", 64) or b"")
+        started = (read_regular(server / "server.starttime", 64) or b"").decode().strip()
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        state, start_time = fields[0], fields[19]
+    except (OSError, ValueError, IndexError):
+        return None
+    wanted = {os.fsencode(f"--output_base={path}") for path in (base, os.path.realpath(base))}
+    if state == "Z" or start_time != started or not wanted.intersection(argv):
+        return None
+    prefix = b"--workspace_directory="
+    return pid, next((arg.removeprefix(prefix) for arg in argv if arg.startswith(prefix)), b"")
+
+
+def own_marker(base: Path, trees: list[Path]) -> bytes | None:
+    """BASE's DO_NOT_BUILD_HERE when BASE is the output base of a workspace at one of TREES, or
+    inside one, and of no other workspace; None otherwise.
+
+    Bazel names a workspace's default output base by the MD5 of the workspace's path, and writes
+    that path to DO_NOT_BUILD_HERE at each start. So BASE counts only when its name is the MD5 of
+    the path in its DO_NOT_BUILD_HERE, which rules out an `--output_base` some workspace chose, and
+    when every workspace Bazel recorded in it is in TREES: that path, the last server's command line
+    (server/cmdline), each server start its java.log files still hold, and the workspace of the
+    server that runs. So a workspace that pointed `--output_base` at BASE keeps it while Bazel's
+    record of that lasts; once Bazel has rotated its java.log out, nothing shows the other use. A
+    symlink, another user's directory, and one whose DO_NOT_BUILD_HERE cannot be read do not count.
     """
-    trees = {Path(os.path.abspath(dest)), Path(os.path.realpath(dest))}
-    found: list[tuple[Path, str]] = []
+    if len(base.name) != 32 or base.name.strip("0123456789abcdef"):
+        return None
+    try:
+        st = base.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return None
+    marker = read_regular(base / "DO_NOT_BUILD_HERE", 65536)
+    if not marker or hashlib.md5(marker).hexdigest() != base.name or not within(marker, trees):
+        return None
+    try:
+        logs = sorted(base / name for name in os.listdir(base) if name.startswith("java.log."))
+    except OSError:
+        return None
+    recorded = [marker]
+    for record in (base / "server" / "cmdline", *logs):
+        recorded += BAZEL_WORKSPACE_ARG.findall(read_regular(record, 65536) or b"")
+    server = bazel_server(base)
+    if server is not None:
+        recorded.append(server[1])
+    return marker if all(within(workspace, trees) for workspace in recorded) else None
+
+
+def output_bases_of(trees: list[Path]) -> list[Path]:
+    """The Bazel output bases in `bazel_output_user_roots` that belong to the workspaces at TREES
+    alone (`own_marker`). TREES are real paths (`tree_path`), and may be gone already."""
+    found: list[Path] = []
     for root in bazel_output_user_roots():
         try:
             bases = sorted(root.iterdir())
         except OSError:
             continue
-        for base in bases:
-            try:
-                if base.is_symlink() or not base.is_dir() or base.lstat().st_uid != os.getuid():
-                    continue
-                named = (base / "DO_NOT_BUILD_HERE").read_bytes()
-            except OSError:
-                continue
-            workspace = Path(os.fsdecode(named))
-            if not workspace.is_absolute() or hashlib.md5(named).hexdigest() != base.name:
-                continue
-            if any(workspace == tree or tree in workspace.parents for tree in trees):
-                found.append((base, str(workspace)))
+        found += [base for base in bases if own_marker(base, trees) is not None]
     return found
 
 
-def bazel_server_pid(base: Path) -> int | None:
-    """The running Bazel server of output base BASE: the pid its server/server.pid.txt records, once
-    /proc shows that process alive, not a zombie, and started with `--output_base` set to BASE.
-    None when no such process runs, so a pid the system gave to another process is never it."""
-    try:
-        pid = int((base / "server" / "server.pid.txt").read_text().strip())
-        argv = set(Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"))
-        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
-    except (OSError, ValueError, IndexError):
-        return None
-    wanted = {os.fsencode(f"--output_base={path}") for path in (base, os.path.realpath(base))}
-    return pid if state != "Z" and argv & wanted else None
-
-
 def stop_bazel_server(base: Path) -> str:
-    """Stop the Bazel server of output base BASE if one runs: SIGTERM, then SIGKILL when it still
-    runs after BAZEL_SERVER_STOP_SECONDS. Why it still runs, as one line; "" once none does."""
-    pid = bazel_server_pid(base)
-    if pid is None:
+    """Stop the Bazel server of output base BASE (`bazel_server`) if one runs: SIGTERM, then SIGKILL
+    when it still runs after BAZEL_SERVER_STOP_SECONDS. The signals go through a pidfd opened while
+    the pid was still that server's, so they reach no process that took the pid later, and the
+    pidfd shows when it has exited. Why it still runs, as one line; "" once none does."""
+    found = bazel_server(base)
+    if found is None:
         return ""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        if bazel_server_pid(base) != pid:
-            break
-        try:
-            os.kill(pid, sig)
-        except ProcessLookupError:
-            break
-        except PermissionError as error:
-            return f"its Bazel server {pid} cannot be stopped: {error}"
-        deadline = time.monotonic() + BAZEL_SERVER_STOP_SECONDS
-        while bazel_server_pid(base) == pid and time.monotonic() < deadline:
-            time.sleep(0.05)
-    if bazel_server_pid(base) == pid:
-        return f"its Bazel server {pid} still runs after SIGKILL"
+    pid = found[0]
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return ""
+    except OSError as error:
+        return f"its Bazel server {pid} cannot be stopped: {error}"
+    try:
+        if bazel_server(base) != found:
+            return ""
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                signal.pidfd_send_signal(pidfd, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError as error:
+                return f"its Bazel server {pid} cannot be stopped: {error}"
+            if select.select([pidfd], [], [], BAZEL_SERVER_STOP_SECONDS)[0]:
+                break
+        else:
+            return f"its Bazel server {pid} still runs after SIGKILL"
+    finally:
+        os.close(pidfd)
     print(f"agent-workspace: stopped the Bazel server {pid} of {base}")
     return ""
 
 
-def delete_output_base(base: Path) -> str:
-    """Delete output base BASE, its DO_NOT_BUILD_HERE last, so that a deletion cut short is found
-    again by `output_bases_of`. Bazel and Go leave directories without write permission in it, so
-    a failed pass makes everything writable and tries once more. Why it stays, as one line; "" once
-    it is gone."""
+def open_directories(top: Path) -> None:
+    """Give this user write and search permission on TOP and on each directory under it that
+    lacks them, so that their entries can be unlinked. Only directories change: a file in TOP may
+    be a hard link to one elsewhere, and unlinking it needs no permission on the file."""
+    todo = [top]
+    while todo:
+        directory = todo.pop()
+        try:
+            mode = stat.S_IMODE(os.lstat(directory).st_mode)
+            if mode & 0o700 != 0o700:
+                os.chmod(directory, mode | 0o700)
+            with os.scandir(directory) as entries:
+                todo += [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+
+
+def delete_output_base(base: Path, marker: bytes) -> str:
+    """Delete output base BASE, its lock and DO_NOT_BUILD_HERE last. When BASE itself cannot go,
+    MARKER, the DO_NOT_BUILD_HERE it held, goes back, so that `own_marker` finds BASE again for the
+    next rm. Bazel and Go leave directories without write permission in it, so a failed pass opens
+    them (`open_directories`) and tries once more. Why it stays, as one line; "" once it is gone."""
+    last = ("lock", "DO_NOT_BUILD_HERE")
 
     def delete() -> None:
         for child in base.iterdir():
-            if child.name == "DO_NOT_BUILD_HERE":
+            if child.name in last:
                 continue
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
             else:
                 child.unlink()
-        shutil.rmtree(base)
+        for name in last:
+            (base / name).unlink(missing_ok=True)
+        try:
+            base.rmdir()
+        except OSError:
+            _ = (base / "DO_NOT_BUILD_HERE").write_bytes(marker)
+            raise
 
     try:
         delete()
     except OSError:
-        _ = run(["chmod", "-R", "u+rwX", str(base)], check=False)
+        open_directories(base)
         try:
             delete()
         except OSError as error:
@@ -1275,21 +1372,67 @@ def delete_output_base(base: Path) -> str:
     return ""
 
 
-def remove_output_bases(dest: Path, again: str) -> None:
-    """Stop the Bazel server of each output base that belongs to the removed tree at DEST alone
-    (`output_bases_of`), and delete the output base. Called only once the tree is gone."""
+def remove_output_base(base: Path, trees: list[Path]) -> str | None:
+    """Take away output base BASE of the trees at TREES: under its lock, taken as a Bazel command
+    takes it, so that no Bazel command runs in it meanwhile, check again that it is theirs alone
+    (`own_marker`), stop its Bazel server (`stop_bazel_server`) and delete it (`delete_output_base`).
+    Why it stays, as one line; "" once it is gone; None when it is no longer theirs alone."""
+    try:
+        lock = os.open(base / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    except OSError as error:
+        return f"its lock file cannot be opened: {error}"
+    try:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            holder = (read_regular(base / "lock", 256) or b"").split(b"\n")[0].decode(errors="replace")
+            return f"a Bazel command holds its lock ({holder or 'no holder recorded'})"
+        except OSError as error:
+            return f"its lock cannot be taken: {error}"
+        marker = own_marker(base, trees)
+        if marker is None:
+            return None
+        why = stop_bazel_server(base) or delete_output_base(base, marker)
+    finally:
+        os.close(lock)
+    if not why:
+        print(f"agent-workspace: removed the Bazel output base {base} of {os.fsdecode(marker)}")
+    return why
+
+
+def remove_output_bases(trees: list[Path], again: str, bases: list[Path] | None = None) -> None:
+    """Take away each output base of the removed trees at TREES (`output_bases_of`, or BASES when
+    the caller has found them) with `remove_output_base`. Called only once the trees are gone."""
     left: list[str] = []
-    for base, workspace in output_bases_of(dest):
-        why = stop_bazel_server(base) or delete_output_base(base)
+    for base in output_bases_of(trees) if bases is None else bases:
+        why = remove_output_base(base, trees)
         if why:
-            left.append(f"    {base} (of {workspace}): {why}")
-        else:
-            print(f"agent-workspace: removed the Bazel output base {base} of {workspace}")
+            left.append(f"    {base}: {why}")
     if left:
         die(
-            f"{dest} is removed, but these Bazel output bases of it stay:\n" + "\n".join(left)
+            f"{trees[0]} is removed, but these Bazel output bases of it stay:\n" + "\n".join(left)
             + f"\n  Fix the reason above, then `{again}` finishes it."
         )
+
+
+def drop_gone_borrower(dest: Path) -> bool:
+    """Drop DEST, a shared clone already deleted, from the borrowers file (`read_borrowers`) of each
+    checkout under the source root that lists it; whether one did. A clone deleted by hand leaves
+    its line there, and `rm` of that checkout then refuses, naming it."""
+    gone = os.path.realpath(dest)
+    try:
+        checkouts = sorted(src_root().iterdir())
+    except OSError:
+        return False
+    dropped = False
+    for checkout in checkouts:
+        borrowers = read_borrowers(checkout)
+        kept = [p for p in borrowers if os.path.realpath(p) != gone]
+        if kept != borrowers:
+            write_borrowers(checkout, kept)
+            print(f"agent-workspace: dropped {dest} from {borrowers_file(checkout)}")
+            dropped = True
+    return dropped
 
 
 def remove_worktree(
@@ -1386,7 +1529,7 @@ def remove_worktree(
             print(f"agent-workspace: deleted branch {branch} in {source} (a remote has all of it)")
     delete_files(trash_path(dest), again)
     print(f"agent-workspace: removed {dest}")
-    remove_output_bases(dest, again)
+    remove_output_bases([tree_path(dest)], again)
     return 0
 
 
@@ -1438,13 +1581,18 @@ def finish_removal(candidates: list[Path], repo_name: str, args: argparse.Namesp
         if os.path.lexists(trash_path(dest)):
             delete_files(trash_path(dest), again)
             print(f"agent-workspace: finished removing {dest}")
-            remove_output_bases(dest, again)
+            remove_output_bases([tree_path(dest), tree_path(trash_path(dest))], again)
             return 0
+    dropped = [dest for dest in candidates if drop_gone_borrower(dest)]
     for dest in candidates:
-        if output_bases_of(dest):
+        trees = [tree_path(dest)]
+        bases = output_bases_of(trees)
+        if bases:
             print(f"agent-workspace: {dest} was already deleted; Bazel output bases of it remain.")
-            remove_output_bases(dest, again)
+            remove_output_bases(trees, again, bases)
             return 0
+    if dropped:
+        return 0
     die(f"no such workspace: {candidates[0]}")
     return 1
 
@@ -1467,7 +1615,9 @@ def cmd_rm(args: argparse.Namespace) -> int:
     if dest.name.startswith(TRASH):
         delete_files(dest, again)
         print(f"agent-workspace: finished removing {dest}")
-        remove_output_bases(dest.with_name(dest.name.removeprefix(TRASH)), again)
+        original = dest.with_name(dest.name.removeprefix(TRASH))
+        trees = [tree_path(dest)] + ([] if os.path.lexists(original) else [tree_path(original)])
+        remove_output_bases(trees, again)
         return 0
     needed_by = trees_cut_from(dest)
     if needed_by:
@@ -1553,7 +1703,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
             print(f"agent-workspace: dropped {dest} from {borrowers_file(source)}")
     delete_files(trash, again)
     print(f"agent-workspace: removed {dest}")
-    remove_output_bases(dest, again)
+    remove_output_bases([tree_path(dest)], again)
     return 0
 
 
@@ -1603,9 +1753,8 @@ def main(argv: list[str] | None = None) -> int:
     ls.add_argument("repo", nargs="?", help="only this repository's children")
     ls.set_defaults(func=cmd_list)
 
-    r = sub.add_parser(
-        "rm", help="remove a workspace, its registration and its Bazel output bases; run it again to finish one cut short"
-    )
+    rm_help = "remove a workspace, its registration and its Bazel output bases under ~/.cache/bazel or $XDG_CACHE_HOME/bazel"
+    r = sub.add_parser("rm", help=f"{rm_help}; run it again to finish one cut short")
     r.add_argument("repo", help="repository name, or the workspace path when name is omitted")
     r.add_argument("name", nargs="?", help="workspace name")
     r.add_argument(
