@@ -78,19 +78,19 @@ def path_without_tailscale(root: Path) -> str:
     return os.pathsep.join(kept)
 
 
-SYSTEM: tempfile.TemporaryDirectory[str] | None = None
-NO_TAILSCALE = ""
+# setUpModule fills these: the directory of the links, and the PATH that holds no tailscale.
+LINKS: list[tempfile.TemporaryDirectory[str]] = []
+PATHS: dict[str, str] = {}
 
 
 def setUpModule() -> None:
-    global SYSTEM, NO_TAILSCALE
-    SYSTEM = tempfile.TemporaryDirectory()
-    NO_TAILSCALE = path_without_tailscale(Path(SYSTEM.name))
+    LINKS.append(tempfile.TemporaryDirectory())
+    PATHS["no tailscale"] = path_without_tailscale(Path(LINKS[0].name))
 
 
 def tearDownModule() -> None:
-    if SYSTEM is not None:
-        SYSTEM.cleanup()
+    for links in LINKS:
+        links.cleanup()
 
 
 class Tailnet:
@@ -113,7 +113,8 @@ class Tailnet:
         self.fixture.write_text(json.dumps(data) if data is not None else "", encoding="utf-8")
 
     def path(self, client: bool = True) -> str:
-        return f"{self.bin}{os.pathsep}{NO_TAILSCALE}" if client else NO_TAILSCALE
+        bare = PATHS["no tailscale"]
+        return f"{self.bin}{os.pathsep}{bare}" if client else bare
 
     def asked(self) -> list[str]:
         return self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
@@ -184,11 +185,13 @@ class AgentSessionGhostWisprHost(unittest.TestCase):
             "AGENT_SESSION_NVME_HOME": str(nvme),
         }
 
-    def launch(self, client: bool = True, **env: str) -> str:
-        """The GHOST_WISPR_HOST a stand-in agent that agent-session starts sees, or "<unset>"."""
+    def launch(self, client: bool = True, given: dict[str, str] | None = None) -> str:
+        """The GHOST_WISPR_HOST a stand-in agent that agent-session starts sees, or "<unset>";
+        GIVEN is more of the caller's environment."""
         agent = self.root / "agent"
         executable(agent, f'printf "%s\\n" "${{{NAME}-<unset>}}"')
-        result = subprocess.run([str(SCRIPT), str(agent)], env={**self.base, "PATH": self.tailnet.path(client), **env},
+        env = {**self.base, "PATH": self.tailnet.path(client), **(given or {})}
+        result = subprocess.run([str(SCRIPT), str(agent)], env=env,
                                 cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
@@ -199,7 +202,7 @@ class AgentSessionGhostWisprHost(unittest.TestCase):
 
     def test_a_value_the_caller_set_is_kept_and_the_tailnet_is_not_asked(self) -> None:
         self.tailnet.answer(status(f"ghost-wispr.{SUFFIX}."))
-        self.assertEqual(self.launch(**{NAME: KEPT}), KEPT)
+        self.assertEqual(self.launch(given={NAME: KEPT}), KEPT)
         self.assertEqual(self.tailnet.asked(), [])
 
     def test_a_value_the_launchers_env_file_sets_is_kept(self) -> None:
@@ -229,8 +232,9 @@ class AgentboxSessionEnvGhostWisprHost(unittest.TestCase):
         self.root = Path(temp.name)
         self.tailnet = Tailnet(self.root)
 
-    def session_env(self, client: bool = True, **env: str) -> list[str]:
-        """The values of the `-e` arguments session_env gives a box that name GHOST_WISPR_HOST."""
+    def session_env(self, client: bool = True, given: dict[str, str] | None = None) -> list[str]:
+        """The values of the `-e` arguments session_env gives a box that name GHOST_WISPR_HOST;
+        GIVEN is more of the launcher's environment."""
         base = {**os.environ, "PATH": self.tailnet.path(client), "HOME": str(self.root),
                 "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"), "AGENTBOX_BOX": "",
                 "AGENTBOX_HOST": "devbox", "AGENTBOX_BOXES": str(self.root / "boxes"),
@@ -240,7 +244,7 @@ class AgentboxSessionEnvGhostWisprHost(unittest.TestCase):
         body = ("NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; "
                 "session_env agentbox-ghostwisprtest")
         result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(AGENTBOX))}\n{body}"],
-                                env={**base, **env}, text=True, capture_output=True, timeout=300, check=False)
+                                env={**base, **(given or {})}, text=True, capture_output=True, timeout=300, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
         return [value for flag, value in zip(lines, lines[1:]) if flag == "-e" and value.partition("=")[0] == NAME]
@@ -251,7 +255,7 @@ class AgentboxSessionEnvGhostWisprHost(unittest.TestCase):
 
     def test_the_launchers_own_value_is_kept_and_the_tailnet_is_not_asked(self) -> None:
         self.tailnet.answer(status(f"ghost-wispr.{SUFFIX}."))
-        self.assertEqual(self.session_env(**{NAME: KEPT}), [f"{NAME}={KEPT}"])
+        self.assertEqual(self.session_env(given={NAME: KEPT}), [f"{NAME}={KEPT}"])
         self.assertEqual(self.tailnet.asked(), [])
 
     def test_a_value_the_launchers_env_file_sets_is_the_one_value(self) -> None:
