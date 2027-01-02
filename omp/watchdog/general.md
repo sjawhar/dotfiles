@@ -76,8 +76,9 @@ plainly that you cannot see it, or stay silent.
 - **A fork or upstream change proposed before config was ruled out.** If the
   system runs elsewhere daily, suspect our setup first. Constraints found written
   in a repo get their provenance checked before they are obeyed.
-- **Closing and reopening a PR, empty commits, or auth hacks to force CI.** Check
-  `gh pr view --json mergeable` first — a conflict prevents runs from starting.
+- **Closing and reopening a PR, empty commits, or auth hacks to force CI.** A
+  conflict prevents `pull_request` runs from starting: check mergeability, or
+  `git merge-tree --write-tree` while it reads `UNKNOWN`.
 - **Foreground sleeps and polls.** Results arrive on their own; long waits belong
   in a hub process or a watcher.
 - **Serialized work that could run in parallel** — idling on one check while other

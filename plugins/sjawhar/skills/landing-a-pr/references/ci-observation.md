@@ -43,7 +43,10 @@ gh run rerun <run-id> -R <owner>/<repo> --failed
 
 - Checks can run a cached test-merge. When the PR's result depends on what the base holds (a migration chain, or a file both the PR and the base change), read the checkout line and the test-merge parents. A test-merge on an older base is normal, so do not hold every PR until its test-merge uses the latest base; act only when the base commits it lacks touch those files.
 - A rerun can replay the cached merge with its old base and workflow. Compare the tested head and base with the intended ones before another retry. An identical failure is a reason to inspect that input, not proof of a stale base or a flake. For failures in untouched files, reproduce at the exact head and a pristine base.
-- A conflicted PR can get no `pull_request` run: read mergeability before you blame webhooks. A mergeable head with zero runs: check trigger and path filters and commit-message skip directives. To get a run, close and reopen the PR; a skip directive in the head's message waits for the next round's push.
+- **An empty check list can mean a conflict.** GitHub runs no `pull_request` workflow while the PR conflicts with its base. Test for a conflict before you wait or blame webhooks.
+- **Test for a conflict with git.** Fetch, then run `git merge-tree --write-tree --name-only <base-sha> <head-sha>` on the PR's current base and head commits. Exit 1 with `CONFLICT` messages is a conflict. The paths between the tree id and the first blank line are the conflicted files; the messages after it can also name cleanly merged files. A ref error also exits 1. GitHub's mergeability can read `UNKNOWN` meanwhile.
+- **A mergeable head with zero runs:** check trigger and path filters and commit-message skip directives. Fix the cause, or start the check the way the repository documents.
+- **A required check with no run on a clean head is a blocker.** Report it. Do not close and reopen the PR, flip it to draft or push an empty commit to start CI.
 - Count the CI app's suites, not another integration's queued empty suite. Re-snapshot after UNKNOWN mergeability computes. Read the gate's code before you claim how it treats UNKNOWN.
 
 ## Reproduce the workflow literally
