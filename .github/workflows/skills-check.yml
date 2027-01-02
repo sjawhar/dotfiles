@@ -1,0 +1,49 @@
+name: skills-check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/sjawhar/skills/**"
+      - "mise.toml"
+      - ".github/workflows/skills-check.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "plugins/sjawhar/skills/**"
+      - "mise.toml"
+      - ".github/workflows/skills-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  skills-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: mise.toml's uv version
+        id: uv
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^uv = "\([0-9.]*\)"$/\1/p' mise.toml)"
+          [[ -n "$version" ]] || { echo "mise.toml pins no uv" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ steps.uv.outputs.version }}
+      - name: check_skill.py on every skill
+        run: |
+          set -euo pipefail
+          skills=()
+          for dir in plugins/sjawhar/skills/*/; do
+            # Anthropic's skill-creator, kept under its LICENSE.txt, is far over the size limits.
+            [[ "$dir" == plugins/sjawhar/skills/skill-creator/ ]] || skills+=("$dir")
+          done
+          uv run --script plugins/sjawhar/skills/writing-agent-skills/scripts/check_skill.py "${skills[@]}"
+      - uses: ./.github/actions/pytest-guarded
+        with:
+          tests: plugins/sjawhar/skills
