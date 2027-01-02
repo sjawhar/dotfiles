@@ -217,8 +217,9 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.stubs = self.root / "stubs"
         executable(self.stubs / "docker", DOCKER)
         self.data = self.home / ".local" / "share" / "codegraph-base"
-        # The private overlay's env.sh, which names the work repository; a case without it removes it.
-        self.overlay_env = self.home / ".dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        # The private overlay's env.sh, which names the work repository; a case without it removes it. installers/lib.sh
+        # sets DOTFILES_DIR to the installer copy's checkout, so the overlay is that checkout's .secrets/dotfiles.
+        self.overlay_env = self.root / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
         self.overlay_env.parent.mkdir(parents=True)
         _ = self.overlay_env.write_text(f"CODEGRAPH_BASE_REPOSITORIES={WORK}\n", encoding="utf-8")
 
@@ -573,6 +574,19 @@ class CodegraphBaseInstaller(unittest.TestCase):
         result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", CODEGRAPH_BASE_REPOSITORIES=other)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("CODEGRAPH_BASE_REPOSITORIES", result.stderr)
+
+    def test_work_repositories_named_like_legion_or_the_unlisted_checkout_each_get_a_checkout(self) -> None:
+        """A work repository can share its last path part with legion, or with the check's own checkout of an unlisted
+        repository: each listed repository still gets a scratch checkout of its own."""
+        for work in ("github.com/example-org/legion", "github.com/example-org/unlisted"):
+            with self.subTest(work=work):
+                shutil.rmtree(self.data, ignore_errors=True)
+                shutil.rmtree(self.images / DIGEST_A, ignore_errors=True)
+                _ = self.overlay_env.write_text(f"CODEGRAPH_BASE_REPOSITORIES={work}\n", encoding="utf-8")
+                self.image(DIGEST_A, repositories=(LISTED[0], work))
+                result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(os.readlink(self.data / "current"), DIGEST_A)
 
     def test_a_pod_step_that_exits_3_without_saying_base_missing_is_refused(self) -> None:
         self.image(DIGEST_A, missing="CodeGraph base: cannot read the base")

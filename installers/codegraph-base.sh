@@ -152,8 +152,9 @@ check_copy() {
     mkdir "$probe/home" "$probe/tmp" "$probe/buckets" "$probe/store" "$probe/empty" \
         && checkout unlisted https://github.com/codegraph-base/unlisted.git probe.ts \
             'export function codegraphBaseProbe(): number { return 1; }' || failed=scratch
-    for repository in "${listed_repositories[@]}"; do
-        [[ -n "$failed" ]] || checkout "${repository##*/}" "https://$repository.git" README probe || failed=scratch
+    # Each listed repository's checkout is named by its place in the list: two repositories can share a last path part.
+    for i in "${!listed_repositories[@]}"; do
+        [[ -n "$failed" ]] || checkout "listed-$i" "https://${listed_repositories[$i]}.git" README probe || failed=scratch
     done
     [[ "$failed" != scratch ]] \
         || failed="check cannot make its scratch checkouts in $probe with the git in $probe_path"
@@ -164,9 +165,9 @@ check_copy() {
             || rc=$?
         ((rc == 10)) || failed="codegraph-base classify of an empty directory exited $rc, not 10 (unlisted)"
     fi
-    for repository in "${listed_repositories[@]}"; do
+    for i in "${!listed_repositories[@]}"; do
         [[ -z "$failed" ]] || break
-        dir="$probe/${repository##*/}" rc=0
+        repository="${listed_repositories[$i]}" dir="$probe/listed-$i" rc=0
         in_probe "$dir" "$copy/libexec/codegraph-base/codegraph-base" classify "$dir" > "$probe/classify.out" 2>&1 \
             || rc=$?
         ((rc == 0)) && grep -q '"state":"listed"' "$probe/classify.out" \
@@ -182,9 +183,9 @@ check_copy() {
         fi
     fi
     # The pod step names the repository as the config spells it, and GitHub names are not case-sensitive.
-    for repository in "${listed_repositories[@]}"; do
+    for i in "${!listed_repositories[@]}"; do
         [[ -z "$failed" ]] || break
-        dir="$probe/${repository##*/}" rc=0
+        repository="${listed_repositories[$i]}" dir="$probe/listed-$i" rc=0
         in_probe "$dir" "$copy/bin/codegraph" init --yes "$dir" > /dev/null 2> "$probe/init.err" || rc=$?
         said="$(grep -i -m1 '^CodeGraph base: base-missing for ' "$probe/init.err" || true)"
         said="${said#*base-missing for }"
