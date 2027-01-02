@@ -46,12 +46,17 @@ EOF
 # which records it (dispatch://INFRA-9284). The google-vertex provider called Vertex AI with the
 # machine's Google login, and omp added its whole Vertex catalog to the models it named; a
 # models.local.yml copied from another machine can still hold it, so it is removed at each run.
-# Gemini goes through the google provider at the gateway: gemini-4-argon is there, and Gemini 3.1
-# Pro is there as gemini-3.1-pro-preview-customtools, the one id of it the gateway lists (it lists
-# no plain gemini-3.1-pro-preview). The row's limits and prices are the gateway's for that model
-# (GET /v1/models and /model/info, 2 Jan 2027).
+# Gemini goes through the google provider at the gateway: gemini-4-argon and gemini-4-neon are
+# there, and Gemini 3.1 Pro is there as gemini-3.1-pro-preview-customtools, the one id of it the
+# gateway lists (it lists no plain gemini-3.1-pro-preview). The row's limits and prices are the
+# gateway's for that model (GET /v1/models and /model/info, 2 Jan 2027). Each change is printed.
 gurl="$(yq -r '.providers.google.baseUrl // ""' "$models")"
 [[ -n "$gurl" ]] || { echo "sami-devbox-model-routes: no google baseUrl in $models" >&2; exit 1; }
+n="$(yq -r '.providers["google-vertex"].models // [] | length' "$tmp/models.yml")"
+yq -e '.providers | has("google-vertex")' "$tmp/models.yml" >/dev/null 2>&1 &&
+    echo "sami-devbox-model-routes: models.local.yml providers > google-vertex ($n models): removed"
+yq -e '[.providers.google.models[]? | select(.id == "gemini-3.1-pro-preview-customtools")] | length == 0' "$tmp/models.yml" >/dev/null 2>&1 &&
+    echo "sami-devbox-model-routes: models.local.yml providers > google > models > gemini-3.1-pro-preview-customtools: added"
 ID=gemini-3.1-pro-preview-customtools URL="$gurl" yq -i '
     del(.providers["google-vertex"]) |
     (select([.providers.google.models[]? | select(.id == strenv(ID))] | length == 0)
@@ -73,17 +78,36 @@ yq -i '
     del(.retry.fallbackChains["openai/gpt-5.6-terra"]) |
     .retry.fallbackChains["openai/gpt-6.1-sol-flex"] = ["openai/gpt-6.2-sol-daybreak", "openai-codex/gpt-6.2-sol", "openai/gpt-6.2-sol"]
 ' "$tmp/config.yml"
-# A role, agent or chain that named a google-vertex model names the same model under google, or
-# goes: gemini-4-argon keeps its id, Gemini 3.1 Pro is gemini-3.1-pro-preview-customtools, and
-# any other google-vertex model, with a chain left empty or keyed by one, is removed.
+# Each google-vertex name in config.local.yml (a role, an agent, a chain's step) names the same
+# model under google, or goes. gemini-4-argon and gemini-4-neon keep their ids, with or without
+# the google/ of the old entry's ids, and Gemini 3.1 Pro is gemini-3.1-pro-preview-customtools.
+# A list that held google-vertex names alone goes with them, so the value omp/config.yml gives
+# that key applies again; a list that was already empty stays, since an empty list there is how
+# config.local.yml turns a chain of omp/config.yml off. A chain keyed by a google-vertex model
+# stays while its steps name other models: omp moves a saved session from the key's model to
+# them. The old entry's two models get such a key, so a session saved on one resumes on the same
+# model through the gateway. Each entry the run changes is printed, old -> new.
+cp -p "$tmp/config.yml" "$tmp/config.before.yml"
 # shellcheck disable=SC2016
 yq -i '
     (.. | select(tag == "!!str")) |= (
-        sub("^google-vertex/google/gemini-3\.1-pro-preview(:|$)"; "google/gemini-3.1-pro-preview-customtools${1}") |
-        sub("^google-vertex/google/gemini-4-argon(:|$)"; "google/gemini-4-argon${1}")) |
+        sub("^google-vertex/(google/)?gemini-3\.1-pro-preview(-customtools)?(:|$)"; "google/gemini-3.1-pro-preview-customtools${3}") |
+        sub("^google-vertex/(google/)?(gemini-4-argon|gemini-4-neon)(:|$)"; "google/${2}${3}")) |
+    del(.. | select(tag == "!!seq" and length > 0 and ([.[] | select(tag == "!!str" and test("^google-vertex/"))] | length) == length)) |
     del(.. | select(tag == "!!str" and test("^google-vertex/"))) |
-    .retry.fallbackChains |= with_entries(select((.key | test("^google-vertex/") | not) and (.value | length) > 0))
+    .retry.fallbackChains["google-vertex/google/gemini-4-argon"] =
+        (.retry.fallbackChains["google-vertex/google/gemini-4-argon"] // ["google/gemini-4-argon"]) |
+    .retry.fallbackChains["google-vertex/google/gemini-3.1-pro-preview"] =
+        (.retry.fallbackChains["google-vertex/google/gemini-3.1-pro-preview"] // ["google/gemini-3.1-pro-preview-customtools"])
 ' "$tmp/config.yml"
+jq -rn --argjson old "$(yq -o=json -I0 . "$tmp/config.before.yml")" --argjson new "$(yq -o=json -I0 . "$tmp/config.yml")" '
+    def entry: until(length == 0 or (.[-1] | type) == "string"; .[:-1]);
+    def at($doc; $p): $doc | getpath($p);
+    ([$old | paths(type == "string" and startswith("google-vertex/")) | entry] | unique[]
+        | "config.local.yml \(map(tostring) | join(" > ")): \(at($old; .) | tojson) -> \(at($new; .) | if . == null then "removed" else tojson end)"),
+    ((($new.retry.fallbackChains // {}) | keys) - (($old.retry.fallbackChains // {}) | keys) | .[]
+        | "config.local.yml retry > fallbackChains > \(.): added \($new.retry.fallbackChains[.] | tojson)")
+' | sed 's/^/sami-devbox-model-routes: /'
 
 cmp -s "$tmp/models.yml" "$models" || mv "$tmp/models.yml" "$models"
 cmp -s "$tmp/config.yml" "$config" || mv "$tmp/config.yml" "$config"
