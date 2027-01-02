@@ -96,7 +96,6 @@ def restore_window(
         ).strip()
         _start_pane(new_pane_id, pane_data)
 
-    # Even out the layout when there are multiple panes
     if len(panes) > 1:
         run_tmux("select-layout", "-t", first_pane_id, "tiled")
 

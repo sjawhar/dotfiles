@@ -18,7 +18,7 @@ Read before you verify READY, and again when a new review artifact appears.
 - Record its URL, author and seat (with any substitution disclosure), body SHA and any metadata mismatch, and scope. Add each finding with its disposition and confirmation, and the later artifact that closes it.
 - "Findings: none" on a comment-only delta does not clear a gate review's open correctness finding. A gate ACCEPT cannot erase another reviewer's open finding. A later or more senior reviewer's verdict on a different subject does not close this finding.
 - An outdated artifact can still hold an open finding. Trace each earlier finding to its closure.
-- A head-naming verdict is a review or issue comment on the PR. A packet quote, an owner's claim or a private report is not enough.
+- A verdict is a review or issue comment on the PR. A packet quote, an owner's claim or a private report is not enough.
 - Do not call a finding harmless from a colored marker, or promote a non-blocking request into a new controller gate. A test-strengthening request can be a non-blocking follow-up; the owner and reviewer decide.
 - A resolved thread with no reply or destination can be a failed mutation: a batched GraphQL reply can fail while its resolution succeeds. Verify each one.
 - Before merging, find each claimed closure posted on the PR.
@@ -30,15 +30,15 @@ Read before you verify READY, and again when a new review artifact appears.
 - Other valid finding: fixed, or a named destination (follow-up PR, existing backlog item, next task of that session) in the thread reply and merge record, thread resolved. "Later" is not a destination.
 - Refuted: the owner's evidence plus independent confirmation, never a silently resolved thread.
 - Human thread: blocking until the human resolves it.
-- One push per review round, not per finding. Never tell an owner to stop pushing a correctness fix. Do not turn a wording change in text that nothing executes, or a change to a finding's disposition reply, into a new review round.
+- Never tell an owner to stop pushing a correctness fix. Do not turn a wording change in text that nothing executes, or a change to a finding's disposition reply, into a new review round.
 
 ## Simplify and the thermonuclear pair
 
 For runtime code, CI configuration, scripts, Dockerfiles and infrastructure, in this order:
 
 1. Finish the ordinary review rounds.
-2. The owner (under `sdd`, the coordinator) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
-3. The owner (under `sdd`, the coordinator) runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head, as the last review before merge. Both verdicts and dispositions go on the PR.
+2. The owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
+3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once. For `sdd`, the task's review counts if it ran the pair. Both verdicts and dispositions go on the PR.
 
 Not per push, not after merge. The only exceptions, none of them a waiver for runtime code:
 
@@ -47,7 +47,7 @@ Not per push, not after merge. The only exceptions, none of them a waiver for ru
 - A test-only PR: one reviewer and no pair, if adversarial exercises show the assertions are non-vacuous in both directions and no gate was deleted or loosened.
 - A test-only delta on a paired PR keeps the pair, with reviewer confirmation of the new head.
 
-For `sdd` work the packet also names the head the FINAL reviewer (the review `sdd` runs after acceptance) read. The pair does not replace that review or the independent review.
+For `sdd` work the packet also names the head the task's reviewer approved. The pair does not replace that review or the independent review.
 
 ## Independence and identity
 

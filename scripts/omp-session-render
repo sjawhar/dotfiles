@@ -28,14 +28,6 @@ def shake_regions(path, art):
     key = (str(path), art)
     if key not in _SHAKE_CACHE:
         regions, cur, buf = {}, None, []
-        # A subagent's transcript sits inside its parent's artifact directory, but omp writes every shake log
-        # into the TOP-LEVEL session's artifact directory, at any depth of nesting. So look in the transcript's
-        # own artifact directory, then in each directory above it, up to the sessions root (a second-level
-        # subagent's logs are two levels up; one level was all an older lookup tried, 8ede7b94).
-        # Search the parents of the path AS GIVEN before the resolved ones: the disk mover replaces a moved
-        # session's transcript with a symlink into /mnt/durable/sami/omp-sessions-moved/, while the N.shake.log
-        # files stay in the artifact directory beside the symlink. Resolving first looked only under the move
-        # target, so every moved session's subagents rendered placeholders instead of their tool output (L1094).
         given = Path(path)
         tries, seen = [artifact_dir(path) / f"{art}.shake.log"], set()
         for base in (given, given.resolve()):

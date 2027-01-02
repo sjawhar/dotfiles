@@ -5,7 +5,8 @@ and leave alone a timer someone stopped on purpose.
 Technique: `systemctl` and `systemd-detect-virt` are stubs first on PATH. The systemctl stub logs
 each call, answers `list-timers` with $STUB_LISTED, so a test can make the timer register or not,
 and answers the unit's state from $STUB_ENABLED (an is-enabled word) and $STUB_ACTIVE (an is-active
-word) until an `enable --now` succeeds, then enabled and active. HOME is a scratch directory
+word) until an `enable --now` succeeds, then enabled and active. `enable --now` exits
+$STUB_ENABLE_EXIT and prints $STUB_ENABLE_STDERR on stderr. HOME is a scratch directory
 holding the ~/.dotfiles units.
 """
 
@@ -29,10 +30,15 @@ enabled="${STUB_ENABLED:-not-found}" active="${STUB_ACTIVE:-inactive}"
 if [[ -e "$STUB_LOG.armed" ]]; then enabled=enabled active=active; fi
 case "$*" in
     "--user enable --now "*)
+        [[ -z "${STUB_ENABLE_STDERR:-}" ]] || echo "$STUB_ENABLE_STDERR" >&2
         [[ "${STUB_ENABLE_EXIT:-0}" != 0 ]] || : >"$STUB_LOG.armed"
         exit "${STUB_ENABLE_EXIT:-0}" ;;
     "--user is-enabled "*) [[ "$*" == *--quiet* ]] || echo "$enabled"; [[ "$enabled" == enabled ]] ;;
-    "--user is-active "*) [[ "$*" == *--quiet* ]] || echo "$active"; [[ "$active" == active ]] ;;
+    "--user is-active "*)
+        # STUB_INACTIVE_UNITS: units that answer inactive whatever STUB_ACTIVE says (a timer active
+        # while its oneshot service is between runs).
+        [[ " ${STUB_INACTIVE_UNITS:-} " != *" ${*: -1} "* ]] || active=inactive
+        [[ "$*" == *--quiet* ]] || echo "$active"; [[ "$active" == active ]] ;;
     "--user list-timers --all "*) printf '%s' "$STUB_LISTED" ;;
     "--user show -p NextElapseUSecRealtime --value "*) echo "Thu 2026-10-01 00:00:00 UTC" ;;
     "--user show -p MainPID --value "*) echo 4242 ;;
@@ -62,7 +68,6 @@ class ArmUserTimer(unittest.TestCase):
         self.env = {
             "PATH": f"{stub_dir}:/usr/bin:/bin",
             "HOME": str(self.home),
-            # A workspace checkout: the links must still come from ~/.dotfiles.
             "DOTFILES_DIR": str(root / "workspace"),
             "STUB_LOG": str(self.log),
             "STUB_LISTED": "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - demo.timer demo.service\n",
@@ -124,10 +129,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_timer_someone_stopped_is_left_alone(self) -> None:
-        # Measured on systemd 255: `systemctl --user disable --now demo.timer` removes the timer's
-        # own link, since it points outside the unit search path, and keeps the service's link; the
-        # timer then reads not-found, and failed right after the stop. A timer linked but wanted by
-        # nothing reads linked; one whose unit file stands in the search path reads disabled.
         self.with_units("service", "timer")
         cases = (
             ("not-found", "inactive", ("service",)),
@@ -166,7 +167,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_new_timer_beside_a_service_link_of_another_unit_is_armed(self) -> None:
-        # Only a service link that is this repository's unit says the timer was armed here before.
         self.with_units("service", "timer")
         other = self.home / "elsewhere"
         other.mkdir()
@@ -210,7 +210,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_failed_step_fails_it_when_called_in_a_condition(self) -> None:
-        # `|| exit 1` switches set -e off inside the function, so each step must return itself.
         self.with_units("service", "timer")
         result = subprocess.run(
             ["bash", "-c", 'set -euo pipefail; source "$1"; arm_user_timer timers demo || exit 1', "arm", str(LIB)],
@@ -226,9 +225,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_long_listing_after_the_row_still_proves_the_timer(self) -> None:
-        # Piped into `grep -q`, the listing would be cut off at the row and systemctl, writing the
-        # rest, would die of SIGPIPE; under pipefail a registered timer would then read as a failure.
-        # 96 KB: past the 64 KB pipe buffer, under the 128 KB limit on one environment string.
         self.with_units("service", "timer")
         listed = self.env["STUB_LISTED"] + "footer line\n" * 8000
         result = self.arm(STUB_LISTED=listed)

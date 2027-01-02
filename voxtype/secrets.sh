@@ -1,7 +1,3 @@
-# Export voxtype's API keys from the sops-encrypted secrets. Sourced by
-# voxtype-daemon (systemd) and voxtype-retranscribe-last (COSMIC shortcut);
-# neither runs in a login shell, so nothing else puts these in the environment.
-
 MISE="${DOTFILES_DIR:-$HOME/.dotfiles}/bin/mise"
 
 SECRETS=$("$MISE" exec sops age -- \

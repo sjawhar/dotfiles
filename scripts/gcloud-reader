@@ -1,58 +1,32 @@
 #!/usr/bin/env bash
-# gcloud-reader: run one Google read as an agent reader account, through the secrets broker as
-# Sami's session, with no person's login and nobody to approve it (dispatch://INFRA-4748).
-#
-#   GCLOUD_READER_REASON='<key>: <each object read>' gcloud-reader [--as metadata|legion] [--] <command...>
-#
-#   --as metadata  (the default) the broker secret METADATA_READ, a token of
-#                  metadata-reader@theorem-agent-infra: Google metadata, IAM policies, a bucket's
-#                  object list and metric time series in the projects of folder theorem, quotas
-#                  (--billing-project=theorem-agent-root), billing accounts, the job list of
-#                  theorem-agent-infra.
-#   --as legion    the broker secret LEGION_READ, a token of legion-reader@theorem-agent-infra: the
-#                  organization's IAM policy and policies, Admin Activity logs, agent_spend rows,
-#                  insights, Policy Troubleshooter, Support cases.
-#
-# The broker serves both to Sami's sessions alone, at once, for an hour at most, and refuses a
-# request that names no lifetime, so the request asks for --ttl 1h. A process outside a registered
-# session still gets its identity from the client (sign-in, then the machine). The broker releases a bare access
-# token (agent-infra bootstrap/metadataread.go). It goes to a 0600 file of a mktemp -d directory,
-# removed on exit, never to an argument list; the command runs with CLOUDSDK_AUTH_ACCESS_TOKEN_FILE
-# set to that file, a fresh CLOUDSDK_CONFIG, prompts off and file logging off, whatever the caller
-# set: gcloud copies a command's output into a log file under CLOUDSDK_CONFIG/logs, so a printed
-# token would land on disk (dispatch://INFRA-4824). On a Google VM the SDK's bq wrapper takes the
-# metadata server's account for the active one and hands bq --use_gce_service_account, and bq reads
-# the token file only through its own call to gcloud, which fails under the gcloud shim when the
-# SDK is the snap: bq ran as the box. So the token also goes, as bq's oauth_access_token, to a 0600
-# bigqueryrc in the same directory (BIGQUERYRC; it replaces the caller's), and core/check_gce_metadata
-# is off: the metadata server names no account and no default project (name the project: --project,
-# bq's --project_id), and a bq left with no token fails rather than run as the box. gsutil cannot
-# use the token file and took the box's account from /etc/boto.cfg ([GoogleCompute]); it gets an
-# empty BOTO_CONFIG of that directory instead, so it runs anonymous: use `gcloud storage`. A first
-# word that is no command on PATH is gcloud's: `gcloud-reader storage buckets get-iam-policy gs://b`
-# runs gcloud. Give `gcloud`, `bq` or `sh -c '...'` to choose; a REST call reads the header from stdin:
-#   sh -c 'printf "header = \"Authorization: Bearer %s\"\n" "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")" | curl -sS -f -K - URL'
-#
-# Exit 2 for a usage error, before anything reaches the broker; the agent-secrets client's own status
-# when the broker gives no token (75 pending, 77 denied, 1 refused); the command's status otherwise.
 set -euo pipefail
 
-usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as metadata|legion] [--] <command...>"
+usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as metadata|legion|root-state] [--id-token AUDIENCE | --aws-role ARN] [--] <command...>"
 case "${1:-}" in
   -h|--help) echo "$usage"; exit 0 ;;
 esac
 
-as=metadata
-if [ "${1:-}" = --as ]; then
-  [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
-  as=$2
+as=metadata id_audience='' role=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --as) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; as=$2 ;;
+    --id-token|--aws-role)
+      [ -n "${2:-}" ] || { echo "gcloud-reader: $1 takes a value" >&2; echo "$usage" >&2; exit 2; }
+      if [ "$1" = --id-token ]; then id_audience=$2; else role=$2; fi ;;
+    *) break ;;
+  esac
   shift 2
-fi
+done
 case $as in
   metadata) secret=METADATA_READ ;;
   legion) secret=LEGION_READ ;;
-  *) echo "gcloud-reader: --as takes metadata or legion, not '$as'" >&2; echo "$usage" >&2; exit 2 ;;
+  root-state) secret=ROOT_STATE_READ ;;
+  *) echo "gcloud-reader: --as takes metadata, legion or root-state, not '$as'" >&2; echo "$usage" >&2; exit 2 ;;
 esac
+if [ -n "$id_audience$role" ]; then
+  [ "$as" = legion ] || { echo "gcloud-reader: --id-token and --aws-role mint an ID token of legion-reader@, so they need --as legion" >&2; echo "$usage" >&2; exit 2; }
+  [ -z "$id_audience" ] || [ -z "$role" ] || { echo "gcloud-reader: give --id-token or --aws-role, not both" >&2; echo "$usage" >&2; exit 2; }
+fi
 [ "${1:-}" != -- ] || shift
 [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
 
@@ -61,19 +35,66 @@ if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
     echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('INFRA-1234: the IAM policy of gs://theorem-build-io')" >&2
     exit 2
   }
-  # The client needs AGENT_SECRETS_URL, which omp's eval kernel and a unit do not pass on.
+  if [ -z "${DOTFILES_DIR:-}" ]; then
+    DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+    DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
+  fi
   # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
-  . "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
-  GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" --as "$as" -- "$@"
+  . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
+  flags=(--as "$as")
+  [ -z "$id_audience" ] || flags+=(--id-token "$id_audience")
+  [ -z "$role" ] || flags+=(--aws-role "$role")
+  GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" "${flags[@]}" -- "$@"
 fi
 
 token=${!secret:-}
 [ -n "$token" ] || { echo "gcloud-reader: the broker released no $secret token" >&2; exit 1; }
-dir=$(mktemp -d "${TMPDIR:-/tmp}/gcloud-reader.XXXXXX")
-trap 'rm -rf "$dir"' EXIT
+# /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.
+base=/dev/shm
+[[ -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
+lists=''
+dir=$(mktemp -d "$base/gcloud-reader.XXXXXX")
+trap 'rm -rf "$dir" "$lists"' EXIT
+# The lists of objects that `gcloud storage rsync` writes hold no credential and can be larger than /dev/shm.
+lists=$(mktemp -d "${TMPDIR:-/tmp}/gcloud-reader.XXXXXX")
 umask 077
 printf '%s' "$token" >"$dir/token"
 printf 'oauth_access_token = %s\n' "$token" >"$dir/bigqueryrc"
+audience=$id_audience
+[ -z "$role" ] || audience=sts.amazonaws.com
+if [ -n "$audience" ]; then
+  quoted=${audience//\\/\\\\}
+  quoted=${quoted//\"/\\\"}
+  answer=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -q -sS -f -K - -H 'Content-Type: application/json' --data-raw "{\"audience\": \"$quoted\", \"includeEmail\": true}" \
+      https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/legion-reader@theorem-agent-infra.iam.gserviceaccount.com:generateIdToken) || {
+    echo "gcloud-reader: generateIdToken gave no ID token for '$audience' (curl's error above): legion-reader@ needs roles/iam.serviceAccountOpenIdTokenCreator on itself (dispatch://INFRA-4518)" >&2
+    exit 1
+  }
+  [[ $answer =~ \"token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_.-]+)\" ]] || {
+    echo "gcloud-reader: generateIdToken answered with no ID token for '$audience'" >&2
+    exit 1
+  }
+  printf '%s' "${BASH_REMATCH[1]}" >"$dir/id-token"
+  unset answer
+  export GCLOUD_READER_ID_TOKEN_FILE="$dir/id-token"
+fi
+if [ -n "$role" ]; then
+  session=gcloud-reader
+  if [[ ${GCLOUD_READER_REASON:-} == *:* ]]; then
+    key=${GCLOUD_READER_REASON%%:*}
+    key=${key//[!A-Za-z0-9+=,.@_-]/}
+    key=${key:0:64}
+    [ ${#key} -lt 2 ] || session=$key
+  fi
+  mkdir "$dir/home"
+  : >"$dir/aws-config"
+  : >"$dir/aws-credentials"
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+  export AWS_ROLE_ARN="$role" AWS_WEB_IDENTITY_TOKEN_FILE="$dir/id-token" AWS_ROLE_SESSION_NAME="$session" \
+    AWS_REGION="${AWS_REGION:-us-west-2}" AWS_CONFIG_FILE="$dir/aws-config" AWS_SHARED_CREDENTIALS_FILE="$dir/aws-credentials" \
+    HOME="$dir/home"
+fi
 unset "$secret" token GCLOUD_READER_INNER GCLOUD_READER_REASON GCLOUD_ACCOUNT CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_CORE_ACCOUNT CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT GOOGLE_APPLICATION_CREDENTIALS
 mkdir "$dir/config"
@@ -81,4 +102,4 @@ mkdir "$dir/config"
 command -v -- "$1" >/dev/null 2>&1 || set -- gcloud "$@"
 CLOUDSDK_CONFIG="$dir/config" CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$dir/token" CLOUDSDK_CORE_CHECK_GCE_METADATA=false \
   CLOUDSDK_CORE_DISABLE_PROMPTS=1 CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true BIGQUERYRC="$dir/bigqueryrc" \
-  BOTO_CONFIG="$dir/boto" "$@"
+  BOTO_CONFIG="$dir/boto" CLOUDSDK_STORAGE_RSYNC_FILES_DIRECTORY="$lists" "$@"

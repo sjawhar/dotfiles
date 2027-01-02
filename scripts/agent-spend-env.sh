@@ -1,39 +1,4 @@
 # shellcheck shell=bash
-# agent-spend-env.sh: the model-spend environment of one agent launch, sourced by scripts/agent-session and by
-# shims/claude and shims/codex. `agent_spend_env AGENT [AGENT ARGS…]` exports it; AGENT is the harness's name (omp,
-# claude, codex), the args are the ones the harness gets (read for a resumed session's id). It never exits the caller.
-#
-# theorem-labs/agent-infra spend/SETUP.md, dispatch://INFRA-165 and dispatch://INFRA-832: the company's spend setup,
-# which these dotfiles do not run, writes the collector's tailnet endpoint
-# (svc:spend's tailnet address) to ~/.config/agent-spend/endpoint and the settings each harness reads (Claude Code's
-# settings.json, Codex's config.toml block, omp's .env per profile). The tailnet endpoint takes no token: this machine
-# reaches it as a device of Theorem's tailnet. This function adds what those settings cannot: each launch's own tags.
-# Every omp, Claude Code and Codex run exports one record per model call (tokens and the price the harness computes, no
-# prompt or reply text), tagged with its project, agent-spend/person and the machine's lane
-# (~/.config/agent-spend/lane, the host name on a dev box). A caller that set a different collector (an OSS Verify lane
-# VM) keeps it and its tags. A caller that already points at this machine's own collector is another session's child
-# (an `omp -p` or `claude -p` run from its bash tool or a script it started), so its tags are resolved again here and
-# replace the inherited ones.
-# The project is a COS dashboard stream (oss-verify, verified-linux, task-making, verified-grader, rocq-speed,
-# lean-speed, legion, infra-monitoring, agent-process, omp, pivot, shared), and it sticks to the session:
-# ~/.config/agent-spend/sessions/<session-id> holds `project[ subproject]`, written by
-# omp/extensions/session-project.ts when an omp session starts and here when a launch names THEOREM_PROJECT. First of:
-# THEOREM_PROJECT (and THEOREM_SUBPROJECT), unless it equals the inherited theorem.project, which makes it this
-# function's own export to a parent session; the file of the session this launch resumes (`--resume`, `-r`,
-# `--restore`, by id, unique id prefix or transcript path); the file of the session that started this process
-# (OMP_SESSION_ID, which omp/extensions/session-env.ts exports to its children); the theorem.project this process
-# inherited, unless it is the machine's default-project (the default every shell gets from the setup's env.sh, which
-# says nothing about the launch); agent-spend/projects, which maps the working directory; the machine's
-# ~/.config/agent-spend/default-project; `shared`. Whatever the source, an old project name becomes its COS stream
-# (linux-verify, binary-equivalence, xv6, agent-infra), so no old name is written again. The result is exported as
-# THEOREM_PROJECT and THEOREM_SUBPROJECT, so whatever the session starts inherits it.
-# Each harness reads its own variables: omp sends its per-call record as a span; Claude Code as a log record (its
-# settings here are the tracked $DOTFILES_DIR/.claude/settings.json, which .bashrc names as CLAUDE_CONFIG_DIR and which
-# names the tailnet endpoint, so a claude started by its path records too; elsewhere the setup's
-# ~/.claude/settings.json); Codex as a log record through the setup's exporter in ~/.codex/config.toml (it takes only
-# OTEL_RESOURCE_ATTRIBUTES from the environment). No harness gets a header from here, and each loses a generic,
-# metrics, traces or logs header it inherited (an earlier version of this function gave omp the public endpoint's
-# token in its traces header). The exporter switches are set for every harness.
 agent_spend_env() {
     local agent="${1##*/}"
     shift
@@ -53,7 +18,6 @@ agent_spend_env() {
             --resume | -r | --restore) session="${args[i + 1]:-}" ;;
         esac
     done
-    # A transcript path's basename is <timestamp>_<uuid>.jsonl.
     session="${session##*/}" session="${session%.jsonl}" session="${session##*_}"
     if [[ "$session" =~ ^[0-9a-fA-F][0-9a-fA-F-]*$ ]]; then
         if [[ -f "$sessions/$session" ]]; then
@@ -71,7 +35,6 @@ agent_spend_env() {
             session_id="$session"
         fi
     fi
-    # The inherited attributes, less the tags this function sets.
     local inherited="" inherited_project="" inherited_subproject="" entry entries=()
     IFS=',' read -ra entries <<< "${OTEL_RESOURCE_ATTRIBUTES:-}"
     for entry in ${entries[@]+"${entries[@]}"}; do
@@ -98,7 +61,7 @@ agent_spend_env() {
     if [[ -z "$project" && -r "$conf/projects" ]]; then
         while read -r glob p s; do
             [[ -z "$glob" || "$glob" == \#* ]] && continue
-            # shellcheck disable=SC2053 # the glob is a pattern on purpose
+            # shellcheck disable=SC2053
             if [[ "$PWD" == $glob ]]; then project="$p" subproject="${s:-}"; break; fi
         done < "$conf/projects"
     fi
@@ -112,7 +75,6 @@ agent_spend_env() {
         "") project=shared ;;
     esac
     if [[ -n "$explicit" && -n "$session_id" ]]; then
-        # Atomic, so a reader never sees half a line; a failed write leaves the launch alone.
         local tmp="$sessions/.$session_id.$$.tmp"
         if ! { (umask 077 && mkdir -p "$sessions" \
             && printf '%s\n' "$project${subproject:+ $subproject}" > "$tmp") \
@@ -127,18 +89,30 @@ agent_spend_env() {
     [[ -z "$subproject" ]] || attrs+=",theorem.subproject=$subproject"
     [[ ! -s "$conf/person" ]] || attrs+=",theorem.person=$(< "$conf/person")"
     if [[ ",$inherited," != *,theorem.lane=* && -s "$local_dir/lane" ]]; then attrs+=",theorem.lane=$(< "$local_dir/lane")"; fi
+    local host tag='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._@+-]{1,255}$'
+    host="${HOSTNAME:-$(hostname 2> /dev/null || true)}"
+    if [[ "$agent" != codex && ",$inherited," != *,host.name=* && "$host" =~ $tag ]]; then attrs+=",host.name=$host"; fi
     export OTEL_EXPORTER_OTLP_ENDPOINT="$endpoint"
     export OTEL_RESOURCE_ATTRIBUTES="${inherited:+$inherited,}$attrs"
     export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_METRICS_EXPORTER=none
     unset OTEL_EXPORTER_OTLP_HEADERS OTEL_EXPORTER_OTLP_METRICS_HEADERS OTEL_EXPORTER_OTLP_TRACES_HEADERS \
         OTEL_EXPORTER_OTLP_LOGS_HEADERS
-    # omp's other logs carry local paths the collector would only drop.
     case "$agent" in
-        claude) export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_TRACES_EXPORTER=none ;;
-        codex) unset OTEL_LOGS_EXPORTER OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY ;;
+        claude)
+            export CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_LOGS_EXPORTER=otlp \
+                OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_DETAILS=1 OTEL_LOG_TOOL_CONTENT=1 OTEL_RESOURCE_INCLUDE_HOST=1
+            unset OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+            ;;
+        codex)
+            unset OTEL_LOGS_EXPORTER OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA \
+                OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT OTEL_RESOURCE_INCLUDE_HOST \
+                OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+            ;;
         *)
             export OTEL_LOGS_EXPORTER=none
-            unset OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY
+            unset OTEL_TRACES_EXPORTER CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA \
+                OTEL_LOG_TOOL_DETAILS OTEL_LOG_TOOL_CONTENT OTEL_RESOURCE_INCLUDE_HOST \
+                OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
             ;;
     esac
 }

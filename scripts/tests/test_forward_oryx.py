@@ -48,7 +48,6 @@ def process_is_alive(pid: int) -> bool:
     try:
         contents = stat_path.read_text(encoding="utf-8")
     except (FileNotFoundError, ProcessLookupError):
-        # ProcessLookupError: the process exited between open and read.
         return False
     return not contents.rsplit(") ", 1)[1].startswith("Z")
 
@@ -284,13 +283,6 @@ class ForwardOryxWrapper(unittest.TestCase):
         self.assertEqual(changed, expected)
 
     def write_stubs(self) -> None:
-        # Each stub writes its pid file LAST, once its traps and its record are in place, so a pid
-        # file means that child is fully up. A stub told to exit waits (15 s at most) for its peer's
-        # pid file first: the wrapper stops the peer as soon as one child exits, and a peer stopped
-        # before it started wrote no pid file, so under load "daemon-pid was not created" failed
-        # test_either_child_exit_stops_the_other on sami-devbox at cb78d6a9 and at this change's
-        # head, while each test passed alone. "Either child's exit stops the other" needs the other
-        # running when the first one exits; that is what this waits for.
         peer_wait = '''for ((i = 0; i < 300; i++)); do [[ -s "$%s" ]] && break; sleep 0.05; done'''
         write_executable(
             self.daemon,

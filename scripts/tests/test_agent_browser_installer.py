@@ -37,7 +37,6 @@ class AgentBrowserInstaller(unittest.TestCase):
         self.stub_dir.mkdir()
         self.log = root / "agent-browser.log"
         browser = self.stub_dir / "agent-browser"
-        # The stub records whether the link was there when the installer ran it.
         stub = (
             "#!/bin/sh\n"
             + 'if [ -L "$HOME/.agent-browser/config.json" ]; then linked=yes; else linked=no; fi\n'

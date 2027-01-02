@@ -48,28 +48,23 @@ records there.
 `--no-hook-sweep` is accepted and ignored, because oryx's user manager passes it until its next
 `daemon-reload`.
 
-`dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs only the team catalog step of
-step 7 for the checkout, and exits 1 after a failure, else 0. It takes no state lock, writes no
-state file and opens no condition: it prints its notes on stdout, and each failure on stderr, its
-first line starting `dotfiles-follow: team catalog: ` and omp's last lines indented under it.
-Without `--installer` it is `dotfiles-sync`'s call, from its tools step: it stops on a `legion`
-machine profile, runs the checkout's `shims/omp` without `OMP_PROFILE`, `PI_PROFILE` and
-`PI_CODING_AGENT_DIR`, installs one of the four plugins only to end a move, and runs no
-`plugin upgrade`. With `--installer` it is `installers/omp.sh`'s call: it runs `omp` from `PATH`
-with the environment as given and does not stop on a `legion` profile; it fetches the catalog also
-on a machine with none of the four, installs each of the four that is missing, and upgrades one
-below its lock entry. With no lock it says so and runs no omp command. It writes the lock itself
-only to take an entry out of an install's way, and puts the lock back only when its bytes changed
-during the run, so a run that moves, installs and upgrades nothing keeps an uncommitted edit of the
-lock. SIGTERM (the `timeout` of `dotfiles-sync`'s tools step) kills the running omp command's
-process group, puts the lock back as above and exits 143.
+`dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs the marketplace part of step 7 and
+returns 1 on failure or 0 on success. Without `--installer` it runs the personal Oh My Pi and
+Claude Code updates. With `--installer` it runs only Oh My Pi, including fresh installs.
+The step preserves the original lock bytes and never changes the index. A failed replacement
+leaves the old packages installed and restores the previous team catalog download.
+
+`dotfiles-follow --catalog-needs-tools [--repo DIR]` only reads state. It returns 0 if the
+published catalog needs a tools run, 1 if it is current or unmanaged, and 2 when it cannot tell.
+It asks GitHub for the team catalog's Git HEAD only when the personal Oh My Pi or Claude Code
+registry has a managed user install of `engineering` or `dev-infra`.
+An outside marketplace refresh does not count as success: the tools step records success only
+after the two updater steps pass and each managed download matches the published commit.
 
 ## Why
 
-The cutover rule: the dotfiles change only by commit and push, and each machine pulls. The
-follower installs the committed mise and omp pins. The marketplace lock is follow-managed:
-local changes are discarded, never published. Restoring it before the next attempt repairs
-the dirty-lock anomaly that stopped the follower after a marketplace install on 2026-11-03.
+The follower installs the committed mise pins. It preserves edits to the marketplace lock,
+including an edit it cannot parse, instead of guessing that a person did not make it.
 
 ## A checkout other than `~/.dotfiles`
 
@@ -109,7 +104,7 @@ For this mode, following means git `HEAD` equals `origin/main`. The git dirty-fi
 checks do not apply. A failed `jj git fetch` makes dotfiles-sync exit 75, which follow counts
 toward `--fetch-grace`; every other non-zero sync exit is an immediate sync condition. Follow
 sets the sync lock wait one second below its sync timeout, so a held lock reports its own refusal.
-Follow restores the managed marketplace lock before it calls the sync.
+Follow refuses to move a checkout with a missing, malformed or conflicted marketplace lock.
 
 ## What one run does
 
@@ -120,14 +115,9 @@ Follow restores the managed marketplace lock before it calls the sync.
    the work tree to exactly the bytes and mode origin/main holds is another: its edit is
    discarded right before the fast-forward, which writes the same bytes.
 
-   `omp/plugins/omp-plugins.lock.json` is **follow-managed**. Its pins change only by pulling a
-   commit, never by hand-editing a follower's live checkout. Any local lock anomaly, including
-   partial JSON, garbage, a wrong version, staged edits or deletion, is restored to HEAD with
-   `git checkout HEAD -- omp/plugins/omp-plugins.lock.json` before judging other changes or
-   fast-forwarding. Before restoring it, the follower durably clears its tools-success marker
-   while holding the state lock, so an interruption cannot lose the retry. Recovery also runs
-   when HEAD already equals origin/main. A dirty lock is not a blocker; other dirty files still
-   refuse and are not discarded.
+   The follower preserves changes to `omp/plugins/omp-plugins.lock.json`. A valid local edit is a
+   kept file. A missing, malformed or conflicted lock blocks the move. The follower does not
+   replace it from Git, even when HEAD already equals origin/main.
 3. **Refuses** when origin/main is not a fast-forward of HEAD (HEAD has commits origin/main lacks).
 4. **Refuses** when the commits to take change a kept file that is modified here.
 5. `git merge --ff-only origin/main`. A report when git refuses.
@@ -139,22 +129,29 @@ Follow restores the managed marketplace lock before it calls the sync.
    workspaces path it wrote (`/mnt/nvme/<home name>/omp-worktrees/branches` where the big local
    disk's directory `/mnt/nvme/<home name>` exists and the deepest existing directory of that path
    is writable, else `~/.worktrees/oh-my-pi`; an agent box mounts that directory owned by root),
-   and the sha256 of `scripts/knives-registry-render` itself, whose sed is the render's rule. It
-   writes nothing while the copy is a plain file and the record holds all three as this run has
-   them. So a merged change to the registry reaches the machine with no person's command; a copy
-   rendered while that directory was absent or not writable is rendered again once it can be used;
-   and a merged change to the render script renders again although `knives/repos.toml` did not
-   change. A copy
-   that a person edited by hand is replaced when the file changes, as an install replaces it, and
-   a symlink at the
-   copy's path is replaced by a plain file. A directory there is never replaced: the render
-   fails. The first run of this version renders once, since no record of this form exists yet.
+   the sha256 of `scripts/knives-registry-render` itself, whose sed is the render's rule, the
+   sha256 of the bytes it wrote to the copy, and the real path of `knives/repos.toml`, the file
+   `knives register` writes a new entry into. It writes nothing while the copy
+   is a plain file and the record holds all five as this run has them. So a merged change to the
+   registry reaches the machine with no person's command; a copy rendered while that directory was
+   absent or not writable is rendered again once it can be used; and a merged change to the
+   render script
+   renders again although `knives/repos.toml` did not change. A copy that a person edited by hand
+   since the render last wrote it (its sha256 differs from the record's) is never replaced, by
+   this step or by an install: the render prints the edit as a diff, says the entry belongs in
+   `knives/repos.toml`, and exits 3 with the copy and the record as they were, which opens
+   `KNIVES REGISTRY NOT WRITTEN` until the entry is committed there and the copy is removed. (On
+   2026-12-17 a `[repos.pulumi]` entry was pasted into the copy, and a render for an unrelated
+   registry change deleted it at 2026-12-19T12:28:41Z.) A record an older render wrote has no
+   copy line; where it names this source and this workspaces path, the copy that render wrote was
+   this render, so a hand edit is protected there too. A symlink at the copy's path is replaced
+   by a plain file. A directory there is never replaced: the render fails.
    A failed render is a condition and stops nothing: the tools step still runs. A `~/.dotfiles`
    with no `scripts/knives-registry-render` (a main older than the step) or no `knives/repos.toml`
    skips it, and an open condition clears. The render runs only for `~/.dotfiles` (rule A, above):
    another `--repo` (or `DOTFILES_DIR`) logs
    `registry: <repo> is not ~/.dotfiles; knives registry copy not written` and writes no copy.
-7. After a fast-forward or managed-lock recovery, and on later runs until it passes at HEAD:
+7. After a fast-forward, until tools pass at HEAD, and when the published team catalog changes:
    `scripts/omp-link-rules`, which links `omp/rules/*.md` into `~/.omp/agent/rules/`, only for
    `~/.dotfiles` (rule A, above), as `dotfiles-sync`'s tools step does: a link made from another
    checkout would point every session's rules at it. Another `--repo` logs
@@ -202,6 +199,11 @@ Follow restores the managed marketplace lock before it calls the sync.
      job.
    - It runs `plugin upgrade <plugin>@<current name>` for each of the four that is below its lock
      entry, with no second fetch.
+   - A manifest-only release requires the replacement plugin to be installed and active before
+     either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
+     downloads and their registrations. If it cannot confirm or restore a download, it keeps the
+     backup and reports its path. It does not undo installed package changes: if one upgrade
+     succeeded before another failed, the next run retries with that progress intact.
 
    `dotfiles-sync`'s tools step and `installers/omp.sh` run the same step through
    `dotfiles-follow --team-catalog` (above).
@@ -216,10 +218,9 @@ Follow restores the managed marketplace lock before it calls the sync.
    `shims/omp plugin upgrade <name>@<source>`. A plugin of the team catalog outside the four gets
    the upgrade alone, since the step fetched its catalog, and nothing when that fetch failed.
    Each below-entry plugin is attempted even if another fails. Each omp command has a 60 s cap
-   (120 s for a fetch of the team catalog), and the marketplace step has a 300 s budget. Follow's
-   run puts the tracked lock back in a `finally` on every run: `git checkout --`, with the saved
-   bytes as fallback if that fails. An interrupted run may leave it dirty: the next run restores
-   HEAD before fast-forwarding or retrying installation.
+   (120 s for a fetch of the team catalog), and the marketplace step has a 300 s budget. Follow
+   saves the working lock before plugin commands and restores those bytes after the commands.
+   It does not read the Git index to undo native client changes.
    omp installs a catalog plugin only at the version its catalog resolves now, so no machine can go
    back to an older entry. A plugin at or above its entry gets no upgrade or version failure. A
    plugin below its entry is upgraded after a fetch of its catalog, and is a version failure only
@@ -244,10 +245,9 @@ Follow restores the managed marketplace lock before it calls the sync.
 
 Git mode never stashes, resets, rebases, or abandons. jj mode leaves `@` as the working copy;
 dotfiles-sync rebases it and abandons commits whose changes main already has. dotfiles-follow
-never describes, commits, or pushes. Both modes restore only the follow-managed marketplace lock
-before dirty-file checks and after plugin commands. Other edits are discarded only when origin/main
-already holds their bytes, right before the fast-forward. Apart from managed-lock recovery, a
-refusal leaves HEAD, the index and every file as they were. Outside the checkout, and only from
+never describes, commits, or pushes. It keeps the marketplace lock's local edits and refuses
+rather than replacing an invalid or missing lock. Other working edits are discarded only when
+origin/main already holds their bytes. Outside the checkout, and only from
 `~/.dotfiles` (rule A), step 6 writes `~/.config/knives/repos.toml` and its record only when the
 copy is missing or not a plain file, or `knives/repos.toml`, the workspaces path or the render
 script changed since the last render, and step 7 links rules into `~/.omp/agent/rules/`, upgrades
@@ -279,11 +279,11 @@ modified here, it refuses with `MAIN CHANGES A KEPT FILE` and names the diff to 
 
 | Condition | Headline | Clears when |
 | --- | --- | --- |
-| a change git sees, other than a kept file or the follow-managed marketplace lock | `UNCOMMITTED CHANGES` | the other checkout paths are clean |
+| a change git sees other than a kept file, or an invalid, missing or conflicted marketplace lock | `UNCOMMITTED CHANGES` | the lock is valid and the other checkout paths are clean |
 | `dotfiles-sync`, except a failed `jj git fetch`, refuses a colocated jj working-copy move | `DOTFILES SYNC REFUSED` | the sync moves `~/.dotfiles` and git `HEAD` equals `origin/main` |
 | HEAD has commits origin/main lacks | `NOT A FAST-FORWARD` | origin/main contains HEAD |
 | the commits to take change a modified kept file | `MAIN CHANGES A KEPT FILE` | they no longer do |
-| managed-lock restoration or `git merge --ff-only` failed | `FAST-FORWARD FAILED` | the managed lock is clean and HEAD is origin/main |
+| `git merge --ff-only` failed | `FAST-FORWARD FAILED` | HEAD is origin/main |
 | the rule link, a marketplace upgrade or version check, or the team catalog step's list, fetch, uninstall, install or remove (each in `~/.dotfiles` only), mise, Bun or the pin lines failed | `TOOLS NOT INSTALLED` | all pass at the current HEAD, in a run that records in that state file (rule B) |
 | `scripts/knives-registry-render --if-changed` failed or ran past `--check-timeout`; the report holds its output and says whether the copy kept what it held | `KNIVES REGISTRY NOT WRITTEN` | a later `~/.dotfiles` run on main renders, or finds nothing to write |
 | `git fetch`, or `jj git fetch` in a colocated checkout, failed on 3 runs in a row (`--fetch-grace`) | `CANNOT FETCH origin/main` | a fetch passes |
@@ -323,7 +323,7 @@ run is left (`pgrep -af dotfiles-follow`). After that every run takes the same l
 `python3 -m unittest scripts.tests.test_dotfiles_follow scripts.tests.test_dotfiles_follow_marketplace scripts.tests.test_omp_marketplace_installer scripts.tests.test_dotfiles_follow_jj scripts.tests.test_dotfiles_install_lock scripts.tests.test_dotfiles_tools`:
 the follower cases build a throwaway origin and clone with the real provision and check scripts,
 and stand-in `mise`, `knives` and `bun`. Refusal cases assert that HEAD, the index and each file
-are unchanged, except for follow-managed lock recovery. Marketplace cases use the fake omp of
+are unchanged. Marketplace cases use the fake omp of
 `scripts/tests/fake_omp.py` (below) as `shims/omp`, set to rewrite the tracked lock on every call,
 so a clean lock after a run shows that follow put it back. They cover upgrades, a plugin above its
 entry (no omp command for it), one upgraded above its entry (a pass), one still below after its
@@ -342,7 +342,7 @@ strings. Number spelling, such as 1.10 against 1.1, can differ between jq and Py
 scope, so no shared row requires agreement on it. Its raw rows are written into the two files as
 JSON text, so the installer reads them as stored.
 The marketplace, team catalog and jj cases share one fake omp, `scripts/tests/fake_omp.py`. It
-models the Oh My Pi that `mise.toml` pins (18.18.6): `plugin marketplace list` prints that
+models Oh My Pi 18.18.6: `plugin marketplace list` prints that
 release's text; `plugin marketplace update` refuses an update across a change of the catalog's
 name; `plugin marketplace add` registers the catalog under its current name beside any other;
 `plugin install` refuses a plugin installed under another ID, and installs nothing while the lock
@@ -392,7 +392,10 @@ The registry cases (`KnivesRegistry`, and `JjKnivesRegistry` in the jj module) r
 `scripts/knives-registry-render` and work out the copy it must leave without running it
 (`RegistryCopy`, which `test_dotfiles_tools` and `test_knives_installer` use too). A pull that
 changes `knives/repos.toml` writes the copy in the run that fast-forwards, and the next run writes
-nothing. A hand-edited copy stays until the file changes. A copy rendered while the big disk's
+nothing. A hand-edited copy stays when another file changes, and when the registry changes the
+render refuses to replace it (exit 3, the edit shown as `+` lines in the run's message);
+`test_knives_registry_render` runs the script itself on that refusal, its control (an unedited
+copy is replaced), an older three-line record and the way out. A copy rendered while the big disk's
 directory was absent is rendered again once it is there, and the next run writes nothing; that
 case points `KNIVES_REGISTRY_NVME_ROOT`, which replaces `/mnt/nvme` in the render, at a scratch
 tree. A pull that changes only the render script (one comment line) renders again, writing the

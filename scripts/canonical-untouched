@@ -1,28 +1,4 @@
 #!/bin/bash
-# canonical-untouched <checkout>...: exit 0 when every file on disk in each checkout equals the commit
-# it is on and, in a jj checkout, that working-copy commit carries no change of its own; else list
-# each difference and exit 1. A jj-colocated checkout is compared against its working-copy commit
-# (@), a plain git checkout against HEAD.
-#
-# Why it exists: a lane's edit and write tools resolve a relative path against the session's
-# working directory, which for a coordinator's subagents is the canonical checkout (~/src/<repo>),
-# whatever the lane `cd`s to. Three lanes wrote into ~/src/legion that way on 2026-10-01 alone,
-# each under a brief that said "absolute paths only". This is the check that does not depend on
-# anyone remembering the rule: a lane runs it before it yields, the coordinator after.
-#
-# It writes nothing. `jj --ignore-working-copy` reads the working-copy commit without snapshotting
-# (a snapshot would record the stray edits into the canonical @), and `git --no-optional-locks`
-# skips the index refresh `git diff`/`ls-files` would otherwise write. A jj checkout must be
-# colocated (git and jj share the store); a checkout with no .jj is read with git alone.
-#
-# Disk against @ is not enough on its own. Sessions run `jj util snapshot` in a canonical checkout
-# every few minutes, and a snapshot records a stray write into @: from then on disk equals @, and
-# jj marks a new file intent-to-add in git's index, so `ls-files --others` no longer lists it.
-# Measured 2026-10-01 on ~/src/legion: four git-lfs hook stubs written at 15:01 were in @ by
-# 16:36, and every disk check in between passed. So a canonical @ that is not empty is reported too.
-#
-# A difference it reports is not necessarily yours: another session may be working there, and a
-# non-empty @ may be the owner's own work in progress. Restore only what you wrote, and say so.
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
@@ -41,15 +17,10 @@ for checkout in "$@"; do
   if [[ -d "$checkout/.jj" ]]; then
     at=$(jj --ignore-working-copy --repository "$checkout" log -r @ --no-graph -T commit_id)
   else
-    # No working-copy commit absorbs a stray write here: staged and unstaged changes both show
-    # against HEAD.
     at=$(git_in rev-parse HEAD)
   fi
-  # Tracked paths whose content on disk differs from the working-copy commit, or that are gone.
   changed=$(git_in diff --name-status "$at" --)
-  # New files nothing tracks and .gitignore does not exclude.
   untracked=$(git_in ls-files --others --exclude-standard)
-  # Changes a snapshot already recorded into the working-copy commit itself.
   absorbed=""
   if [[ -d "$checkout/.jj" && $(jj --ignore-working-copy --repository "$checkout" log -r @ --no-graph -T 'if(empty, "", "x")') == x ]]; then
     absorbed=$(cd "$checkout" && jj --ignore-working-copy diff -r @ --summary)

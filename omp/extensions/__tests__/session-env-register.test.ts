@@ -1,8 +1,3 @@
-// A host omp session names itself to the agent-secrets helper (dispatch://INFRA-3848), so that a
-// restart of the helper keeps the session's broker identity. Each test runs session_start in a
-// fresh process (session-env-driver.ts) with a fake `agent-secrets` first on PATH, which logs
-// each call's argv, and a listening Unix socket in place of the helper's. No test reaches this
-// machine's real helper: the child's PATH, HOME and socket are the test's own.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
@@ -20,7 +15,6 @@ let transcript = "";
 let otherTranscript = "";
 const servers: Server[] = [];
 
-/** A Unix socket listening at `file`, as the helper's would be. */
 async function listen(file: string): Promise<string> {
 	mkdirSync(path.dirname(file), { recursive: true });
 	const server = createServer();
@@ -32,24 +26,17 @@ async function listen(file: string): Promise<string> {
 }
 
 beforeEach(() => {
-	// A short prefix: a Unix socket path holds at most 107 bytes.
 	home = mkdtempSync(path.join(os.tmpdir(), "se-reg-"));
 	calls = path.join(home, "agent-secrets.calls");
 	fakeBin = path.join(home, "bin");
 	mkdirSync(fakeBin);
-	// One line per call. `identity` exits FAKE_IDENTITY_EXIT (0 by default: the caller is in a
-	// session the helper registered); session-env never asks it, so an `identity` line in the log
-	// is a failure. `register --session-id <id>` waits FAKE_REGISTER_DELAY seconds, then answers
-	// as the helper does for one process: it prints FAKE_REGISTER_ERR on stderr and exits 1 when
-	// that is set, for the id FAKE_REFUSE_ID or for every id; it refuses an id other than the one
-	// it took first; and it takes the first id it is not told to refuse.
 	writeFileSync(
 		path.join(fakeBin, "agent-secrets"),
 		[
 			"#!/bin/sh",
 			`printf '%s\\n' "$*" >> '${calls}'`,
 			'case "$1" in',
-			'identity) exit "${FAKE_IDENTITY_EXIT:-0}" ;;',
+			'identity) [ -z "$FAKE_IDENTITY_SOURCE" ] || printf \'%s\\n\' "$FAKE_IDENTITY_SOURCE"; exit "${FAKE_IDENTITY_EXIT:-0}" ;;',
 			"register)",
 			'	sleep "${FAKE_REGISTER_DELAY:-0}"',
 			'	if [ -n "$FAKE_REGISTER_ERR" ] && [ "${FAKE_REFUSE_ID:-$3}" = "$3" ]; then printf \'%s\\n\' "$FAKE_REGISTER_ERR" >&2; exit 1; fi',
@@ -59,6 +46,12 @@ beforeEach(() => {
 			"		exit 1",
 			"	fi",
 			`	printf '%s\\n' "$3" > '${home}/named'`,
+			"	;;",
+			`self) cat '${home}/self.json' 2>/dev/null || echo '{}' ;;`,
+			`status) cat '${home}/status.json' 2>/dev/null || echo null ;;`,
+			"revoke|cancel)",
+			`	printf '%s @ %s\\n' "$*" "$OMP_SESSION_ID" >> '${calls}'`,
+			'	if [ -n "$FAKE_END_ERR" ] && [ "${FAKE_END_ONLY:-$1}" = "$1" ]; then printf \'%s\\n\' "$FAKE_END_ERR" >&2; exit 1; fi',
 			"	;;",
 			"esac",
 			"",
@@ -85,10 +78,6 @@ afterEach(async () => {
 });
 
 type Started = { id: string | null; stderr: string };
-/**
- * `starts` session_start events, then, `pauseMs` later, a session_switch to each of `switches`,
- * in one fresh process; resolves once that process has exited.
- */
 async function start(
 	ctx: { kind: "main" | "sub"; file: string; starts?: number; pauseMs?: number; switches?: string[] },
 	extraEnv: Record<string, string>,
@@ -104,6 +93,7 @@ async function start(
 		"GOOGLE_APPLICATION_CREDENTIALS",
 		"AGENT_SECRETS_HELPER_SOCK",
 		"AGENTBOX_BOX",
+		"DOTFILES_AGENT_SECRETS_POD_DIR",
 	]) {
 		delete env[key];
 	}
@@ -120,7 +110,6 @@ async function start(
 	return { id: exported.id, stderr: [exported.said, err].join("\n") };
 }
 
-/** The argv of each `agent-secrets` call, in order. */
 function logged(): string[] {
 	return existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean) : [];
 }
@@ -139,10 +128,17 @@ describe("a host omp session names itself to the secrets helper", () => {
 		expect(logged()).toEqual([`register --session-id ${ROOT}`]);
 	});
 
+	test("takesANameOfItsOwnInAPod", async () => {
+		const sock = await listen(path.join(home, "h.sock"));
+		const started = await start(
+			{ kind: "main", file: transcript, starts: 2 },
+			{ AGENT_SECRETS_HELPER_SOCK: sock, DOTFILES_AGENT_SECRETS_POD_DIR: path.join(home, "work", ".agent-secrets") },
+		);
+		expect(logged()).toEqual([`register --session-id ${ROOT}-helper`]);
+		expect(started.id).toBe(ROOT);
+	});
+
 	test("namesASessionTheLauncherDidNotRegister", async () => {
-		// identity exits 1: no launcher registered this omp (one resumed without the shims), so it
-		// has no broker identity yet. Since cybermonklabs/legion#4151 the register attaches the omp
-		// above it, this process, so the session still names itself.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start({ kind: "main", file: transcript }, { AGENT_SECRETS_HELPER_SOCK: sock, FAKE_IDENTITY_EXIT: "1" });
 		expect(logged()).toEqual([`register --session-id ${ROOT}`]);
@@ -150,19 +146,16 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test.each([
-		// The fake answers in milliseconds, so a second is long after it has.
 		["after the register returned", { pauseMs: 1000 }, "0"],
 		["while the register runs", {}, "1"],
 	] as const)("keepsTheIdItNamedAcrossASessionSwitch: %s", async (_name, pause, delay) => {
-		// The helper refuses a process it has named any other id, so a second register only
-		// writes a refusal; the process keeps the broker identity it has, under ROOT.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start(
 			{ kind: "main", file: transcript, ...pause, switches: [otherTranscript] },
 			{ AGENT_SECRETS_HELPER_SOCK: sock, FAKE_REGISTER_DELAY: delay },
 		);
 		expect(started.id).toBe(OTHER);
-		expect(logged()).toEqual([`register --session-id ${ROOT}`]);
+		expect(logged().filter(line => line.startsWith("register"))).toEqual([`register --session-id ${ROOT}`]);
 		expect(started.stderr.split("\n").filter(line => line.includes("session-env:"))).toEqual([]);
 	});
 
@@ -174,7 +167,7 @@ describe("a host omp session names itself to the secrets helper", () => {
 			{ AGENT_SECRETS_HELPER_SOCK: sock, FAKE_REGISTER_ERR: refusal, FAKE_REFUSE_ID: ROOT },
 		);
 		expect(started.id).toBe(OTHER);
-		expect(logged()).toEqual([`register --session-id ${ROOT}`, `register --session-id ${OTHER}`]);
+		expect(logged().filter(line => line.startsWith("register"))).toEqual([`register --session-id ${ROOT}`, `register --session-id ${OTHER}`]);
 		const lines = started.stderr.split("\n").filter(line => line.includes("session-env:"));
 		expect(lines).toHaveLength(1);
 		expect(lines[0]).toContain(`agent-secrets register --session-id ${ROOT} failed`);
@@ -198,17 +191,30 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test("namesOnlyTheSessionItsOwnTranscriptIs", async () => {
-		// A subagent transcript resumed on its own commits as the session it belongs to, but it
-		// runs in a process of its own: naming it would take that session's broker identity, and
-		// its grants, from another process.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start({ kind: "main", file: path.join(path.dirname(transcript), OWNER, "Probe.jsonl") }, { AGENT_SECRETS_HELPER_SOCK: sock });
 		expect(started.id).toBe(ROOT);
 		expect(logged()).toEqual([]);
 	});
 
+	test("saysAChildSessionSignsAsTheSessionItRunsInside", async () => {
+		const sock = await listen(path.join(home, "h.sock"));
+		const parent = "01a299ea-608a-7f05-bda7-7378ec1cd891-helper";
+		const started = await start(
+			{ kind: "main", file: transcript },
+			{
+				AGENT_SECRETS_HELPER_SOCK: sock,
+				FAKE_REGISTER_ERR: `agent-secrets register: BAD_REQUEST: this process is in session ${parent}, which cannot become session ${ROOT}`,
+			},
+		);
+		expect(started.id).toBe(ROOT);
+		const lines = started.stderr.split("\n").filter(line => line.includes("session-env:"));
+		expect(lines).toEqual([
+			`session-env: this omp runs inside the process tree of session ${parent}, so its agent-secrets calls sign as that session; it takes no broker identity of its own`,
+		]);
+	});
+
 	test.each([
-		["a session of another name", `agent-secrets register: BAD_REQUEST: this process is in session 01a1a3b9-f15e-7307-af39-d0e9f1e3a3b4, which cannot become session ${ROOT}`],
 		[
 			"no omp above the call",
 			"agent-secrets register: NOT_A_SESSION: pid 4242 is in no registered session and no session launcher (omp) is an ancestor of it, so a session registered for it would end with this command; relaunch the session under agent-secrets register --exec -- omp …",
@@ -225,5 +231,74 @@ describe("a host omp session names itself to the secrets helper", () => {
 		expect(lines[0]).toContain(`agent-secrets register --session-id ${ROOT}`);
 		expect(lines[0]).toContain(`~/.dotfiles/shims/omp --resume ${ROOT}`);
 		expect(lines[0]).toContain(refusal);
+	});
+});
+
+describe("a switch ends the broker grants of the session it left", () => {
+	const brokerHolds = (...sessions: string[]) =>
+		writeFileSync(
+			path.join(home, "self.json"),
+			JSON.stringify({
+				grants: sessions.map(session => ({ grant_id: `g-${session}`, session_id: session })),
+				pending_requests: sessions.map(session => ({ request_id: `p-${session}`, session_id: session })),
+			}),
+		);
+	const ended = () => logged().filter(line => line.includes(" @ ")).sort();
+
+	test("underASignInEachSwitchEndsOnlyTheLeftSessionsItemsAsThatSession", async () => {
+		const sock = await listen(path.join(home, "h.sock"));
+		brokerHolds(ROOT, OTHER);
+		const started = await start(
+			{ kind: "main", file: transcript, switches: [otherTranscript, transcript] },
+			{ AGENT_SECRETS_HELPER_SOCK: sock, FAKE_IDENTITY_SOURCE: "sign-in: person@example.com" },
+		);
+		const each = (session: string) => [`cancel p-${session} @ ${session}`, `revoke g-${session} @ ${session}`];
+		expect(ended()).toEqual([...each(OTHER), ...each(ROOT)].sort());
+		expect(started.stderr).toContain(`session-env: ended 1 broker grant(s) and cancelled 1 pending request(s) of session ${ROOT}`);
+	});
+
+	test("underAHelperEndsEveryItemOfTheNameItRegistered", async () => {
+		const sock = await listen(path.join(home, "h.sock"));
+		brokerHolds(`${ROOT}-helper`, "another-process");
+		await start(
+			{ kind: "main", file: transcript, switches: [otherTranscript] },
+			{ AGENT_SECRETS_HELPER_SOCK: sock, DOTFILES_AGENT_SECRETS_POD_DIR: path.join(home, "work", ".agent-secrets"), FAKE_IDENTITY_SOURCE: "helper: h.sock" },
+		);
+		expect(ended()).toEqual([`cancel p-${ROOT}-helper @ ${ROOT}-helper`, `revoke g-${ROOT}-helper @ ${ROOT}-helper`]);
+	});
+
+	test("aSessionStartedOnACustomTranscriptEndsTheItemsItsHelperSigned", async () => {
+		const sock = await listen(path.join(home, "h.sock"));
+		brokerHolds("handmade", "another-process");
+		await start({ kind: "main", file: path.join(home, "notes", "handmade.jsonl"), switches: [otherTranscript] }, { AGENT_SECRETS_HELPER_SOCK: sock, FAKE_IDENTITY_SOURCE: "helper: h.sock" });
+		expect(ended()).toEqual(["cancel p-handmade @ handmade", "revoke g-handmade @ handmade"]);
+	});
+
+	test("anOmpInsideAnotherSessionsTreeEndsNothing", async () => {
+		const sock = await listen(path.join(home, "h.sock"));
+		brokerHolds(ROOT);
+		await start(
+			{ kind: "main", file: transcript, switches: [otherTranscript] },
+			{
+				AGENT_SECRETS_HELPER_SOCK: sock,
+				FAKE_IDENTITY_SOURCE: "sign-in: person@example.com",
+				FAKE_REGISTER_ERR: `agent-secrets register: BAD_REQUEST: this process is in session ${ROOT}, which cannot become session ${ROOT}`,
+			},
+		);
+		expect(ended()).toEqual([]);
+	});
+
+	test("saysWhatToRunWhenTheBrokerRefuses", async () => {
+		brokerHolds(ROOT);
+		const started = await start({ kind: "main", file: transcript, switches: [otherTranscript] }, { FAKE_END_ERR: "agent-secrets: broker unreachable" });
+		expect(started.stderr).toContain(`could not end grant g-${ROOT} of session ${ROOT} (agent-secrets: broker unreachable); from your own shell, run \`agent-secrets grant list\``);
+		expect(started.stderr).not.toContain("session-env: ended");
+	});
+
+	test("endsTheGrantARequestBecameBeforeItsCancel", async () => {
+		brokerHolds(ROOT);
+		writeFileSync(path.join(home, "status.json"), JSON.stringify({ grant_id: "g-approved" }));
+		await start({ kind: "main", file: transcript, switches: [otherTranscript] }, { FAKE_END_ERR: "agent-secrets cancel: CONFLICT: not pending", FAKE_END_ONLY: "cancel" });
+		expect(ended()).toEqual([`cancel p-${ROOT} @ ${ROOT}`, `revoke g-${ROOT} @ ${ROOT}`, `revoke g-approved @ ${ROOT}`]);
 	});
 });

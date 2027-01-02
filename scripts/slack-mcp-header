@@ -1,0 +1,49 @@
+#!/bin/sh
+set +x
+set -u
+if [ -z "${OMP_SESSION_ID:-}" ]; then
+    [ "${1:-}" != --request ] || exit 0
+    exit 75
+fi
+case "$OMP_SESSION_ID" in
+    *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]*) exit 1 ;;
+esac
+# shellcheck source=/dev/null
+. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
+reason="the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
+state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)-$OMP_SESSION_ID"
+umask 077
+{ mkdir -p "$state" && [ ! -L "$state" ] && chmod 0700 "$state"; } || exit 1
+exec 9>>"$state/lock" || exit 1
+flock -w 10 9 || exit 1
+[ ! -e "$state/denied" ] || exit 77
+[ -z "$(find "$state/unknown" -mmin -60 2>/dev/null)" ] || exit 1
+if [ -s "$state/request" ]; then
+    request_id=$(cat "$state/request") || exit 1
+    [ -n "$request_id" ] || exit 1
+    answer=$(agent-secrets status "$request_id" --json 2>/dev/null) || exit 1
+    request_state=$(printf '%s' "$answer" | jq -er '.state | strings' 2>/dev/null) || exit 1
+    case "$request_state" in
+        denied) : >"$state/denied"; exit 77 ;;
+        pending) exit 75 ;;
+        expired|cancelled) rm -f -- "$state/request" || exit 1 ;;
+        granted) ;;
+        *) exit 1 ;;
+    esac
+fi
+err="$state/request.err.$$"
+answer=$(agent-secrets request SAMI_SLACK_MCP --reason "$reason" --json 2>"$err")
+rc=$?
+if grep -q '(UNKNOWN_SECRET)' "$err"; then
+    : >"$state/unknown"
+elif [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || [ "$rc" -eq 77 ]; then
+    rm -f -- "$state/unknown"
+fi
+rm -f -- "$err"
+id=$(printf '%s' "$answer" | jq -r '.request_id // empty' 2>/dev/null)
+[ -z "$id" ] || printf '%s\n' "$id" >"$state/request"
+[ "$rc" -ne 77 ] || { : >"$state/denied"; exit 77; }
+[ "$rc" -eq 0 ] || exit "$rc"
+[ "${1:-}" != --request ] || exit 0
+# shellcheck disable=SC2016
+exec agent-secrets SAMI_SLACK_MCP --reason "$reason" --wait 0s -- sh -c 'printf "Bearer %s" "$SAMI_SLACK_MCP"' 9>&-

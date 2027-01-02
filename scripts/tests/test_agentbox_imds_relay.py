@@ -52,7 +52,7 @@ class ImdsRelay(unittest.TestCase):
             on_vm.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
             on_vm.chmod(0o755)
             (checkout / "agent-secrets").mkdir()
-            for name in ("broker-url.sh", "broker.env"):
+            for name in ("broker-url.sh", "broker.env", "machine-route.sh"):
                 shutil.copyfile(DOTFILES / "agent-secrets" / name, checkout / "agent-secrets" / name)
         self.bin = self.root / "bin"
         self.bin.mkdir()

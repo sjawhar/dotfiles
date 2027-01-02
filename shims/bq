@@ -1,53 +1,38 @@
 #!/bin/bash
-# bq wrapper: put BigQuery's CLI on PATH, with the same file-logging protection the gcloud shim
-# gives gcloud. The Cloud SDK installs bq beside gcloud in its own bin directory, and that
-# directory is on nobody's PATH here, so every caller hard-coded the SDK's full path instead
-# (agent-infra's spend loaders, 2026-10-29). A command is called by name; a path is for data.
-#
-# Resolution: the first bq past this shim's own PATH entry (below), else the SDK's documented
-# install location under the home gcloud itself uses, then under the uid's passwd home, which a
-# moved HOME (a test's temporary one) does not move (shims/tests/test_shim_moved_home.py). It never
-# execs itself.
-#
-# bq shares gcloud's config directory and its per-call log files, which gcloud never prunes
-# (8,356 files in one day on sami-rocqperf, dispatch://INFRA-6), so file logging is off unless
-# the caller set it either way.
 set -u
 
-self="$(readlink -f "${BASH_SOURCE[0]}")"
-self_dir="$(dirname "$self")"
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+run_from="$(command -p dirname -- "${BASH_SOURCE[0]}")"
 
-# The first bq past this shim's own PATH entry, so a pass-through wrapper above the shim is never
-# found again (from the top, a stand-in bq first on PATH looped with this shim: agent-infra #849's
-# test-copy.sh, 2026-10-29); from the top, skipping this file, when the shim was run by path from
-# outside PATH. This is shims/ssh-keygen's lookup.
 real=""
-past_self=false
-IFS=: read -ra path_dirs <<< "${PATH:-}"
-for pass in after-self from-top; do
-	for d in "${path_dirs[@]}"; do
-		[[ -n "$d" ]] || continue
-		if [[ "$(readlink -f "$d" 2>/dev/null)" == "$self_dir" ]]; then
-			past_self=true
-			continue
-		fi
-		[[ "$pass" == from-top ]] || $past_self || continue
-		if [[ -x "$d/bq" && ! -d "$d/bq" && "$(readlink -f "$d/bq")" != "$self" ]]; then
-			real="$d/bq"
-			break 2
-		fi
-	done
-	$past_self && break
+own=-1
+IFS=: read -ra path_dirs <<< "${PATH:-}:"
+for i in "${!path_dirs[@]}"; do
+	d="${path_dirs[i]:-.}"
+	if [[ "$d" -ef "$run_from" ]]; then
+		own=$i
+		break
+	fi
+	if [[ "$own" -lt 0 && "$d/bq" -ef "$self" ]]; then
+		own=$i
+	fi
+done
+for i in "${!path_dirs[@]}"; do
+	d="${path_dirs[i]}"
+	[[ -n "$d" && "$i" -gt "$own" ]] || continue
+	if [[ -x "$d/bq" && ! -d "$d/bq" && ! "$d/bq" -ef "$self" ]]; then
+		real="$d/bq"
+		break
+	fi
 done
 
 if [[ -z "$real" ]]; then
 	tried=()
-	# With HOME unset, ~ is the uid's home in the passwd database.
 	for home in "${HOME:-}" "$(unset HOME; printf '%s' ~)"; do
 		[[ "$home" == /?* ]] || continue
 		candidate="${home}/.gcloud/google-cloud-sdk/bin/bq"
 		tried+=("$candidate")
-		if [[ -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]]; then
+		if [[ -x "$candidate" && "$(command -p readlink -f -- "$candidate")" != "$self" ]]; then
 			real="$candidate"
 			break
 		fi
@@ -60,4 +45,49 @@ if [[ -z "$real" ]]; then
 fi
 
 export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-1}"
-exec "$real" "$@"
+
+session_key='^[[:space:]]*session[[:space:]]*(:|$)'
+
+# A query after a lone `--` (`bq -- query ...`) gets no label.
+args=("$@")
+session="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
+query=-1
+labelled=""
+if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		arg="${args[i]}"
+		if [[ "$arg" != -* ]]; then
+			[[ "$query" -lt 0 ]] || continue
+			[[ "$arg" == query ]] || break
+			query=$i
+			continue
+		fi
+		[[ "$arg" != -- ]] || break
+		flag="${arg#-}"
+		flag="${flag#-}"
+		value="${flag#*=}"
+		if [[ "$flag" == *=* ]]; then
+			flag="${flag%%=*}"
+		else
+			case "$flag" in
+				alpha|api|api_version|apilog|application_default_credential_file|bigquery_discovery_api_key|\
+				bigqueryrc|ca_certificates_file|credential_file|dataset_id|discovery_file|flagfile|format|\
+				httplib2_debuglevel|job_id|job_property|label|location|log_dir|logger_levels|max_rows_per_request|\
+				oauth_access_token|profile_file|project_id|proxy_address|proxy_password|proxy_port|proxy_username|\
+				quota_project_id|request_reason|service_account|service_account_credential_file|\
+				service_account_private_key_file|service_account_private_key_password|stderrthreshold|trace|undefok|\
+				universe_domain|v|verbosity)
+					i=$((i + 1))
+					value="${args[i]:-}" ;;
+				*) continue ;;
+			esac
+		fi
+		case "$flag" in
+			label) [[ ! "$value" =~ $session_key ]] || labelled=1 ;;
+		esac
+	done
+fi
+if [[ "$query" -ge 0 && -z "$labelled" ]]; then
+	args=("${args[@]:0:query+1}" "--label=session:$session" "${args[@]:query+1}")
+fi
+exec "$real" ${args[@]+"${args[@]}"}

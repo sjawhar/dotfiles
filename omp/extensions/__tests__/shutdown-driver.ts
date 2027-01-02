@@ -1,7 +1,3 @@
-// Stands in for omp as a pane's own command: loads the extension with an exec that spawns each call
-// in this process's group, as omp's pi.exec does, runs the session_shutdown handler, says so on
-// stdout, and waits for the hangup that closes the pane. TMUX, TMUX_PANE, TMUX_ATTENTION_SCRIPT and
-// OMP_ATTENTION_DIR come from the test.
 import { spawn } from "node:child_process";
 import extension from "../attention-queue";
 

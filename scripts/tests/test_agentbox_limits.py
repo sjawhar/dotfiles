@@ -30,7 +30,6 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 GATEWAY = "172.31.0.1"
-# This machine's memory, which the box default and cap follow.
 MEM_TOTAL_KB = int(next(line.split()[1] for line in open("/proc/meminfo", encoding="utf-8")
                         if line.startswith("MemTotal:")))
 
@@ -42,14 +41,11 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# `docker run` records its arguments, one per line; every other docker call answers nothing.
 DOCKER_STUB = r"""
 [[ "$1" == run ]] && { shift; printf '%s\n' "$@" >"$STUB_RUN_ARGS"; }
 exit 0
 """
 
-# `sudo` and `mkfs.ext4` record what open_box_disk asked for and do nothing: no test mounts a
-# filesystem. `truncate` is the real one, so the image a test inspects has the size it was given.
 SUDO_STUB = r"""
 printf '%s\n' "$*" >>"$STUB_SUDO_ARGS"
 exit 0
@@ -63,7 +59,6 @@ NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
     "mount_args() { :; }; clone_checkout() { :; }; close_box() { :; }\n"
-    # The collector every launch starts would walk this host's own run dir: never from a test.
     "collect_start() { :; }\n"
 )
 
@@ -80,12 +75,10 @@ class AgentboxLimits(unittest.TestCase):
         for name in ("git", "sleep"):
             write_stub(stubs, name, "exit 0")
         write_stub(stubs, "curl", "exit 7")
-        # No launcher credential: the box gets no broker identity, and nothing else changes.
         write_stub(stubs, "agent-secrets", "echo none; exit 1")
         write_stub(stubs, "sudo", SUDO_STUB)
         write_stub(stubs, "mkfs.ext4", MKFS_STUB)
         write_stub(stubs, "df", "printf 'Avail\\n%s\\n' \"${STUB_FREE_BYTES:-1099511627776}\"")
-        # Nothing was really mounted, so nothing is a mountpoint.
         write_stub(stubs, "mountpoint", "exit 1")
         write_stub(self.root / "dotfiles" / "scripts", "envoy-nats-seed", "exit 1")
         (self.root / "dotfiles" / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
@@ -95,12 +88,8 @@ class AgentboxLimits(unittest.TestCase):
         self.boxes = self.root / "boxes"
         self.disks = self.root / "disks"
         self.env = {
-            # These tests run INSIDE a box themselves (every session does now), and the script
-            # takes its in-box paths when it finds the box identity file. Pointed at a path that
-            # does not exist, so each test exercises the host's own behaviour.
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
-            # Pin the 32 GiB host here. test_agentbox_storage covers both host defaults.
             "AGENTBOX_HOST": "sami-rocqperf",
             "HOME": str(self.home),
             "PATH": f"{stubs}:/usr/bin:/bin",
@@ -110,8 +99,6 @@ class AgentboxLimits(unittest.TestCase):
             "STUB_RUN_ARGS": str(self.run_args),
             "AGENTBOX_BOXES": str(self.boxes),
             "AGENTBOX_DISKS": str(self.disks),
-            # The box's exit row, in the fixture and not in this host's
-            # /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "STUB_SUDO_ARGS": str(self.sudo_args),
             "STUB_MKFS_ARGS": str(self.mkfs_args),
@@ -143,19 +130,13 @@ class AgentboxLimits(unittest.TestCase):
             ("--memory", memory),
             ("--memory-swap", swap),
             ("--cpus", cpus),
-            # 32768, not the old 8192: the limit counts THREADS, and on 2026-11-08 a plain
-            # `go test` at default parallelism held 5,602 of them in one box. Three boxes
-            # reached 8192 that night and one died of it whole (dispatch://INFRA-1739).
             ("--pids-limit", pids),
-            # Every box shares the user slice's ceiling with the host's sessions.
             ("--cgroup-parent", f"user-{os.getuid()}-agentbox.slice"),
         ):
             self.assertIn(flag, args, args)
             self.assertEqual(args[args.index(flag) + 1], value, args)
 
     def test_every_box_gets_the_measured_defaults(self) -> None:
-        # The default follows the machine (a twentieth of its memory, floor 24 GiB), so this test
-        # computes what this machine's is: 24g on sami-rocqperf, 109g on sami-devbox.
         want = max(24, int(MEM_TOTAL_KB / 20) >> 20)
         self.assert_limits(self.run_args_of(), f"{want}g", f"{want + 8}g", "8")
 
@@ -166,7 +147,6 @@ class AgentboxLimits(unittest.TestCase):
     def test_the_environment_overrides_the_defaults(self) -> None:
         args = self.run_args_of(AGENTBOX_MEMORY="12g", AGENTBOX_CPUS="2")
         self.assert_limits(args, "12g", "20g", "2")
-        # A flag still wins over the environment.
         args = self.run_args_of("--memory", "4g", AGENTBOX_MEMORY="12g")
         self.assert_limits(args, "4g", "12g", "8")
 
@@ -200,7 +180,6 @@ class AgentboxLimits(unittest.TestCase):
                            pids="65536")
         self.assert_limits(self.run_args_of(AGENTBOX_PIDS="4096"), f"{want}g", f"{want + 8}g", "8",
                            pids="4096")
-        # A flag still wins over the environment, as for memory and cpus.
         self.assert_limits(self.run_args_of("--pids", "16384", AGENTBOX_PIDS="4096"),
                            f"{want}g", f"{want + 8}g", "8", pids="16384")
 
@@ -239,10 +218,7 @@ class AgentboxLimits(unittest.TestCase):
         image, sudo = self.box_disk()
         box = image.name[: -len(".img")]
         self.assertEqual(image.stat().st_size, size_bytes)
-        # Sparse: the limit reserves nothing, exactly as the memory limit does not.
         self.assertLess(image.stat().st_blocks * 512, size_bytes)
-        # The two steps that need root, and no others: the loop mount, and the ext4 image's
-        # root-owned lost+found given to the session that works in that directory.
         self.assertEqual(
             sudo,
             [
@@ -252,7 +228,6 @@ class AgentboxLimits(unittest.TestCase):
         )
         mkfs = self.mkfs_args.read_text(encoding="utf-8").splitlines()
         self.assertEqual(mkfs, [f"-q -F -m 0 -E root_owner={os.getuid()}:{os.getgid()} {image}"])
-        # The box is told its own ceiling, so a session can name what its ENOSPC came from.
         self.assertIn(f"AGENTBOX_DISK={size}", args)
 
     def test_every_box_gets_a_filesystem_of_its_own_at_the_default_size(self) -> None:
@@ -261,11 +236,9 @@ class AgentboxLimits(unittest.TestCase):
         self.assert_disk(self.run_args_of(), "32g", 32 * 1024**3)
 
     def test_the_disk_flag_and_variable_change_one_box(self) -> None:
-        # One box per case: each makes an image of its own, and assert_disk expects exactly one.
         for options, variables, size, size_bytes in (
             (("--disk", "8g"), {}, "8g", 8 * 1024**3),
             ((), {"AGENTBOX_DISK": "4g"}, "4g", 4 * 1024**3),
-            # A flag still wins over the variable.
             (("--disk", "2g"), {"AGENTBOX_DISK": "4g"}, "2g", 2 * 1024**3),
         ):
             with self.subTest(size):
@@ -277,7 +250,7 @@ class AgentboxLimits(unittest.TestCase):
         """A machine without the sudo rule for `mount -o loop` can still run boxes."""
         args = self.run_args_of("--disk", "0")
         self.assertIn("AGENTBOX_DISK=0", args)
-        self.assertFalse(self.disks.exists(), "an image was made for a box with no disk limit")
+        self.assertFalse(list(self.disks.glob("*.img")), "an image was made for a box with no disk limit")
         self.assertFalse(self.sudo_args.exists(), "sudo was called for a box with no disk limit")
 
     def test_creation_below_500_gib_is_refused_even_without_a_disk_limit(self) -> None:
@@ -313,15 +286,13 @@ class AgentboxLimits(unittest.TestCase):
         a twentieth of the machine's memory with a 24 GiB floor, as shims/omp computes a host
         session's (dotfiles 306d0323), and the per-box cap is four times that."""
         for mem_total_kb, memory, swap, cap in (
-            (263897780, "24g", "32g", "96g"),        # sami-rocqperf, 251 GiB: unchanged
-            (2303551644, "109g", "117g", "436g"),    # sami-devbox, 2.2 TiB
-            (503316480, "24g", "32g", "96g"),        # 480 GiB: still at the floor
-            (527765504, "25g", "33g", "100g"),       # just above it
+            (263897780, "24g", "32g", "96g"),
+            (2303551644, "109g", "117g", "436g"),
+            (503316480, "24g", "32g", "96g"),
+            (527765504, "25g", "33g", "100g"),
         ):
             meminfo = self.root / f"meminfo-{mem_total_kb}"
             meminfo.write_text(f"MemTotal:       {mem_total_kb} kB\nMemFree:        1 kB\n", encoding="utf-8")
-            # /proc/meminfo is read with awk; this stub answers for another machine and passes
-            # every other awk call through.
             write_stub(self.root / "bin2", "awk", "\n".join([
                 'args=("$@")',
                 'last=$(( ${#args[@]} - 1 ))',

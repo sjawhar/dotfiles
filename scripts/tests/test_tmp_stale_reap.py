@@ -24,9 +24,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "tmp-stale-reap"
-BUDGET = 15  # the deadline a test pass gets, in seconds
-SLACK = 12  # what a loaded box may add: the cut step's 2 s, the cursor write, process starts
-STALL = 60  # how long a stalled step takes when nothing stops it
+BUDGET = 15
+SLACK = 12
+STALL = 60
 
 STALLING = """#!/bin/sh
 # A {tool} that stalls on the path in {var}, as one on a stalled disk does.
@@ -158,8 +158,6 @@ class BoundedPassTest(unittest.TestCase):
         self.assertTrue((self.root / "z-stale").exists())
         self.assertEqual(self.cursor(), str(self.root / "m-slow"))
 
-        # The holder has gone and the disk answers again: the next pass starts at the cursor,
-        # goes on to the end, and wraps round to the entry before it.
         holder.unlink()
         status, out, _ = self.reap()
         self.assertEqual(status, 0, out)
@@ -173,6 +171,8 @@ class BoundedPassTest(unittest.TestCase):
     def test_a_stalled_removal_leaves_its_rest_for_the_next_pass_and_resumes_after_it(self):
         self.entries("a-held", "b-stale", "m-slow", "z-stale")
         holder = self.hold("a-held")
+        completed = self.root / "b-stale"
+        reclaimed = completed.stat().st_size + (completed / "data").stat().st_size
 
         status, out, elapsed = self.reap(REAP_TEST_STALL_RM=str(self.root / "m-slow"))
         self.assertIn(self.stop_line(1, 3, self.root / "z-stale"), out)
@@ -187,6 +187,8 @@ class BoundedPassTest(unittest.TestCase):
         )
         self.assertFalse((self.root / "m-slow").exists())
         self.assertEqual(self.cursor(), str(self.root / "z-stale"))
+        self.assertFalse(completed.exists())
+        self.assertIn(f"tmp-stale-reap: reclaimed-bytes: {reclaimed}", out.splitlines(), out)
 
         holder.unlink()
         status, out, _ = self.reap()
@@ -195,6 +197,32 @@ class BoundedPassTest(unittest.TestCase):
             self.removed(out), [str(self.root / name) for name in (remains[0], "z-stale", "a-held")]
         )
         self.assertEqual(sorted(os.listdir(self.root)), [])
+
+    def test_reclaimed_bytes_include_a_remainder_removed_on_the_next_pass(self):
+        name = ".tmp-stale-reap-removing.123.456"
+        self.entries(name, settle=0)
+        remainder = self.root / name
+        reclaimed = remainder.stat().st_size + (remainder / "data").stat().st_size
+
+        status, out, _ = self.reap()
+        self.assertEqual(status, 0, out)
+        self.assertFalse(remainder.exists())
+        self.assertIn(f"tmp-stale-reap: reclaimed-bytes: {reclaimed}", out.splitlines(), out)
+
+    def test_a_failed_size_walk_does_not_prevent_removing_a_remainder(self):
+        name = ".tmp-stale-reap-removing.123.456"
+        self.entries(name, settle=0)
+        remainder = self.root / name
+        self.shim(
+            self.shims,
+            "find",
+            f'#!/bin/sh\n[ "$1" != "$UNREADABLE_REMAINDER" ] || exit 1\nexec {shutil.which("find")} "$@"\n',
+        )
+
+        status, out, _ = self.reap(UNREADABLE_REMAINDER=str(remainder))
+        self.assertEqual(status, 0, out)
+        self.assertFalse(remainder.exists())
+        self.assertIn("tmp-stale-reap: reclaimed-bytes: 0", out.splitlines(), out)
 
     def test_a_child_no_signal_ends_does_not_hold_the_pass_past_its_deadline(self):
         self.entries("a-held", "b-stale", "m-slow", "z-stale")
@@ -283,7 +311,7 @@ class BoundedPassTest(unittest.TestCase):
         for pid in pids:
             (proc / str(pid) / "fd").mkdir(parents=True)
             for link in ("cwd", "exe", "root"):
-                (proc / str(pid) / link).symlink_to("/dev/null")  # a file, which cleanup's chmod walk skips
+                (proc / str(pid) / link).symlink_to("/dev/null")
         (proc / "17999" / "fd" / "3").symlink_to(self.root / "held" / "data")
         one_list = sum(len(f"{proc}/{pid}/{kind}") + 1 + 8 for pid in pids for kind in ("fd", "cwd", "exe", "root"))
         self.assertGreater(one_list, os.sysconf("SC_ARG_MAX"))
@@ -302,8 +330,6 @@ class BoundedPassTest(unittest.TestCase):
         (self.root / "mounted" / "mnt").mkdir(parents=True)
         self.entries("stale")
         mounted = self.root / "mounted" / "mnt" / "data"
-        # The mounted root and its file are older than the 1.8 s window by the time the pass looks
-        # (touch cannot set a ctime, so the script waits), so no age rule keeps it instead.
         script = ('mount -t tmpfs none "$1" && echo precious > "$2" && touch -d "1 hour ago" "$2" "$1" && sleep 3 '
                   '|| exit 9\n"$3" --apply; rc=$?\nif [ -f "$2" ]; then echo "MOUNTED FILE SURVIVED"; fi\nexit $rc\n')
         done = subprocess.run(

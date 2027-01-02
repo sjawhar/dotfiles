@@ -33,7 +33,7 @@ def _search(query: str, repo_env: str) -> tuple[int, list[dict]]:
             )
             if run.returncode == 0:
                 break
-            time.sleep(20)  # a secondary rate limit clears in minutes
+            time.sleep(20)
         else:
             raise SystemExit(f"search failed, coverage incomplete: {query}\n{run.stderr[-400:]}")
         data = json.loads(run.stdout)
@@ -82,7 +82,7 @@ def main() -> None:
     for scope, repo_env in scopes:
         for day in days:
             total, items = _search(f"{scope} is:pr is:merged merged:{day}", repo_env)
-            if total > 1000:  # search returns at most 1,000 results: split the day and check each half
+            if total > 1000:
                 items = []
                 for lo, hi in (("T00:00:00Z", "T11:59:59Z"), ("T12:00:00Z", "T23:59:59Z")):
                     half_total, half = _search(f"{scope} is:pr is:merged merged:{day}{lo}..{day}{hi}", repo_env)

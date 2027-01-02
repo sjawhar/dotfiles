@@ -61,8 +61,6 @@ class ArmUserService(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_service_someone_stopped_is_left_alone(self) -> None:
-        # Linked and wanted by nothing, or a unit file in the search path that reads disabled; not
-        # running, whether it stopped cleanly or failed.
         for enabled, active, linked in (("linked", "inactive", True), ("linked", "failed", True),
                                         ("disabled", "inactive", False)):
             with self.subTest(enabled=enabled, active=active):

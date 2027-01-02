@@ -52,9 +52,6 @@ def load_watch():
 watch = load_watch()
 
 
-# --- the probe ---------------------------------------------------------------------------------
-
-
 def make_proc(root: Path, processes: dict[int, str]) -> Path:
     """A private procfs: one directory per pid, each with the NUL-separated cmdline the kernel
     writes. The writeback half of this probe is driven the same way, so no test ever needs the
@@ -160,9 +157,6 @@ def test_no_train_directory_at_all_is_not_an_alert(tmp_path) -> None:
     assert facts["train_present"] == "no"
 
 
-# --- the forced command, which is how the cluster CronJob asks --------------------------------
-
-
 def test_the_forced_probe_carries_the_new_facts(tmp_path) -> None:
     """From the dispatch cluster the pod's key is `restrict,command="... --forced"`, so `probe`
     is a verb and not a script over stdin. The new facts must reach that caller too."""
@@ -182,9 +176,6 @@ def test_the_forced_probe_carries_the_new_facts(tmp_path) -> None:
     assert facts["train_gate_pid_alive"] in {"yes", "no", "unreadable"}
     for name in PATTERNS:
         assert facts[f"train_proc_{name}"] in {"yes", "no", "unreadable"}, name
-
-
-# --- the watch's decisions ---------------------------------------------------------------------
 
 
 class Recorder:

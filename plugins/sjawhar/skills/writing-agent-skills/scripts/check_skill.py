@@ -40,14 +40,12 @@ from typing import TypedDict, cast
 import yaml
 from markdown_it import MarkdownIt
 
-# Limits: SKILL.md or a reference over TARGET_BYTES, or a description over TARGET_DESC, fails.
-TARGET_BYTES = 8_000  # Codex injects only the first 8,000 bytes
+TARGET_BYTES = 8_000
 TARGET_DESC = 300
-RULES = 40  # every-rule-obeyed rates collapse between 40 and 80 rules
+RULES = 40
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 LINK_RE = re.compile(r"\]\(([^)#\s]+)\)|`((?:references|scripts|assets|templates)/[^`\s]+)`")
 MARKDOWN = MarkdownIt("commonmark").enable("table")
-# A sentence ends at . ! or ? that whitespace and then a capital, a backtick, a quote or * follow.
 SENTENCE_END_RE = re.compile(r"[.!?]\s+(?=[A-Z`\"'\u201c\u2018*])")
 TEMPLATE_DIRS = frozenset({"assets", "templates"})
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
@@ -75,7 +73,6 @@ def split_frontmatter(text: str) -> tuple[dict[object, object], str, str | None]
         data = cast(object, yaml.safe_load(text[4:end]))
     except yaml.YAMLError as error:
         if isinstance(error, yaml.MarkedYAMLError) and error.problem and error.problem_mark:
-            # problem_mark counts from 0 within the block, which starts on SKILL.md's line 2.
             reason = f" at line {error.problem_mark.line + 2}: {error.problem}"
         else:
             reason = f": {str(error).splitlines()[0]}"
@@ -105,7 +102,7 @@ def references(skill_dir: Path) -> list[Path]:
 def count_rules(body: str) -> int:
     """The number of rules in a SKILL.md body, counted as the module docstring says."""
     rules = 0
-    containers = 0  # the list items and blockquotes open around the token
+    containers = 0
     tokens = MARKDOWN.parse(body)
     for i, token in enumerate(tokens):
         if token.type == "list_item_open":
@@ -115,7 +112,6 @@ def count_rules(body: str) -> int:
         elif token.type in ("list_item_close", "blockquote_close"):
             containers -= 1
         elif token.type == "paragraph_open" and not containers:
-            # The inline token after a paragraph's open token holds the paragraph's text.
             rules += 1 + len(SENTENCE_END_RE.findall(" ".join(tokens[i + 1].content.splitlines())))
     return rules
 
@@ -188,7 +184,6 @@ def check(path: Path) -> tuple[Stats, list[str], list[str]]:
     fails += frontmatter_fails
     if rules > RULES:
         warns.append(f"{rules} rules, over {RULES}: split or delete")
-    # A skill inside a repository may name a repo-root path (`scripts/deploy/x.sh`) as well as its own files.
     roots = [skill_dir] + [p for p in skill_dir.parents if (p / ".git").exists()][:1]
     for m in LINK_RE.finditer(body):
         target = m.group(1) or m.group(2)

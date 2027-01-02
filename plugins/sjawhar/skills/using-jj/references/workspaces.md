@@ -23,14 +23,14 @@ An add that got `--ignore-working-copy` by mistake is in the same state; finish 
 
 - In an agent box, another box's bare `git worktree prune` deletes an unlocked worktree entry, because from inside a box every other box's worktree looks missing; git then fails with `fatal: not a git repository`. `shims/jj` locks the entry `jj workspace add` creates, and `shims/git` locks each `git worktree add` and refuses a bare prune. Check the lock: `git -C <store> worktree list --porcelain` prints `locked` under the entry. After the shims install, run `hash -r` in an older shell.
 - Where the lock is missing, run `git -C <store> worktree lock <path> --reason '<why>'`, a named exception to using jj.
-- If git says `fatal: not a git repository` in a workspace, read its `.git`. No file: the workspace is not colocated; run git and `gh` from a colocated checkout (its jj state is intact). A `gitdir:` naming a missing directory: rebuild the entry with the `disk-hygiene` skill's recipe, then `git -C <store> worktree lock <path> --reason '<why>'`.
+- If git says `fatal: not a git repository` in a workspace, read its `.git`. No file: the workspace is not colocated; run git and `gh` from a colocated checkout (its jj state is intact).
 
 ## Save and retire
 
 - Put a file you copied into a workspace in a described commit at once, and check with `jj log -r @` that `@` is not empty.
 - A file no jj command has snapshotted is not stored. Find saved states with `jj op log --limit <n>` and `jj --at-op <op> file list`, then recover with `jj restore --from <commit> <paths>`.
 - A file from an old operation can be read with `jj --at-op <op> file show -r <commit> 'root-file:"<path>"'`. It is an old snapshot: restoring it can revert later fixes.
-- Snapshot and push early: push a change as soon as you describe it, and before you leave the workspace. A lost or deleted workspace takes unpushed work with it.
+- Snapshot early: describe a change as soon as it holds work. Push before you leave the workspace, and to a branch with an open PR only as `opening-a-pr` step 10 says. A lost or deleted workspace takes unpushed work with it.
 - Retire only your own superseded workspace, by name: `jj workspace forget <name>`, `agent-workspace rm`, or `knives finish` in a fork. Never delete your current directory.
 - Before `jj workspace forget` on a shared store, run `jj --version`. A stock jj 0.46.0 or later, or a `-sami` build older than `0.45.1-sami.20260909-184010`, runs a repository-wide `git worktree prune` on forget: there, do not run forget.
 

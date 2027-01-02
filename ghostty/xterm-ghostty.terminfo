@@ -1,4 +1,3 @@
-#	Reconstructed via infocmp from file: /usr/share/terminfo/x/xterm-ghostty
 xterm-ghostty|ghostty|Ghostty,
 	am, bce, ccc, hs, km, mc5i, mir, msgr, npc, xenl, AX, Su, Tc, XT, fullkbd,
 	colors#0x100, cols#80, it#8, lines#24, pairs#0x7fff,

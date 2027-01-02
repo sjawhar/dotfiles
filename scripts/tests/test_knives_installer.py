@@ -33,12 +33,8 @@ LIB = DOTFILES / "installers" / "lib.sh"
 RENDER = DOTFILES / "scripts" / "knives-registry-render"
 LEDGER_URL = "https://github.com/trajectory-labs-pbc/knives-ledger"
 HOSTNAME = "installer-test"
-# The installer names a machine `<hostname -s>-<first 8 hex of /etc/machine-id>`.
 MACHINE = f"{HOSTNAME}-{Path('/etc/machine-id').read_text(encoding='utf-8')[:8]}"
 
-# Stands in for `knives`. With KNIVES_SHIM_SWEEP_DIES set, `ledger sweep` exits 101
-# with nothing on stdout, as a panicking knives does. With KNIVES_SHIM_MIGRATE_DIES
-# set, `ledger migrate` does the same. Everything else runs the real binary.
 KNIVES_SHIM = r"""
 if [ "${1:-}" = ledger ] && [ "${2:-}" = sweep ] && [ -n "${KNIVES_SHIM_SWEEP_DIES:-}" ]; then
     echo "thread 'main' panicked (test shim)" >&2
@@ -91,7 +87,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             d.mkdir(parents=True)
         for source in (INSTALLER, LIB):
             (self.dotfiles / "installers" / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-        # The installer runs the render step; write_text drops the mode, so set it again.
         render = self.dotfiles / "scripts" / RENDER.name
         render.write_text(RENDER.read_text(encoding="utf-8"), encoding="utf-8")
         render.chmod(0o755)
@@ -101,14 +96,12 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             'ledger = "trajectory-labs-pbc/knives-ledger"\n',
             encoding="utf-8",
         )
-        # The omp table carries oh-my-pi's workspaces line, which the render rewrites.
         with (self.dotfiles / "knives" / "repos.toml").open("a", encoding="utf-8") as registry:
             registry.write(
                 '\n[repos.omp]\nupstream = "https://github.com/sjawhar/legion-smoke-omp"\n'
                 'origin = "https://github.com/sjawhar/legion-smoke-omp-installer-test"\n'
                 f"{OMP_WORKSPACES}\n"
             )
-        # An existing knives user: one statement an older knives kept in state.json.
         (self.config / "state.json").write_text('{"tracked_pulls": {"smoke/feat/x": 544}}', encoding="utf-8")
         (self.home / ".gitconfig").write_text(f'[url "{self.remote}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8")
         subprocess.run(["git", "init", "-q", "--bare", str(self.remote)], check=True)
@@ -150,24 +143,17 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         return len(state.get("tracked_pulls", {}))
 
     def test_a_refused_push_of_the_migrated_statements_stops_the_install(self) -> None:
-        # Given: an existing knives user, and a ledger remote that refuses every push.
         self.refuse_pushes()
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: the statement left state.json for the ledger but never reached the
-        # remote, and the installer stops with migrate's status and says what to run.
         self.assert_migrate_failed(result, "did not reach the ledger")
         self.assertIn("`knives ledger sweep` sends them", result.stderr, result.stdout + result.stderr)
         self.assertEqual(self.statements_left(), 0, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [], result.stdout + result.stderr)
 
-        # When: the installer runs again, and the remote still refuses every push.
         result = self.install()
 
-        # Then: the sweep finds the entry that only this machine holds, and the
-        # installer says so rather than succeeding.
         self.assertNotEqual(
             result.returncode, 0,
             "the installer exited 0 though its migrated statement could not be pushed:\n"
@@ -176,53 +162,38 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertIn("unsent: 1", result.stderr, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [], result.stdout + result.stderr)
 
-        # When: the remote accepts pushes again, and the installer runs again.
         (self.remote / "hooks" / "pre-receive").unlink()
         result = self.install()
 
-        # Then: it succeeds, and the statement is on the remote, under this machine's ref.
         self.assert_install_succeeded(result)
 
     def test_control_an_accepted_push_carries_the_migrated_statements(self) -> None:
-        # Given: an existing knives user, and a ledger remote that accepts pushes.
-        # When: the installer runs.
         result = self.install()
 
-        # Then: it succeeds, and the statement is on the remote, under this machine's ref.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        # The installer's own sweep ran, and swept.
         self.assertIn('"outcome":"swept"', result.stderr, result.stdout + result.stderr)
         self.assertEqual(self.statements_left(), 0, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [f"refs/knives/{MACHINE}"], result.stdout + result.stderr)
 
     def test_a_new_machine_that_cannot_reach_the_ledger_yet_still_installs(self) -> None:
-        # Given: a machine with no knives history, whose git cannot reach the
-        # ledger repository (no GitHub login yet).
         (self.config / "state.json").unlink()
         (self.home / ".gitconfig").write_text(
             f'[url "{self.root / "unreachable.git"}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8"
         )
 
-        # When: the installer joins it.
         result = self.install()
 
-        # Then: the sweep fails, but nothing written here is stranded, so the
-        # install goes on and says how to sync once git can reach GitHub.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('"unsent":0', result.stderr.replace(" ", ""), result.stdout + result.stderr)
         self.assertIn("gh auth login", result.stderr)
         self.assertTrue((self.config / "ledger-repositories" / "trajectory-labs-pbc--knives-ledger.git").is_dir())
 
     def test_a_sweep_that_dies_without_output_stops_the_install(self) -> None:
-        # Given: a new machine, and a sweep that crashes before printing anything,
-        # so nothing says how much it left unsent.
         (self.config / "state.json").unlink()
         self.env["KNIVES_SHIM_SWEEP_DIES"] = "1"
 
-        # When: the installer joins it.
         result = self.install()
 
-        # Then: an uncounted backlog is treated as stranded, and the install stops.
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("unsent: -1", result.stderr)
 
@@ -230,15 +201,11 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         """The installer stopped with migrate's status 3, and its message is the last three lines
         of stderr. A line that knives printed before the message holds knives_text."""
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        # lib.sh sets DOTFILES_DIR with `cd ... && pwd`, and that keeps each symlink in the path.
-        # So the message names self.dotfiles as it is, not its resolved path. The installer quotes
-        # the command with bash's `printf %q`, so ask the same bash how it quotes this path.
         rerun = subprocess.run(
             ["bash", "-c", 'printf "bash %q" "$1"', "_", str(self.dotfiles / "installers" / "knives.sh")],
             capture_output=True, text=True, env=self.env, check=True,
         ).stdout
         lines = result.stderr.splitlines()
-        # A failure prints both lists whole, so it shows the message the installer printed.
         self.maxDiff = None
         self.assertEqual(
             lines[-3:],
@@ -263,42 +230,30 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertEqual(self.refs_on_remote(), [f"refs/knives/{MACHINE}"], result.stdout + result.stderr)
 
     def test_a_migrate_that_cannot_pull_the_ledger_keeps_the_statements_and_says_what_to_run(self) -> None:
-        # Given: an existing knives user whose git cannot reach the ledger repository.
         (self.home / ".gitconfig").write_text(
             f'[url "{self.root / "unreachable.git"}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8"
         )
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: the statement stays in state.json, and the installer stops with
-        # migrate's status and says what to run.
         self.assert_migrate_failed(result, "could not be pulled")
         self.assertEqual(self.statements_left(), 1, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [], result.stdout + result.stderr)
 
-        # When: git can reach the ledger repository again, and the installer runs again.
         (self.home / ".gitconfig").write_text(f'[url "{self.remote}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8")
         result = self.install()
 
-        # Then: it succeeds, and the statement is on the remote, under this machine's ref.
         self.assert_install_succeeded(result)
 
     def test_a_statement_of_a_fork_the_registry_lost_is_fixed_in_the_dotfiles_registry(self) -> None:
-        # Given: an existing knives user with a statement of a fork that repos.toml no longer names.
         (self.config / "state.json").write_text('{"tracked_pulls": {"gone/feat/x": 7}}', encoding="utf-8")
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: the statement stays in state.json, and the installer stops with
-        # migrate's status and says what to run.
         self.assert_migrate_failed(result, "no fork in repos.toml is named gone")
         self.assertEqual(self.statements_left(), 1, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [], result.stdout + result.stderr)
 
-        # When: the registry file that the message names gets the fork again, and the
-        # installer runs again.
         with (self.dotfiles / "knives" / "repos.toml").open("a", encoding="utf-8") as registry:
             registry.write(
                 '\n[repos.gone]\nupstream = "https://github.com/sjawhar/legion-smoke-gone"\n'
@@ -307,81 +262,57 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             )
         result = self.install()
 
-        # Then: it succeeds, and the statement is on the remote, under this machine's ref.
         self.assert_install_succeeded(result)
 
     def test_a_sightings_file_migrate_cannot_read_stops_the_install_after_the_drop(self) -> None:
-        # Given: an existing knives user whose seen.json is not a sightings file.
         (self.config / "seen.json").write_text("not json", encoding="utf-8")
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: the statement left state.json and is on the remote. But migrate stops at
-        # seen.json, and the installer stops with migrate's status and says what to run.
         self.assert_migrate_failed(result, "workspace sightings not renamed")
         self.assertEqual(self.statements_left(), 0, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [f"refs/knives/{MACHINE}"], result.stdout + result.stderr)
 
-        # When: the user removes seen.json, and the installer runs again.
         (self.config / "seen.json").unlink()
         result = self.install()
 
-        # Then: it succeeds, and the statement stays on the remote, under this machine's ref.
         self.assert_install_succeeded(result)
 
     def test_a_statement_the_ledger_already_states_otherwise_needs_only_a_second_run(self) -> None:
-        # Given: a first install puts the statement on the ledger, and then state.json
-        # names another pull for the same branch.
         first = self.install()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         (self.config / "state.json").write_text('{"tracked_pulls": {"smoke/feat/x": 545}}', encoding="utf-8")
 
-        # When: the installer runs again and migrates the new statement.
         result = self.install()
 
-        # Then: the statement left state.json, the ledger keeps its own, and the
-        # installer stops with migrate's status and says what to run.
         self.assert_migrate_failed(result, "but the ledger already states")
         self.assertEqual(self.statements_left(), 0, result.stdout + result.stderr)
         self.assertEqual(self.refs_on_remote(), [f"refs/knives/{MACHINE}"], result.stdout + result.stderr)
 
-        # When: the installer runs again, and no one fixes anything first.
         result = self.install()
 
-        # Then: it succeeds, and the ledger's statement stays on the remote, under this machine's ref.
         self.assert_install_succeeded(result)
 
     def test_a_state_file_migrate_cannot_read_stops_the_install_before_its_report(self) -> None:
-        # Given: an existing knives user whose state.json is not valid state.
         state = self.config / "state.json"
         state.write_text("not json", encoding="utf-8")
         before = state.read_bytes()
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: migrate stops before it changes state.json, and the installer stops
-        # with migrate's status and says what to run.
         self.assert_migrate_failed(result, "is not valid state")
         self.assertEqual(state.read_bytes(), before, result.stdout + result.stderr)
 
-        # When: state.json holds the statement again, and the installer runs again.
         state.write_text('{"tracked_pulls": {"smoke/feat/x": 544}}', encoding="utf-8")
         result = self.install()
 
-        # Then: it succeeds, and the statement is on the remote, under this machine's ref.
         self.assert_install_succeeded(result)
 
     def test_a_migrate_that_dies_without_output_stops_the_install_with_its_status(self) -> None:
-        # Given: an existing knives user, and a migrate that crashes before it prints a report.
         self.env["KNIVES_SHIM_MIGRATE_DIES"] = "1"
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: the install stops with migrate's own status, and the installer points
-        # to no report, because migrate printed none.
         self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
         lines = result.stderr.splitlines()
         self.assertEqual(lines[-1], "knives: `knives ledger migrate` exited 101.", result.stdout + result.stderr)
@@ -390,8 +321,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertEqual(self.statements_left(), 1, result.stdout + result.stderr)
 
     def test_the_command_the_message_names_runs_from_a_dotfiles_path_with_a_space(self) -> None:
-        # Given: an existing knives user whose dotfiles are at a path with a space in it,
-        # and whose git cannot reach the ledger repository.
         spaced = self.root / "dot files"
         self.dotfiles.rename(spaced)
         self.dotfiles = spaced
@@ -399,20 +328,15 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             f'[url "{self.root / "unreachable.git"}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8"
         )
 
-        # When: the installer joins the machine and migrates its statements.
         result = self.install()
 
-        # Then: the installer stops with migrate's status, and its message names a command to run.
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         named = [line.split("then run: ", 1)[1] for line in result.stderr.splitlines() if "then run: " in line]
         self.assertEqual(len(named), 1, result.stdout + result.stderr)
 
-        # When: git can reach the ledger repository again, and the user runs that command as printed.
         (self.home / ".gitconfig").write_text(f'[url "{self.remote}"]\n\tinsteadOf = {LEDGER_URL}\n', encoding="utf-8")
         rerun = subprocess.run(["bash", "-c", named[0]], capture_output=True, text=True, env=self.env, check=False)
 
-        # Then: the command is this installer, it succeeds, and the statement is on the
-        # remote, under this machine's ref.
         self.assert_install_succeeded(rerun)
 
     def ledger_git_dir(self) -> Path:
@@ -425,13 +349,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertIsNotNone(real_git, "needs git in /usr/local/bin, /usr/bin or /bin")
         git_dir = self.ledger_git_dir()
         joined = f"{HOSTNAME}-0000feed"
-        # A git stub first on PATH stands in for a knives command that joins the ledger. At the
-        # installer's first `git init --quiet --bare`, when the ledger's git directory does not
-        # exist, the stub first makes that directory as the join of knives 5.0.0 does. It makes
-        # the directory in a scratch directory, gives it an origin and a machine name of its own,
-        # and renames it into place. So the directory appears after the installer's `[[ ! -d ]]`
-        # test, and before the installer puts its own git directory in place. Then, and for every
-        # other call, the stub runs the real git.
         write_executable(
             self.root / "bin" / "git",
             'if [ "$#" -eq 4 ] && [ "$1 $2 $3" = "init --quiet --bare" ]'
@@ -449,16 +366,10 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             f'exec "{real_git}" "$@"',
         )
 
-        # Given: a new machine, and a knives command that joins the ledger after the
-        # installer finds no git directory for it, and before the installer puts its own in place.
         (self.config / "state.json").unlink()
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: it succeeds, and the git directory keeps the origin and the machine name
-        # that knives gave it, and is not bare. No entry in it holds a HEAD file, as a git
-        # directory does. The installer deleted its scratch directory.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         def config(*key: str) -> list[str]:
@@ -484,15 +395,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertIsNotNone(real_git, "needs git in /usr/local/bin, /usr/bin or /bin")
         git_dir = self.ledger_git_dir()
         log = self.root / "half-made.log"
-        # knives reads every directory in ledger-repositories as a git directory of a ledger.
-        # Found with no origin, it says the directory "is there already, and its origin is not"
-        # the ledger (knives 5.0.0, src/ledger_sweep/join.rs:47-55) and exits 3. A directory
-        # with no origin carries nothing, and one with no machine name refuses every sweep
-        # (join.rs:143-146). The join of knives sets core.bare to false (join.rs:197), and the
-        # installer must make the same git directory. A git stub first on PATH stands in for a
-        # knives command that runs at any moment of the install: before each git call, when
-        # the ledger's git directory exists, it logs the call if the directory has no origin,
-        # no knives.machine, or core.bare other than false.
         write_executable(
             self.root / "bin" / "git",
             f'if [ -e "{git_dir}" ]; then\n'
@@ -506,14 +408,10 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             f'exec "{real_git}" "$@"',
         )
 
-        # Given: a new machine.
         (self.config / "state.json").unlink()
 
-        # When: the installer joins the machine to the ledger.
         result = self.install()
 
-        # Then: it succeeds, and at no git call did the git directory stand there without
-        # an origin, a machine name, or with core.bare other than false.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         half_made = log.read_text(encoding="utf-8") if log.exists() else ""
         self.assertEqual(half_made, "", "the ledger's git directory stood there half made:\n" + half_made)
@@ -544,11 +442,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
                 input="", capture_output=True, text=True, env={**self.env, **author}, check=True,
             ).stdout.strip()
 
-        # Given: a new machine whose ledger git directory is as an older installer leaves it when
-        # it stops after `git init --bare` on the final path: core.bare is true, and it has no
-        # work tree, no origin and no machine name. The test also puts a ref with a commit and a
-        # file in it, as a person who made the git directory by hand can. The installer cannot
-        # tell its own leftover from such a git directory, so it must keep what is there.
         (self.config / "state.json").unlink()
         git_dir.parent.mkdir(parents=True)
         subprocess.run(["git", "init", "--quiet", "--bare", str(git_dir)], check=True, env=self.env)
@@ -557,13 +450,8 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         marker = git_dir / "installer-test-marker"
         marker.write_text("kept\n", encoding="utf-8")
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: it succeeds, and the installer did not replace the git directory: the ref holds
-        # the same commit, and the file is there. The git directory now has the ledger as its
-        # one origin, with the fetch refspec of `git remote add`, core.bare false, the ledger
-        # root as its work tree, and one machine name.
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(git("rev-parse", kept), commit, output)
@@ -579,23 +467,16 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
     def test_a_git_directory_with_a_push_url_and_no_origin_is_repaired_in_place(self) -> None:
         git_dir = self.ledger_git_dir()
         fetch = "+refs/knives/*:refs/knives-remotes/origin/*"
-        # The test HOME's .gitconfig sends LEDGER_URL to the test remote, for a push URL too.
         push_url = LEDGER_URL
 
-        # Given: a new machine whose ledger git directory has a fetch refspec and a push URL of
-        # origin, but no origin URL, as a person can leave it. `git remote add origin` refuses
-        # such a git directory with "remote origin already exists".
         (self.config / "state.json").unlink()
         git_dir.parent.mkdir(parents=True)
         subprocess.run(["git", "init", "--quiet", "--bare", str(git_dir)], check=True, env=self.env)
         for key, value in (("remote.origin.fetch", fetch), ("remote.origin.pushurl", push_url)):
             subprocess.run(["git", "--git-dir", str(git_dir), "config", key, value], check=True, env=self.env)
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: it succeeds, and the git directory now has the ledger as its one origin. It keeps
-        # its own fetch refspec and push URL, and it has core.bare false and a machine name.
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(self.ledger_config("--get-all", "remote.origin.url"), [LEDGER_URL], output)
@@ -610,15 +491,9 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         git_dir = self.ledger_git_dir()
         log = self.root / "origin-first.log"
 
-        # Given: a new machine whose ledger git directory is as an older installer leaves it when
-        # it stops after `git init --bare` on the final path: it has no origin.
         (self.config / "state.json").unlink()
         git_dir.parent.mkdir(parents=True)
         subprocess.run([real_git, "init", "--quiet", "--bare", str(git_dir)], check=True, env=self.env)
-        # A knives command that finds the origin uses the git directory as it is. A git stub first
-        # on PATH stands in for a knives command that runs at any moment of the install. Before
-        # each git call, when the git directory has an origin in its own config, the stub logs the
-        # call if core.bare is not false, or if core.worktree or knives.machine has no value.
         write_executable(
             self.root / "bin" / "git",
             f'origin="$("{real_git}" --git-dir="{git_dir}" config --local remote.origin.url || true)"\n'
@@ -633,11 +508,8 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
             f'exec "{real_git}" "$@"',
         )
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: it succeeds, and the git directory has the ledger as its origin. At no git call
-        # did it have an origin without core.bare false, core.worktree and knives.machine.
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         origin_first = log.read_text(encoding="utf-8") if log.exists() else ""
@@ -648,9 +520,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         git_dir = self.ledger_git_dir()
         work_tree = self.root / "another-work-tree"
 
-        # Given: a new machine whose ledger git directory has core.bare false and no origin, and
-        # whose core.worktree names another directory, as a person who made the git directory by
-        # hand can set it.
         (self.config / "state.json").unlink()
         git_dir.parent.mkdir(parents=True)
         work_tree.mkdir()
@@ -661,11 +530,8 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         ):
             subprocess.run(["git", *args], check=True, env=self.env)
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: it succeeds, and the git directory keeps that work tree. It has the ledger as its
-        # one origin.
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(self.ledger_config("--get-all", "core.worktree"), [str(work_tree)], output)
@@ -674,9 +540,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
     def test_a_git_directory_with_an_origin_and_no_machine_name_gets_one(self) -> None:
         git_dir = self.ledger_git_dir()
 
-        # Given: a new machine whose ledger git directory has an origin and core.bare false, but
-        # no knives.machine. An older installer leaves it so when it stops after `git remote add`
-        # and before it writes knives.machine.
         (self.config / "state.json").unlink()
         git_dir.parent.mkdir(parents=True)
         for args in (
@@ -687,11 +550,8 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         ):
             subprocess.run(["git", *args], check=True, env=self.env)
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: it succeeds, and the git directory names this machine alone. It keeps its one
-        # origin and core.bare false.
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(self.ledger_config("--get-all", "knives.machine"), [MACHINE], output)
@@ -699,8 +559,6 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertEqual(self.ledger_config("core.bare"), ["false"], output)
 
     def test_two_spellings_of_one_ledger_make_one_git_directory(self) -> None:
-        # Given: two forks naming the same ledger repository in different case,
-        # one with a .git suffix.
         (self.config / "state.json").unlink()
         with (self.dotfiles / "knives" / "repos.toml").open("a", encoding="utf-8") as registry:
             registry.write(
@@ -709,10 +567,8 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
                 'ledger = "Trajectory-Labs-PBC/knives-ledger.git"\n'
             )
 
-        # When: the installer joins the machine.
         result = self.install()
 
-        # Then: knives reads them as one repository, and so does the installer.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             sorted(p.name for p in (self.config / "ledger-repositories").iterdir()),
@@ -724,15 +580,12 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         return self.dotfiles / ".secrets" / "dotfiles" / "knives" / "repos.local.toml"
 
     def test_the_private_registry_is_linked_when_the_private_clone_holds_it(self) -> None:
-        # Given: a new machine whose private clone (.secrets) holds the registry's private part.
         (self.config / "state.json").unlink()
         self.private_registry().parent.mkdir(parents=True)
         self.private_registry().write_text('[repos.smoke]\nforbidden = ["acme-corp"]\n', encoding="utf-8")
 
-        # When: the installer joins it.
         result = self.install()
 
-        # Then: knives finds the private part beside repos.toml, and reads it.
         link = self.config / "repos.local.toml"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(link.is_symlink(), result.stdout + result.stderr)
@@ -744,39 +597,30 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertNotIn("not a valid registry", listed.stderr)
 
     def test_no_private_registry_is_linked_without_the_private_clone(self) -> None:
-        # Given: a new machine with no private clone.
         (self.config / "state.json").unlink()
 
-        # When: the installer joins it.
         result = self.install()
 
-        # Then: the install succeeds and leaves no private part beside repos.toml.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.config / "repos.local.toml").is_symlink())
         self.assertFalse((self.config / "repos.local.toml").exists())
 
     def test_an_install_renders_the_registry_and_an_unchanged_source_rewrites_nothing(self) -> None:
-        # Given: a new machine, and a committed registry with oh-my-pi's workspaces line.
         (self.config / "state.json").unlink()
         source = (self.dotfiles / "knives" / "repos.toml").read_text(encoding="utf-8")
 
-        # When: the installer joins it.
         result = self.install()
 
-        # Then: the copy is the render, and the record holds what the render depends on
-        # (RegistryCopy works both out).
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.copy.is_symlink())
         self.assert_copy_renders(source)
 
-        # When: the render step runs again with --if-changed, as a pull runs it.
         before = [self.identity(p) for p in (self.copy, self.render_record)]
         again = subprocess.run(
             [str(self.dotfiles / "scripts" / "knives-registry-render"), "--if-changed"],
             capture_output=True, text=True, env={**self.env, "DOTFILES_DIR": str(self.dotfiles)}, check=False,
         )
 
-        # Then: it succeeds and writes neither file.
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("unchanged", again.stdout)
         self.assertEqual([self.identity(p) for p in (self.copy, self.render_record)], before)

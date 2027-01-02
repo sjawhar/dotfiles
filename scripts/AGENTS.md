@@ -22,10 +22,10 @@
 
 ## Scheduled scripts
 
-- Do not add a timer or service that monitors a dev box: the standard Datadog or Cloud agent does that. The scripts and units of the retired watches are still here, and `devbox/expected-timers.txt` names them: do not arm them again.
+- Do not add a timer or service that monitors a dev box: the standard Datadog or Cloud agent does that. `devbox/expected-timers.txt` records the watches that were retired, and their scripts and units are deleted: do not bring them back.
 - A unit has no login shell: name each tool by its full path, or set `PATH` in the unit.
 - `sudo` resets the environment: pass a variable as `sudo -n env VAR=value cmd`.
-- A watch says each new fact once over Envoy, in at most 600 characters that name a report file.
+- A watch says each new fact once, in #fleet-alerts through `scripts/fleet-alert` (an alert reaches its fan through Slack, never through a fan's Envoy role), in at most 600 characters that name a report file.
 - A watch for a state nobody can enumerate is a follower, not a periodic pass. Its docs say its silence is a result, so a quiet period is no reason to remove it.
 - A green timer shows the unit ran, not that it did its job. Before you rely on a watch, make it fire once on a harmless case routed to you.
 

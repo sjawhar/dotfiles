@@ -1,23 +1,3 @@
-// Runs session-env through a script of events in a fresh process, as the omp of an agent box runs
-// it, and prints what the box's session file ($XDG_RUNTIME_DIR/agentbox-session) held after each
-// step. The extension reads AGENTBOX_RUNNER_PID and its own parent when it loads, so each script
-// is its own process. argv[2]: JSON `{ managers, steps }`.
-//   managers: { <name>: { id?, file? } }, the session managers the events carry
-//   steps, each one of:
-//     { event, agent: { kind, id }, manager }  one handler call, with that session manager in ctx
-//     { set: <name>, id?, file? }               a change no event reports: omp's silent change of
-//                                               id, or a /move of the transcript
-//     { sleep: <ms> }                           time for the extension's timer
-//     { hold: "open" | "read" }                 open the session file and keep the descriptor, or
-//                                               read the whole file through the descriptor held
-//                                               since `open` and close it. A rename puts a NEW
-//                                               file in place, so a descriptor opened before a
-//                                               write still reads the whole file as it was; a
-//                                               write in place reads through to the new bytes, and
-//                                               after the truncation to none. `holds` has each
-//                                               read, in order.
-// Each session manager's ensureOnDisk records its session's id and what the session file held
-// when it was called.
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import sessionEnv from "../session-env";
@@ -42,7 +22,6 @@ const held = (): { content: string; ino: number } | null => {
 
 const holds: (string | null)[] = [];
 let heldFd: number | undefined;
-// The whole of what the held descriptor points at, from its start, however the file has changed.
 const readHeld = (fd: number): string => {
 	const chunks: Buffer[] = [];
 	const buffer = Buffer.alloc(65536);

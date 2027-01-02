@@ -1,28 +1,4 @@
 #!/bin/bash
-# devbox-paste-image — paste the laptop clipboard's image into the focused terminal,
-# on whichever machine that terminal is on.
-#
-# A terminal cannot carry the image itself: Ghostty does not implement OSC 5522
-# (kitty's MIME-aware clipboard), and mosh would drop it anyway. So the image goes
-# out of band: it is copied over ssh to ~/.cache/omp/pasted-images on the machine
-# the focused window is on (into the laptop's own when that is the laptop), and the
-# path ~/.cache/omp/pasted-images/<name> is pasted into the window. That one path is
-# right on any machine and inside every agent box, which mounts ~/.cache/omp; omp
-# attaches a pasted image path when the file exists where it runs, expanding ~
-# against its own home. The clipboard holds the path afterwards, not the image.
-#
-# The machine comes from the focused window's title (scripts/focused-window-title),
-# read innermost first:
-#   - tmux titles its terminal "<machine>: <pane title>" (.tmux.conf set-titles), and
-#     a shell prompt "<user>@<machine>: <dir>"; a name counts only when it is this
-#     laptop, oryx, or a machine on the tailnet.
-#   - mosh shows a remote title as "[mosh] <title>". Such a title that then names no
-#     machine is refused: the window is remote, but its machine is unknown.
-#   - Before a remote sets a title, Ghostty titles the window with its command:
-#     "devbox <host> …", "mosh [user@]<host> …", "ssh [user@]<host> …".
-#   - A title that names no machine (a local terminal, any other window) is the laptop.
-#
-# Bound to Ctrl+Alt+V in laptop/shortcuts-custom.
 set -euo pipefail
 
 DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}"
@@ -30,7 +6,6 @@ readonly PASTE_DIR='.cache/omp/pasted-images'
 
 notify() { notify-send --app-name="Devbox paste" "$@"; }
 
-# The laptop's own name, oryx, and every tailnet machine's, one per line, lowercase.
 known_machines() {
     hostname -s
     printf '%s\n' oryx
@@ -40,8 +15,6 @@ known_machines() {
     fi
 }
 
-# The host an ssh/mosh/devbox command line names: its first argument that is not an
-# option or an option's value, without any user@.
 command_host() {
     local command="$1"; shift
     local takes_value='' arg
@@ -65,7 +38,6 @@ command_host() {
     if (( $# )); then printf '%s\n' "${1#*@}"; fi
 }
 
-# Prints the machine the title names, "" for the laptop; exits 1 when it cannot tell.
 title_machine() {
     local title="$1" machine='' remote=0 label known
     known="$(known_machines | tr '[:upper:]' '[:lower:]')"
@@ -123,7 +95,7 @@ name="$(date +%Y%m%d-%H%M%S).${ext}"
 
 err=$(mktemp)
 trap 'rm -f "$err"' EXIT
-# shellcheck disable=SC2016  # $HOME and $d expand where the file lands
+# shellcheck disable=SC2016
 store='d="$HOME/'"$PASTE_DIR"'" && mkdir -p "$d" && f="$d/'"$name"'" && cat >"$f" && test -s "$f"'
 if [[ -z "$machine" ]]; then
     wl-paste --type "$mime" | bash -c "$store" 2>"$err" \
@@ -133,5 +105,5 @@ elif ! wl-paste --type "$mime" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$mach
     exit 1
 fi
 
-# shellcheck disable=SC2088  # a literal ~: omp expands it on the machine the path is pasted into
+# shellcheck disable=SC2088
 printf '%s' "~/${PASTE_DIR}/${name}" | "$DOTFILES_DIR/voxtype/voxtype-paste"

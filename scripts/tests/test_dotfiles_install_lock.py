@@ -51,45 +51,21 @@ LIBRARIAN_INSTALLER = REPO / "installers" / "librarian-harness-host.sh"
 ORYX_INSTALLER = REPO / "oryx" / "install.sh"
 
 PIN = "9.9.9"
-# Every wait of the test: a failure detector, never what makes two installs meet.
 BOUND = 60.0
-# DOTFILES_KNIVES_INSTALL_TIMEOUT for every process, the shim's own bound on a wait for the pin,
-# except where a row sets its own (L6, L13, L13b).
 SHIM_WAIT = 20
-# L13 and L13b: DOTFILES_KNIVES_INSTALL_CAP, and the kill grace of the wrapper's `timeout -k 10` in
-# shims/knives (`install_pin`). The shim's mise gets TERM at the cap and KILL at the cap plus the grace.
 INSTALL_CAP = 2
 KILL_GRACE = 10
-# L13 and L13b: DOTFILES_KNIVES_INSTALL_TIMEOUT, far past INSTALL_CAP + KILL_GRACE, so the shim's own
-# wait for the pin cannot end before the cap and the KILL do.
 CAPPED_SHIM_WAIT = 45
-# L13, where mise ignores TERM and ends at the KILL: what the shim adds to INSTALL_CAP + KILL_GRACE.
-# Before its install it tries `mise which` twice, with 1 s of sleep between the tries; after the KILL
-# it sees the wrapper gone at its next 0.5 s poll.
 KILL_SLACK = 5
 LOCK_NAME = ".dotfiles-install.lock"
 MARKER = "DOTFILES_INSTALL_LOCK_HELD"
 WAIT_LINE_PART = "is held by another install; waiting up to"
 
-# The holders of .dotfiles-install.lock: the writers that run `mise install` in a checkout and
-# hold the lock around it. `grep -rn 'mise install\|dotfiles-install.lock' scripts shims
-# installers` found them: scripts/dotfiles-follow (`install_tools`), scripts/dotfiles-sync
-# (`tools_step`) and scripts/agent-session. The same search finds the shim's own install
-# (shims/knives `install_pin`) and three installers that ran `mise install` with no lock before
-# this change and now take it, installers/mise.sh, installers/librarian-harness-host.sh and
-# oryx/install.sh's op step; those three are in INSTALLERS and have rows of their own (L11, L12,
-# L14 and L15). A new writer of mise's data dir goes into this list, or into a row of its own.
 HOLDERS = ("follow", "sync", "session")
 INSTALLERS = ("mise_sh", "librarian", "oryx_op")
 
-# Follow's tools commands, each run with install_tools' `environment` (scripts/dotfiles-follow
-# `install_tools`), which holds the MISE_CACHE_DIR of the checkout's .bashrc: `mise install`,
-# `bun install --frozen-lockfile`, the marketplace step's `shims/omp` calls and
-# `devbox/sami-devbox-check --pins`. L10 runs each of them; a new tools command goes into this list.
 FOLLOW_TOOLS = ("mise", "bun", "marketplace", "pin check")
 
-# The follow holder: scripts/dotfiles-follow loaded by its path, so this file runs unchanged at
-# any commit that has `install_tools`, and its `install_tools` called on the scratch checkout.
 FOLLOW_CODE = """\
 import argparse
 import importlib.util
@@ -107,7 +83,6 @@ if why:
     sys.exit(1)
 """
 
-# The stand-in for mise. @NAME@ marks a value the test fills in, shell-quoted.
 STAND_IN_MISE = r"""#!/bin/bash
 # The stand-in mise of scripts/tests/test_dotfiles_install_lock.py. Its `install` logs each step
 # to @LOG@ and takes its orders from the files the test creates in @STATE@.
@@ -236,9 +211,6 @@ fi
 exit 0
 """
 
-# A command a holder runs after its locked `mise install`: follow's pin check
-# (devbox/sami-devbox-check), sync's Bun, the agent agent-session execs. With <state>/after-knives
-# it makes a knives call and exits with that call's status.
 AFTER_LOCK = r"""#!/bin/bash
 @FIRST@
 if [[ -e @STATE@/after-knives ]]; then
@@ -250,8 +222,6 @@ fi
 exit 0
 """
 
-# L10's stand-in for one of follow's tools commands after `mise install` (@TOOL@, a member of
-# FOLLOW_TOOLS): it logs the MISE_CACHE_DIR it got, runs @THEN@ and exits 0.
 STAND_IN_TOOL = r"""#!/bin/bash
 printf 'ran %s cache=%s\n' @TOOL@ "${MISE_CACHE_DIR-unset}" >> @LOG@
 @THEN@
@@ -362,10 +332,6 @@ class InstallLock(unittest.TestCase):
         executable(self.bin / "uv", "#!/bin/bash\nexit 0\n")
         executable(self.agent, fill(AFTER_LOCK, FIRST="echo 'fakeagent ran'"))
 
-        # The scratch checkout every holder works in: what follow's install_tools runs besides
-        # mise (no omp/plugins, so no Bun and no marketplace step), what agent-session sources and
-        # execs (as scripts/tests/test_agent_session_install.py sets it up), what installers/mise.sh
-        # links, and the .bashrc and bin/mise that dotfiles-sync's tools step reads.
         executable(self.checkout / "scripts" / "omp-link-rules", "#!/bin/bash\nexit 0\n")
         executable(self.checkout / "devbox" / "sami-devbox-check", fill(AFTER_LOCK, FIRST="# the pin check"))
         executable(self.checkout / "scripts" / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
@@ -378,8 +344,6 @@ class InstallLock(unittest.TestCase):
         (self.checkout / "bin").mkdir()
         (self.checkout / "bin" / "mise").symlink_to(mise)
         self.write_bashrc(f"export MISE_DATA_DIR={shlex.quote(str(self.data))}\n")
-
-    # ------------------------------------------------------------------------- the parties
 
     def env(self, **changes: str | None) -> dict[str, str]:
         """The environment of every process of the test, built from nothing; None unsets."""
@@ -416,7 +380,6 @@ class InstallLock(unittest.TestCase):
         elif holder == "sync":
             argv = ["bash", str(SYNC), "--tools", str(self.checkout)]
         elif holder == "session":
-            # No fakeagent on PATH, so agent-session installs, then execs what `mise which` names.
             argv = [str(SESSION), "fakeagent"]
             env = {
                 **env,
@@ -425,7 +388,6 @@ class InstallLock(unittest.TestCase):
                 "AGENT_SESSION_NVME_HOME": str(self.root / "no-nvme"),
             }
         elif holder == "mise_sh":
-            # Sourced, as install.sh does; no XDG_RUNTIME_DIR in env, so no systemctl.
             argv = ["bash", "-c", f"source {shlex.quote(str(MISE_INSTALLER))}"]
             env = {**env, "DOTFILES_DIR": str(self.checkout)}
         elif holder == "librarian":
@@ -448,8 +410,6 @@ class InstallLock(unittest.TestCase):
 
     def flag(self, name: str) -> None:
         (self.state / name).touch()
-
-    # ------------------------------------------------------------------------- what happened
 
     def events(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
@@ -496,8 +456,6 @@ class InstallLock(unittest.TestCase):
             lines += [f"  {line}" for line in output[-15:]]
         return "\n".join(lines)
 
-    # ------------------------------------------------------------------------- waits
-
     def wait_until(self, check: Callable[[], bool], what: str) -> None:
         deadline = time.monotonic() + BOUND
         while not check():
@@ -527,8 +485,6 @@ class InstallLock(unittest.TestCase):
             "shims/knives to print its wait line or exit",
         )
 
-    # ------------------------------------------------------------------------- assertions
-
     def assert_no_overlap(self) -> None:
         overlaps = [line for line in self.events() if line.startswith("overlap ")]
         self.assertEqual(overlaps, [], f"two installs ran at the same time\n{self.describe()}")
@@ -538,8 +494,6 @@ class InstallLock(unittest.TestCase):
 
     def assert_succeeded(self, party: Party) -> None:
         self.assertEqual(party.returncode, 0, f"{party.name} failed\n{self.describe()}")
-
-    # ------------------------------------------------------------------------- clean-up
 
     def ours(self) -> set[int]:
         """Live processes of this test: each has the test's HOME in its environment."""
@@ -557,10 +511,6 @@ class InstallLock(unittest.TestCase):
         return found
 
     def clean_up(self) -> None:
-        # Every release file, so each held stand-in finishes as it would; then every Popen, and any
-        # other process of this test that is still alive. Each process the event log names carries
-        # the test's HOME, so ours() finds it; a pid of the log alone may already belong to another
-        # process of the pod, so it is never killed by its number.
         if self.state.is_dir():
             for role in ("tools", "shim"):
                 for step in (1, 2):
@@ -589,8 +539,6 @@ class InstallLock(unittest.TestCase):
         while self.ours() and time.monotonic() < settle:
             time.sleep(0.05)
         shutil.rmtree(self.root, ignore_errors=True)
-
-    # ------------------------------------------------------------------------- rows
 
     def row_l1(self, holder: str, env: dict[str, str] | None = None, lock: Path | None = None) -> None:
         """L1: while a holder's install runs and the pin is absent, the shim waits for the pin."""
@@ -712,8 +660,6 @@ class InstallLock(unittest.TestCase):
         else:
             self.assertEqual(party.returncode, 1, self.describe())
 
-    # ------------------------------------------------------------------------- rows of one party
-
     def test_l2_a_knives_call_under_the_shims_own_install_ends_at_once(self) -> None:
         """L2, the shim as holder: its own mise's knives call does not wait on the shim's lock."""
         self.flag("nested-shim")
@@ -790,30 +736,24 @@ class InstallLock(unittest.TestCase):
             body = STAND_IN_TOOL.replace("@TOOL@", shlex.quote(name)).replace("@LOG@", log)
             executable(path, body.replace("@THEN@", then))
 
-        # Follow runs the marketplace step only for ~/.dotfiles (rule A in scripts/dotfiles-follow's
-        # docstring), so here ~/.dotfiles is a symlink to the scratch checkout.
         (self.home / ".dotfiles").symlink_to(self.checkout)
-        # package.json makes follow run Bun. A lock entry above the installed record makes the
-        # marketplace step run `shims/omp plugin marketplace update` and `shims/omp plugin upgrade`;
-        # it runs them because XDG_CONFIG_HOME holds no omp/profile, so the profile is not legion.
         plugins.mkdir(parents=True)
         (plugins / "package.json").write_text("{}\n", encoding="utf-8")
         lock_entry = json.dumps({"plugins": {"l10-plugin": {"version": "2.0.0"}}}) + "\n"
         (plugins / "omp-plugins.lock.json").write_text(lock_entry, encoding="utf-8")
         tool(self.bin / "bun", "bun")
-        # The marketplace step first lists the registrations (`plugin marketplace list`): the
-        # stand-in prints Oh My Pi's text for one registration of the team catalog (a captured
-        # fixture), so the step also fetches that catalog; l10-plugin@l10-market is not one of its
-        # plugins.
         registrations = Path(__file__).resolve().with_name("omp-marketplace-list") / "one.txt"
         list_registrations = f'[[ "${{1-}} ${{2-}} ${{3-}}" != "plugin marketplace list" ]] || cat {shlex.quote(str(registrations))}'
-        # The step reads the installed record again after `plugin upgrade`, and a record still below
-        # the lock fails it before the pin check; so the upgrade raises it, as the real one does.
+        catalog = plugins / "cache" / "marketplaces" / "agent-skills" / "marketplace.json"
+        catalog.parent.mkdir(parents=True)
+        download = shlex.quote(json.dumps({"name": "agent-skills", "plugins": []}) + "\n")
+        write_catalog = (
+            '[[ "${1-} ${2-} ${3-} ${4-}" != "plugin marketplace update agent-skills" ]]'
+            f" || printf %s {download} > {shlex.quote(str(catalog))}"
+        )
         raise_record = f'[[ "${{1-}} ${{2-}}" != "plugin upgrade" ]] || printf %s {shlex.quote(record("2.0.0"))} > {shlex.quote(str(installed))}'
-        tool(self.checkout / "shims" / "omp", "marketplace", f"{list_registrations}\n{raise_record}")
+        tool(self.checkout / "shims" / "omp", "marketplace", f"{list_registrations}\n{write_catalog}\n{raise_record}")
         tool(self.checkout / "devbox" / "sami-devbox-check", "pin check")
-        # After its omp calls follow restores the lock with `git checkout`. This git fails as git
-        # does outside a repository, so follow writes the lock back itself and no git runs.
         executable(self.bin / "git", "#!/bin/bash\nexit 128\n")
 
         def run(what: str) -> dict[str, list[str]]:
@@ -892,7 +832,6 @@ class InstallLock(unittest.TestCase):
         self.finish(shim, "shims/knives")
         self.assertEqual(shim.returncode, 127, self.describe())
         self.assertIn(f"exited 124 without knives {PIN} in place", shim.stderr(), self.describe())
-        # mise stops at the TERM, so the unused grace covers the shim's `mise which` tries and poll.
         self.assertLess(shim.elapsed, INSTALL_CAP + KILL_GRACE, self.describe())
         failed = Path(f"{self.lock}.failed")
         self.assertTrue(failed.is_file(), self.describe())

@@ -1,36 +1,17 @@
 #!/bin/bash
-# Wrapper: use venv basedpyright if available, else fall back to mise
-# Searches: $VIRTUAL_ENV > walk up from cwd to find .venv > mise
 
-# Check $VIRTUAL_ENV first (most explicit signal)
 if [[ -n "$VIRTUAL_ENV" && -x "$VIRTUAL_ENV/bin/basedpyright" ]]; then
     exec "$VIRTUAL_ENV/bin/basedpyright" "$@"
 fi
 
-# Walk up from cwd to find nearest .venv with the binary
 dir="$PWD"
 while [[ "$dir" != "/" ]]; do
     if [[ -x "$dir/.venv/bin/basedpyright" ]]; then
         exec "$dir/.venv/bin/basedpyright" "$@"
     fi
-    dir="$(dirname "$dir")"
+    dir="$(command -p dirname -- "$dir")" || break
 done
 
-# mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
-# (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
-# temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
-# path under HOME names nothing. Sets, once per process:
-#   _mise_bin     mise on PATH, else the dotfiles checkout's bin/mise, else the
-#                 mise the shims in a data dir link to (a copy or a worktree of
-#                 the checkout has no bin/, which is not committed)
-#   _mise_config  mise's global configuration: MISE_GLOBAL_CONFIG_FILE, else the
-#                 file under HOME when it is readable, else the checkout's
-#                 mise.toml, which installers link that file to
-#   _mise_datas   the data dirs a tool may be installed in: MISE_DATA_DIR and mise's
-#                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
-#                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
-#   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
-# The checkout is DOTFILES_DIR, else the one this file's own path is in.
 mise_paths() {
     local IFS=$' \t\n'
     local self dotfiles home dir data seen=""
@@ -59,7 +40,6 @@ mise_paths() {
         all=("$MISE_DATA_DIR" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
     else
         all=("${HOME:-}/.mise" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
-        # With HOME unset, ~ is the uid's home in the passwd database, which HOME does not move.
         local HOME
         unset HOME
         home=~
@@ -86,11 +66,6 @@ mise_paths() {
     : "${_mise_data:=${_mise_datas[0]:-}}"
 }
 
-# mise.toml's [env] `_.path` puts this shims dir first in every PATH mise builds, ahead of the tool
-# dir `mise exec` adds, so the `mise exec` below finds shims/basedpyright again: from 2026-11-02 a
-# basedpyright or pyright with no venv's ran shim and mise in turn, in one process, until killed.
-# mise execs in place, so a visit in the process that set DOTFILES_BASEDPYRIGHT_SHIM is mise's; it
-# runs the first basedpyright on mise's PATH that is neither a shims/ copy nor mise's own shim.
 if [[ "${DOTFILES_BASEDPYRIGHT_SHIM:-}" == "$$" ]]; then
     self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")" found=""
     IFS=':' read -ra dirs <<< "$PATH"
@@ -105,11 +80,6 @@ if [[ "${DOTFILES_BASEDPYRIGHT_SHIM:-}" == "$$" ]]; then
     exec "$found" "$@"
 fi
 
-# Fall back to mise. mise exec resolves the bare name on PATH, putting first only the tool dirs it
-# adds itself; an install dir already on PATH without mise's record of adding it counts as the
-# caller's, so this shim, ahead of it, would win and mise would exec it again, forever. mise
-# therefore starts from PATH without the install dirs of any of mise's data dirs, given mise's
-# configuration (mise_paths).
 mise_paths
 mise_path=""
 IFS=':' read -ra dirs <<< "$PATH"

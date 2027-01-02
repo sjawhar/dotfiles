@@ -15,10 +15,12 @@ import fcntl
 import shutil
 import stat
 import subprocess
-import tempfile
+import sys
 import time
 import unittest
 from pathlib import Path
+
+from bounded_launch import BoundedTestCase, write_executable
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "knives"
@@ -78,8 +80,6 @@ minimum_release_age_excludes = [
 "github:sjawhar/knives" = "{version}"  # keep equal to the plugin tag
 """
 
-# A knives build. `gh` without the depth marker re-enters through the shim in this pid, as a
-# direct `knives gh` does through shims/gh; `--nested` starts knives again as a child process.
 KNIVES = r"""
 if [[ "${{1:-}}" == gh && -z "${{STUB_GH_DEPTH:-}}" ]]; then
     STUB_GH_DEPTH=1 exec "$STUB_SHIM" "$@"
@@ -103,10 +103,9 @@ def write_stub(directory: Path, name: str, body: str) -> Path:
     return path
 
 
-class ShimFixture(unittest.TestCase):
+class ShimFixture(BoundedTestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
+        super().setUp()
         self.stub_dir = self.root / "bin"
         write_stub(self.stub_dir, "mise", MISE_WHICH)
         self.mise_data = self.root / ".mise"
@@ -114,9 +113,7 @@ class ShimFixture(unittest.TestCase):
         self.stale_dir = installs / "1.0.0" / "bin"
         write_stub(self.stale_dir, "knives", KNIVES.format(label="STALE"))
         write_stub(installs / "2.0.0" / "bin", "knives", KNIVES.format(label="PINNED"))
-        # DOTFILES_DIR names a checkout with no mise.toml: under this HOME, which holds no mise
-        # configuration until a case writes one, the shim would otherwise read the pin of the
-        # checkout it is in (shims/tests/test_shim_moved_home.py) and run this machine's knives.
+        (self.root / ".git").mkdir()
         self.env = {
             "HOME": str(self.root),
             "DOTFILES_DIR": str(self.root),
@@ -124,32 +121,23 @@ class ShimFixture(unittest.TestCase):
             "STUB_SHIM": str(SHIM),
         }
 
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
     def run_shim(
         self,
         *path_dirs: Path,
         args: tuple[str, ...] = ("--version",),
         stdin: str = "",
         extra_env: dict[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Runs the shim with PATH = stub dir, `path_dirs` (SHIM.parent where given), system dirs."""
+        """Runs the shim with PATH = stub dir, `path_dirs` (SHIM.parent where given), system dirs. A run past
+        LOOP_TIMEOUT fails the test: the shim re-entered itself or waited on mise."""
         path = ":".join([str(self.stub_dir), *map(str, path_dirs), "/usr/bin", "/bin"])
-        try:
-            return subprocess.run(
-                [str(SHIM), *args],
-                input=stdin,
-                capture_output=True,
-                text=True,
-                env={**self.env, "PATH": path, **(extra_env or {})},
-                check=False,
-                timeout=LOOP_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired:
-            pass
-        self.fail(
-            f"shims/knives was still running after {LOOP_TIMEOUT}s: it re-entered itself or waited on mise"
+        return self.launch(
+            [str(SHIM), *args],
+            cwd=cwd,
+            env={**self.env, "PATH": path, **(extra_env or {})},
+            input=stdin,
+            timeout=LOOP_TIMEOUT,
         )
 
 
@@ -222,6 +210,27 @@ class KnivesShim(ShimFixture):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
 
+    def test_mises_own_shim_past_the_shim_is_not_a_local_build(self) -> None:
+        """mise's shim reads every tool's config before it execs the pin: seconds a call on a
+        busy pod (sami-devpods, 2026-12-31: 2.6 to 5.0 s in 7 traced gh calls). The shim reads a
+        relative MISE_SHIMS_DIR from /, as it reads a relative shared install dir."""
+        linked = self.root / "linked-shims"
+        linked.mkdir()
+        (linked / "knives").symlink_to(self.stub_dir / "mise")
+        named = self.root / "named-shims"
+        write_stub(named, "knives", KNIVES.format(label="MISE-SHIM"))
+        alias = self.root / "alias-of-named-shims"
+        alias.symlink_to(named)
+        for name, directory, env in (
+            ("a link to mise", linked, {}),
+            ("a file in MISE_SHIMS_DIR", named, {"MISE_SHIMS_DIR": str(named)}),
+            ("a PATH entry through a link", alias, {"MISE_SHIMS_DIR": str(named)}),
+        ):
+            with self.subTest(shim=name):
+                result = self.run_shim(SHIM.parent, directory, extra_env=env, cwd=self.root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+
     def test_knives_gh_re_entering_through_its_gh_shim_runs(self) -> None:
         """`knives gh` execs shims/gh, which execs `knives gh` again: two entries in one pid."""
         result = self.run_shim(SHIM.parent, args=("gh", "pr", "view"))
@@ -247,6 +256,118 @@ class KnivesShim(ShimFixture):
         self.assertEqual(result.stdout, "")
         self.assertIn("is not installed", result.stderr)
         self.assertIn("mise did not resolve the pinned github:sjawhar/knives", result.stderr)
+
+
+class KnivesShimPinPrecedence(BoundedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.checkout = self.root / "checkout"
+        self.shim = self.checkout / "shims" / "knives"
+        self.shim.parent.mkdir(parents=True)
+        shutil.copy2(SHIM, self.shim)
+        (self.checkout / ".git").mkdir()
+        (self.checkout / "mise.toml").write_text(PIN_CONFIG.format(version="2.0.0"), encoding="utf-8")
+        self.global_config = self.root / "global.toml"
+        self.global_config.write_text('[settings]\nauto_install = false\n', encoding="utf-8")
+        system_config = self.root / "system.toml"
+        system_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        data = self.root / "mise"
+        installs = data / "installs" / "github-sjawhar-knives"
+        write_stub(installs / "1.0.0" / "bin", "knives", 'echo "knives 1.0.0"')
+        self.pinned = write_stub(installs / "2.0.0" / "bin", "knives", 'echo "knives 2.0.0"')
+        self.stub_mise = self.root / "bin" / "mise"
+        write_executable(self.stub_mise, f"#!{sys.executable}\n" + """\
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+tool = "github:sjawhar/knives"
+requested = sys.argv[-1]
+Path(os.environ["STUB_MISE_LOG"]).write_text(f"{os.environ['MISE_GLOBAL_CONFIG_FILE']}\\n{requested}\\n")
+assert sys.argv[1:-1] == ["which", "-C", "/", "knives", "--tool"]
+assert requested == tool or requested.startswith(f"{tool}@")
+pin = requested[len(tool) + 1:] if requested != tool else ""
+if not pin:
+    for config in ("MISE_GLOBAL_CONFIG_FILE", "MISE_SYSTEM_CONFIG_FILE"):
+        tools = tomllib.loads(Path(os.environ[config]).read_text()).get("tools", {})
+        value = tools.get(tool)
+        pin = value.get("version") if isinstance(value, dict) else value
+        if pin:
+            break
+if not pin:
+    sys.exit("mise found no Knives pin")
+if pin == "2.0.0" and (alternate := os.environ.get("STUB_ALTERNATE_INSTALL")):
+    print(alternate)
+else:
+    print(Path(os.environ["MISE_DATA_DIR"]) / "installs" / "github-sjawhar-knives" / pin / "bin" / "knives")
+""")
+        self.mise_log = self.root / "mise-called"
+        self.env = {
+            "HOME": str(self.root),
+            "PATH": f"{self.stub_mise.parent}:{self.shim.parent}:/usr/bin:/bin",
+            "MISE_DATA_DIR": str(data),
+            "MISE_GLOBAL_CONFIG_FILE": str(self.global_config),
+            "MISE_SYSTEM_CONFIG_FILE": str(system_config),
+            "STUB_MISE_LOG": str(self.mise_log),
+        }
+
+    def assert_version(self, version: str, *, uses_mise: bool = False, **env: str) -> None:
+        result = self.launch([str(self.shim), "--version"], env={**self.env, **env})
+        self.assertEqual((result.returncode, result.stdout), (0, f"knives {version}\n"), result.stderr)
+        self.assertEqual(self.mise_log.exists(), uses_mise)
+
+    def test_box_uses_dotfiles_dir_pin_before_system_pin(self) -> None:
+        other = self.root / "other-checkout"
+        other.mkdir()
+        (other / ".git").write_text("gitdir: ../checkout/.git/worktrees/other\n", encoding="utf-8")
+        shutil.copy2(self.checkout / "mise.toml", other / "mise.toml")
+        (self.checkout / "mise.toml").write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("2.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(other))
+
+    def test_uses_shim_checkout_when_dotfiles_dir_is_unset(self) -> None:
+        self.assert_version("2.0.0")
+
+    def test_box_uses_shim_checkout_over_baked_snapshot(self) -> None:
+        image = self.root / "image-dotfiles"
+        image.mkdir()
+        (image / "mise.toml").write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("2.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+
+    def test_host_keeps_global_pin_over_checkout_pin(self) -> None:
+        self.global_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("1.0.0", DOTFILES_DIR=str(self.checkout))
+
+    def test_box_keeps_global_pin_when_dotfiles_dir_names_the_image(self) -> None:
+        image = self.root / "image-dotfiles"
+        image.mkdir()
+        (image / "mise.toml").write_text(PIN_CONFIG.format(version="2.0.0"), encoding="utf-8")
+        self.global_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("1.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+
+    def test_box_without_checkout_pin_still_asks_mise(self) -> None:
+        (self.checkout / ".git").rmdir()
+        image = self.root / "image-dotfiles"
+        image.mkdir()
+        (image / "mise.toml").write_text("[tools]\n", encoding="utf-8")
+        self.assert_version("1.0.0", uses_mise=True, AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+
+    def test_host_leaves_table_form_global_pin_to_mise(self) -> None:
+        self.global_config.write_text('[tools."github:sjawhar/knives"]\nversion = "1.0.0"\n', encoding="utf-8")
+        self.assert_version("1.0.0", uses_mise=True, DOTFILES_DIR=str(self.checkout))
+
+    def test_box_mise_lookup_keeps_global_settings_and_uses_checkout_version(self) -> None:
+        image_bin = self.root / "image-dotfiles" / "bin"
+        image_bin.mkdir(parents=True)
+        shutil.copy2(self.stub_mise, image_bin / "mise")
+        alternate = self.pinned.rename(self.root / "alternate-knives")
+        self.assert_version(
+            "2.0.0", uses_mise=True, AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image_bin.parent),
+            PATH=f"{self.shim.parent}:/usr/bin:/bin", STUB_ALTERNATE_INSTALL=str(alternate),
+        )
+        self.assertEqual(
+            self.mise_log.read_text(encoding="utf-8"), f"{self.global_config}\ngithub:sjawhar/knives@2.0.0\n"
+        )
 
 
 class KnivesShimWithoutMise(ShimFixture):
@@ -297,6 +418,61 @@ class KnivesShimWithoutMise(ShimFixture):
         result = self.run_pinned(STUB_PIN_MISSING="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "DEFAULT-DIR knives --version\nstdin: \n")
+
+    def test_the_pin_installed_only_in_a_shared_install_dir_runs_without_mise(self) -> None:
+        """An image keeps its tools in MISE_SHARED_INSTALL_DIRS (/opt/mise/installs), outside the
+        session's data dir; mise finds them there, and so does the shim. A relative entry is read
+        from /, as the `mise which -C /` the shim runs reads it (mise 2026.8.12 reads one from its
+        working directory, and -C / makes that /)."""
+        shared = self.root / "image-installs"
+        write_stub(shared / "github-sjawhar-knives/3.0.0/bin", "knives", KNIVES.format(label="SHARED"))
+        self.write_pin("3.0.0")
+        for name, setting in (
+            ("absolute", f"{self.root / 'no-such-dir'}:{shared}"),
+        ):
+            with self.subTest(setting=name):
+                result = self.run_shim(
+                    SHIM.parent,
+                    self.stale_dir,
+                    extra_env={"STUB_MISE_LOG": str(self.mise_log), "STUB_PIN_MISSING": "1",
+                               "MISE_SHARED_INSTALL_DIRS": setting},
+                    cwd=self.root,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "SHARED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0)
+
+    def test_a_stale_shared_install_dir_on_path_still_reaches_the_pin(self) -> None:
+        """However the setting or the PATH entry spells the dir."""
+        shared = self.root / "image-installs"
+        stale = write_stub(shared / "github-sjawhar-knives/1.0.0/bin", "knives", KNIVES.format(label="STALE")).parent
+        link = self.root / "link-to-installs"
+        link.symlink_to(shared)
+        for name, setting, entry in (
+            ("as set", str(shared), stale),
+            ("through a link", str(link), stale),
+            ("a PATH entry through a link", str(shared), link / "github-sjawhar-knives/1.0.0/bin"),
+        ):
+            with self.subTest(spelling=name):
+                result = self.run_shim(
+                    SHIM.parent,
+                    entry,
+                    extra_env={"STUB_MISE_LOG": str(self.mise_log), "MISE_SHARED_INSTALL_DIRS": setting},
+                    cwd=self.root,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0)
+
+    def test_a_stale_install_dir_on_path_reaches_the_pin_however_mise_data_dir_is_spelled(self) -> None:
+        link = self.root / "link-to-data"
+        link.symlink_to(self.mise_data)
+        for name, setting in (("through a link", str(link)),):
+            with self.subTest(spelling=name):
+                result = self.run_pinned(MISE_DATA_DIR=setting)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0)
 
     def test_a_path_mise_resolved_once_is_reused_when_mise_later_fails(self) -> None:
         elsewhere = self.root / "elsewhere"

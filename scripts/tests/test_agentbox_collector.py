@@ -74,7 +74,7 @@ class AgentboxBoxEnd(unittest.TestCase):
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
 
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(self.temp_dir.cleanup)
         self.root = Path(self.temp_dir.name)
         self.home = self.root / "home"
@@ -87,13 +87,6 @@ class AgentboxBoxEnd(unittest.TestCase):
             path.mkdir(parents=True)
         self.stubs = self.root / "bin"
         self.stubs.mkdir()
-        # Nothing here reaches the host. `ps -a --filter name=^<box>$` names a container listed in
-        # $STUB_CONTAINERS, and for a box named in $STUB_PS_FAIL exits 1 with no output: docker could
-        # not be asked. `inspect` answers the state this test gave the containers, running by
-        # default. `rm` logs its arguments to $STUB_DOCKER_RM and forgets the container. `image ls`
-        # answers the images in $STUB_IMAGES, none by default. `run` logs its arguments to
-        # $STUB_DOCKER_RUN and does what remove_tree's root container does: the real find deletes
-        # everything under each `--mount` source, which $STUB_ROOT_OWNED does not stop (root's).
         write_stub(self.stubs, "docker", r'''
 if [[ "${1:-}" == inspect ]]; then
     fmt=""; name=""
@@ -150,19 +143,12 @@ if [[ -n "$want" ]]; then
 fi
 cat "$STUB_CONTAINERS"
 exit 0''')
-        # `systemctl --user list-units` answers the units in $STUB_UNITS, one per line as
-        # `--plain --no-legend` prints them; every call is logged.
         write_stub(self.stubs, "systemctl",
                    'printf "%s\\n" "$*" >>"$STUB_SYSTEMCTL"; [[ " $* " == *" list-units "* ]] && cat "$STUB_UNITS" 2>/dev/null; exit 0')
         write_stub(self.stubs, "tmux", 'exit 0')
         write_stub(self.stubs, "envoy", 'exit 0')
         write_stub(self.stubs, "agent-secrets", 'printf "%s\\n" "$*" >>"$STUB_SECRETS"; exit 0')
         write_stub(self.stubs, "mountpoint", 'exit 1')
-        # `rm` and `find` are the real ones, except on a path under $STUB_RM_FAIL, which rm leaves
-        # in place and fails on (as on a file it may not remove), and under $STUB_FIND_FAIL, which
-        # find says it cannot read and fails on. Both work as root, where file modes do not. While
-        # the path $STUB_ROOT_OWNED is there, rm fails on it and on each directory that holds it,
-        # and removes nothing, as for a file a box's root made: only the `docker run` stub removes it.
         write_stub(self.stubs, "rm", '''for a in "$@"; do
     if [[ -n "${STUB_RM_FAIL:-}" && "$a" == "$STUB_RM_FAIL"* ]]; then
         echo "rm: cannot remove '$a': Operation not permitted" >&2; exit 1
@@ -194,17 +180,13 @@ else
 fi
 if (( deny )); then echo "find: '$STUB_FIND_DENY': Permission denied" >&2; exit 1; fi
 exit "$rc"''')
-        # No test may mount or unmount anything for real: sudo only logs.
         write_stub(self.stubs, "sudo", 'printf "%s\\n" "$*" >>"$STUB_SUDO"; exit "${STUB_SUDO_RC:-1}"')
         for name in ("STUB_CONTAINERS", "STUB_SECRETS", "STUB_SUDO", "STUB_CONTAINER_STATE",
                      "STUB_CONTAINER_RC", "STUB_CONTAINER_OOM", "STUB_PS_FAIL", "STUB_DOCKER_RM",
                      "STUB_SYSTEMCTL", "STUB_IMAGES", "STUB_DOCKER_RUN"):
             (self.root / name).write_text("", encoding="utf-8")
-        # `docker inspect -f {{.State.FinishedAt}}` answers this file; absent, an old end time.
         self.finished = self.root / "STUB_CONTAINER_FINISHED"
         self.env = {
-            # These tests run INSIDE a box themselves, and the script takes its in-box paths when
-            # it finds the box identity file; pointed at a path that does not exist.
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
             "HOME": str(self.home),
@@ -218,7 +200,6 @@ exit "$rc"''')
             "AGENTBOX_DISK": "0",
             "AGENTBOX_COLLECT_LOG_DIR": str(self.root / "collect-logs"),
             "XDG_STATE_HOME": str(self.root / "state"),
-            # collect_start's private copy goes here, never in the host's /tmp.
             "TMPDIR": str(self.root),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             **{name: str(self.root / name) for name in (
@@ -229,10 +210,8 @@ exit "$rc"''')
             "STUB_UNITS": str(self.root / "STUB_UNITS"),
         }
         self.idle_process()
-        # Paths unprivileged() gives to another uid than the scratch one (make_foreign).
         self.foreign_paths: list[Path] = []
 
-    # ── fixtures ────────────────────────────────────────────────────────────────────────────
     def run_bash(self, script: str, extra_env: dict[str, str] | None = None, *,
                  unprivileged: bool = False) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -362,7 +341,6 @@ exit "$rc"''')
                 except OSError:
                     pass
 
-    # ── the record ──────────────────────────────────────────────────────────────────────────
     def test_a_box_is_stamped_with_its_session_name_creation_time_command_and_launcher(self) -> None:
         box = "agentbox-0123456789ab"
         result = self.run_bash(f'box_record_write {box} "" omp --resume "/a path/_{SID}.jsonl"\necho "pid=$BASHPID"')
@@ -374,14 +352,10 @@ exit "$rc"''')
         self.assertRegex(fields["created"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIn("--resume", fields["command"])
         self.assertIn("_%s.jsonl" % SID, fields["command"])
-        # The launcher is the process that wrote the record, with its start time, so a pid used
-        # again after it is not taken for it.
         self.assertEqual(f"pid={fields['launcher']}", result.stdout.strip())
         self.assertRegex(fields["launcher_start"], r"^[0-9]+$")
         self.assertEqual(len(record.read_text(encoding="utf-8").splitlines()), 6,
                          "a command with a space or a newline in it stays on one line")
-        # The id the box's omp reports (box_session_id) lands in the record, and only the first:
-        # a box runs one session.
         self.assertEqual(self.run_bash(f"box_record_session {box} {SID}").returncode, 0)
         self.assertEqual(self.run_bash(f"box_record_session {box} {OTHER_SID}").returncode, 0)
         self.assertEqual(self.run_bash(f"box_record_get {box} session").stdout.strip(), SID)
@@ -421,21 +395,18 @@ exit "$rc"''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"rm -fv {box}", self.stub_log("STUB_DOCKER_RM"))
         self.assertEqual(self.gone(box), [], result.stdout + result.stderr)
-        # A cache that will not go is said with its command, and the rest of the box still goes.
         self.leftover(box, hours=0)
         self.set_containers(box)
         result = self.run_bash(f"remove_doctor_box {box}", {"STUB_RM_FAIL": str(self.cache / box)})
         self.assertIn(f"removing {box}'s cache {self.cache / box} failed", result.stderr)
         self.assertEqual(self.gone(box), [str(self.cache / box)], result.stdout + result.stderr)
 
-    def test_a_box_with_no_image_gets_no_record(self) -> None:
-        """`--disk 0`: `open_box_disk` deliberately leaves the images directory absent, and such
-        a box has no image to orphan, so the record is skipped rather than made — making that
-        directory is what `scripts/tests/test_agentbox_limits.py` fails on."""
+    def test_record_writer_does_not_create_a_missing_records_directory(self) -> None:
+        """Storage setup creates the default directory; the record writer does not."""
         shutil.rmtree(self.disks)
         result = self.run_bash('box_record_write agentbox-nodisk000001 "" omp')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.disks.exists(), "a box with no image makes no images directory")
+        self.assertFalse(self.disks.exists(), "record writer created a missing records directory")
 
     def test_an_exit_is_recorded_once_however_many_times_it_is_tried(self) -> None:
         """The launcher, close_box and the collector each try; the tally gets one row."""
@@ -448,7 +419,6 @@ exit "$rc"''')
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(self.exits_tally().count(box), 1, self.exits_tally())
 
-    # ── the end of a box ────────────────────────────────────────────────────────────────────
     def test_end_deletes_everything_even_unpushed_clones(self) -> None:
         """A box whose clone holds a commit no remote has, a stash and an uncommitted change, and
         whose home holds a file the session wrote. Its end deletes all of it, keeps nothing for
@@ -470,7 +440,6 @@ exit "$rc"''')
         self.assertIn(box, self.exits_tally())
         self.assertIn("unenroll --helper --enrollment enr-own", self.stub_log("STUB_SECRETS"))
         self.assertIn(f"--user stop agentbox-tmux-{box}", self.stub_log("STUB_SYSTEMCTL"))
-        # A container that is still running after the wait is removed by force, with its volume.
         self.leftover(box, hours=0)
         self.set_containers(box)
         self.set_container_state("running")
@@ -496,11 +465,8 @@ exit "$rc"''')
         write_stub(dot / "scripts", "envoy-nats-seed", "exit 1")
         write_stub(dot / "scripts", "agentbox",
                    'printf "%s pane=[%s]\\n" "$*" "${TMUX_PANE:-}" >>"$COLLECT_CALLS"; exit 0')
-        # The real snapshot, which writes the box's private Docker config and its (empty) bind
-        # list into the fixture's box tree, and a fixture secretsd socket for mount_args, which
-        # refuses a box with none: this test reads mount_args' real work, and neither the host's
-        # ~/.docker nor its secretsd may decide it (a Legion pod has neither).
         (dot / "scripts" / "agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts" / "agentbox-docker-snapshot")
+        (dot / "scripts" / "agentbox-exec-recovery.py").symlink_to(DOTFILES / "scripts" / "agentbox-exec-recovery.py")
         write_stub(dot / "scripts", "on-google-vm", "exit 1")
         write_stub(dot / "scripts", "omp-session-live", "exit 1")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
@@ -533,7 +499,6 @@ exit "$rc"''')
         self.assertEqual(sorted(p.name for p in (box / "home").iterdir()), [], "the new box's home starts empty")
         self.assertNotIn("last box left", result.stderr)
 
-    # ── the collector ───────────────────────────────────────────────────────────────────────
     def test_collector_deletes_a_leftover_in_every_place_it_left(self) -> None:
         """A box whose launcher a SIGKILL ended and whose container exited: its directory with
         an unpushed clone, its image, record and `.exit` marker, its cache (read-only inside, as Go
@@ -587,7 +552,6 @@ exit "$rc"''')
         (self.run_base / OLD / "enrollment-session").write_text(f"{SID}\n", encoding="utf-8")
         (self.run_base / OLD / "enrollment-session").chmod(0)
         age(self.run_base / OLD, 2)
-        # Root reads a file of mode 000: as root, this runs as a scratch uid that owns the fixture.
         result = self.run_bash("cmd_collect", unprivileged=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("unenroll", self.stub_log("STUB_SECRETS"))
@@ -953,7 +917,7 @@ exit "$rc"''')
                 self.forget(OLD)
                 self.leftover(OLD)
                 runc.mkdir()
-                age(self.run_base / OLD, 2)  # the new directory made its parent young
+                age(self.run_base / OLD, 2)
                 result = self.collect(env)
                 said = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, said)
@@ -995,7 +959,6 @@ exit "$rc"''')
         find names a directory of mode 000, 100 or 111 itself, and the entries of one of mode 400 or
         600, which it may list but not enter."""
         cases = {
-            # name: (mode, nested, young, removed, directories opened)
             "mode 000 (a permission-error test's leaf)": (0o000, False, False, True, 1),
             "mode 111": (0o111, False, False, True, 1),
             "mode 100": (0o100, False, False, True, 1),
@@ -1009,7 +972,6 @@ exit "$rc"''')
                 self.forget(OLD)
                 self.leftover(OLD)
                 made = self.shut(OLD, mode, nested=nested, young=young)
-                # Root reads a directory of mode 000: as root, this runs as a scratch uid that owns the fixture.
                 result = self.run_bash("cmd_collect", unprivileged=True)
                 said = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, said)
@@ -1114,7 +1076,7 @@ exit "$rc"''')
         self.leftover(OLD)
         foreign.mkdir(parents=True)
         (foreign / "verdict.json").write_text("{}\n", encoding="utf-8")
-        made = self.shut(OLD, 0o000)  # ages the whole box, the other user's directory included
+        made = self.shut(OLD, 0o000)
         foreign.chmod(0o000)
         self.make_foreign(foreign)
         result = self.run_bash("cmd_collect", unprivileged=True)
@@ -1158,7 +1120,6 @@ exit "$rc"''')
         other_gids = field("Gid", lambda _: "Gid:\t0\t0\t0\t0")
         capability = field("CapPrm", lambda _: "CapPrm:\t0000000800000000")
         cases = {
-            # name: (status change, cgroup, env, removed, the words the pass says)
             "a nested pid namespace": (nested, None, {}, True, "process 6161 (it is in another pid namespace)"),
             "a nested pid namespace with gid 0 (kind's metrics-server)": (
                 both(nested, other_gids), None, {}, True, "process 6161 (it is in another pid namespace)"),
@@ -1171,8 +1132,6 @@ exit "$rc"''')
             "other gids in the manager's slice but not its init.scope": (
                 other_gids, f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/x.scope", {}, False,
                 "cannot tell whether a process stands in it: process 6161"),
-            # A stated limit, not a rule: a process that is not dumpable has a root-owned /proc entry, so
-            # the walk takes it for another user's (forward and gpg-agent are such, always running).
             "not dumpable": (None, None, {"STUB_FIND_ROOT_OWNED": str(self.proc / "6161")}, True, None),
         }
         for name, (change, cgroup, env, removed, said_words) in cases.items():
@@ -1203,9 +1162,6 @@ exit "$rc"''')
             "an open file": ("fd/3", self.boxes / OLD / "repo" / "build.log", "holds a file in it open"),
             "an open file since deleted": ("fd/4", f"{self.boxes / OLD / 'repo' / 'gone.log'} (deleted)",
                                            "holds a file in it open"),
-            # The kernel names an open directory that is gone with " (deleted)" after its path. The box's
-            # own directory, or its run dir, held open that way still holds the box. A file under the
-            # box does not pin the strip (`<box>/x (deleted)` is under `<box>` either way); these do.
             "the box's directory, held open since deleted": ("fd/6", f"{self.boxes / OLD} (deleted)",
                                                              "holds a file in it open"),
             "its run dir, held open since deleted": ("fd/7", f"{self.run_base / OLD} (deleted)",
@@ -1351,7 +1307,6 @@ exit "$rc"''')
         self.assertTrue(calls.exists(), "the launch started no collector")
         self.assertEqual(calls.read_text(encoding="utf-8").strip(), "collect pane=[]")
 
-    # ── the session's broker enrollment ─────────────────────────────────────────────────────
     def enrolled(self, box: str, session: str, *, owner: bool = False) -> None:
         """A box as enroll_box leaves it: its enrollment id and the session it enrolled for, and
         the session key dir whose `owner` names the last box that enrolled."""
@@ -1379,8 +1334,8 @@ exit "$rc"''')
         so the waiter read "nobody came back"."""
         live, duplicate = "agentbox-live00000001", "agentbox-dup000000002"
         self.enrolled(live, SID)
-        self.enrolled(duplicate, SID, owner=True)  # the duplicate enrolled last: owner is its own
-        self.set_containers(live)                  # and the ORIGINAL is the one still running
+        self.enrolled(duplicate, SID, owner=True)
+        self.set_containers(live)
         result = self.run_bash(f"unenroll_box {duplicate}\nwait", {"AGENTBOX_UNENROLL_GRACE": "0"})
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.unenroll_log()
@@ -1419,12 +1374,10 @@ exit "$rc"''')
         found = self.run_bash(f"session_live_box {SID} {mine}")
         self.assertEqual(found.returncode, 0, found.stderr)
         self.assertEqual(found.stdout.strip(), live)
-        # Its own box never counts, and neither does another session's: the answer is `none`.
         self.set_containers(mine)
         for sid in (SID, OTHER_SID):
             found = self.run_bash(f"session_live_box {sid} {mine}")
             self.assertEqual((found.returncode, found.stdout), (1, "none\n"), found.stderr)
-        # With no session to look for, there is no answer.
         found = self.run_bash(f'session_live_box "" {mine}')
         self.assertEqual((found.returncode, found.stdout), (2, ""), found.stderr)
 
@@ -1459,10 +1412,9 @@ exit "$rc"''')
         record = self.run_base / folder / "enrollment-session"
         record.unlink()
         record.mkdir()
-        (record / "entry").write_text("", encoding="utf-8")  # a directory with an entry has a size
+        (record / "entry").write_text("", encoding="utf-8")
         (self.run_base / locked / "enrollment-session").chmod(0)
         self.set_containers(folder, locked, mine)
-        # Root reads a file of mode 000: as root, this runs as a scratch uid that owns the fixture.
         found = self.run_bash(f"session_live_box {SID} {mine}", unprivileged=True)
         self.assertEqual((found.returncode, found.stdout), (2, ""), found.stderr)
         self.enrolled(live, SID)

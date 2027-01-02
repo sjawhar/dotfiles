@@ -1,16 +1,4 @@
 #!/bin/bash
-# Chat hub (docs/plans/2026-10-03-chat-hub-design.md): Tuwunel plus one mautrix bridge
-# per network, on the hub machine only. Role-specific, so it runs only when invoked
-# explicitly on that machine; root install.sh does not call it. Re-running converges
-# every bridge config on the values below and keeps each bridge's tokens.
-# It also registers the chat relay of dojo's Compose file (registrations/envoy-relay.yaml);
-# its url is null, so Tuwunel sends it nothing, until envoy-relay.on exists in the state
-# folder. This call writes only that file and, when it changed, the marker that makes the
-# next full run restart Tuwunel; it runs neither mise nor systemctl:
-#   env -u XDG_DATA_HOME ~/.dotfiles/installers/chathub.sh relay-registration
-# Switch the relay on, or off; each switch restarts Tuwunel, and with it every bridge, once:
-#   touch ~/.local/share/chathub/envoy-relay.on && env -u XDG_DATA_HOME ~/.dotfiles/installers/chathub.sh
-#   rm -f ~/.local/share/chathub/envoy-relay.on && env -u XDG_DATA_HOME ~/.dotfiles/installers/chathub.sh
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 # shellcheck disable=SC1091
@@ -22,12 +10,6 @@ RELAY_SWITCH="$STATE/envoy-relay.on"
 RELAY_URL="http://127.0.0.1:29342"
 RESTART_PENDING="$STATE/tuwunel-restart-pending"
 
-# The chat relay's registration. Its user namespace is Sami alone (anchored: Tuwunel matches
-# a namespace unanchored), so Tuwunel sends it each event of his rooms. Tokens are read back
-# as plain text, without mise, and a missing or unusable one is made new; both are checked
-# before anything is written, since Tuwunel stops loading registrations/ at a file it cannot
-# parse. The file is replaced only when its text changes. The marker that asks for a restart
-# is made before the file is replaced, so a run that stops partway never loses the restart.
 write_relay_registration() {
     local as_token="" hs_token="" url=null tmp
     local token_re='^[0-9a-f]{64}$'
@@ -43,7 +25,7 @@ write_relay_registration() {
         exit 1
     fi
     [ -f "$RELAY_SWITCH" ] && url="'$RELAY_URL'"
-    tmp="$(mktemp "$STATE/.envoy-relay.XXXXXX")" # mktemp makes it 0600
+    tmp="$(mktemp "$STATE/.envoy-relay.XXXXXX")"
     printf '%s\n' \
         "id: envoy-relay" \
         "url: $url" \
@@ -69,8 +51,6 @@ case "$#:${1:-}" in
     *) echo "usage: $0 [relay-registration]" >&2; exit 2 ;;
 esac
 
-# instance  appservice-port  bot  config-layout
-# The instance name is the binary's suffix: chathub/mautrix@.service runs mautrix-%i.
 BRIDGES=(
     "gmessages 29336 gmessagesbot bridgev2"
     "whatsapp 29318 whatsappbot bridgev2"
@@ -86,8 +66,6 @@ for tool in github:matrix-construct/tuwunel github:mautrix/gmessages github:maut
     github:mautrix/linkedin github:mautrix/manager; do
     "$MISE" install "$tool" >/dev/null
 done
-# chathub/login-screen runs mautrix-manager on Xvfb (it ships with the desktop) and shows it
-# through Chromium's DevTools over `forward port`; it needs no other package.
 YQ="$("$MISE" which yq)"
 
 install -d -m 0700 "$STATE"
@@ -95,10 +73,6 @@ install -d -m 0700 "$STATE/registrations"
 
 changed=()
 
-# Double puppeting: one registration whose user namespace covers the hub, so every
-# bridge can act as @sami, joining new chat rooms for him and posting what he sends
-# from his phone as him. It has no url, so Tuwunel sends it no events. The restart marker is
-# made before the file, so a run that stops partway never loses the restart.
 dp_reg="$STATE/registrations/doublepuppet.yaml"
 if [ ! -f "$dp_reg" ]; then
     touch "$RESTART_PENDING"
@@ -122,9 +96,6 @@ dp_secret="as_token:$("$YQ" '.as_token' "$dp_reg")"
 
 write_relay_registration
 
-# Render one bridge's config from its own example, then pin every value the hub
-# depends on. Assignments, not a merge: a merge would keep the example's
-# `"*": relay` permission. Tokens come from the registration step and survive reruns.
 render_bridge() {
     local name=$1 port=$2 bot=$3 layout=$4
     local dir="$STATE/$name" cfg="$STATE/$name/config.yaml" reg="$STATE/registrations/$name.yaml"
@@ -135,8 +106,6 @@ render_bridge() {
     if [ ! -f "$cfg" ] && [ "$layout" = bridgev2 ]; then
         "$MISE" exec -- "mautrix-$name" -e -c "$cfg" >/dev/null
     elif [ ! -f "$cfg" ]; then
-        # Legacy bridges have no -e; their example config ships in the repo at the
-        # release tag the binary was pinned from.
         local version
         version="$("$MISE" current "github:mautrix/$name")"
         curl -fsSL "https://raw.githubusercontent.com/mautrix/$name/v$version/example-config.yaml" -o "$cfg"
@@ -171,8 +140,6 @@ render_bridge() {
             | .bridge.backfill.forward_limits.missed.dm = -1
             | .bridge.encryption.allow = false" "$cfg"
     fi
-    # One user, so name people the way Sami's phone does. The bridges leave contact-list
-    # names out by default only so they don't leak between users of a shared bridge.
     local template=""
     case $name in
         whatsapp) template='{{or .FullName .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)' ;;
@@ -182,13 +149,10 @@ render_bridge() {
         TEMPLATE="$template" "$YQ" -i '.network.displayname_template = strenv(TEMPLATE)' "$cfg"
     fi
     chmod 600 "$cfg"
-    # A running bridge read its config at startup; one this run corrected needs a restart.
     if [ -n "$before" ] && [ "$before" != "$(sha256sum "$cfg")" ]; then
         changed+=("$name")
     fi
 
-    # The restart marker comes before the registration, so a run that stops partway never
-    # loses the restart.
     if [ ! -f "$reg" ]; then
         touch "$RESTART_PENDING"
         "$MISE" exec -- "mautrix-$name" -g -c "$cfg" -r "$reg" >/dev/null
@@ -196,7 +160,7 @@ render_bridge() {
 }
 
 for bridge in "${BRIDGES[@]}"; do
-    # shellcheck disable=SC2086 # each entry is four space-separated fields
+    # shellcheck disable=SC2086
     render_bridge $bridge
 done
 
@@ -209,8 +173,6 @@ systemctl --user daemon-reload 2>/dev/null \
     || echo "NOTE: could not reload the chat hub units (no user systemd session here?) — reload them on the hub machine."
 systemctl --user enable --now tuwunel 2>/dev/null \
     || echo "NOTE: could not enable tuwunel (no user systemd session here?) — enable it on the hub machine."
-# Tuwunel reads appservice_dir only at startup, so a new or changed registration needs one
-# restart; the marker keeps that need across runs until a restart succeeds.
 if [ -f "$RESTART_PENDING" ]; then
     if systemctl --user restart tuwunel 2>/dev/null; then
         rm -f "$RESTART_PENDING"
@@ -220,7 +182,6 @@ if [ -f "$RESTART_PENDING" ]; then
 fi
 for bridge in "${BRIDGES[@]}"; do
     name="${bridge%% *}"
-    # reenable, not enable: it moves an instance's wants-link when [Install] changes.
     { systemctl --user reenable "mautrix@$name" && systemctl --user start "mautrix@$name"; } 2>/dev/null \
         || echo "NOTE: could not enable mautrix@$name (no user systemd session here?) — enable it on the hub machine."
 done

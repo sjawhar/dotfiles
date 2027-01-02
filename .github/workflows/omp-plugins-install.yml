@@ -1,0 +1,71 @@
+name: omp-plugins-install
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "omp/plugins/package.json"
+      - "omp/plugins/bun.lock"
+      - "omp/plugins/omp-plugins.lock.json"
+      - ".github/workflows/omp-plugins-install.yml"
+  pull_request:
+    paths:
+      - "omp/plugins/package.json"
+      - "omp/plugins/bun.lock"
+      - "omp/plugins/omp-plugins.lock.json"
+      - ".github/workflows/omp-plugins-install.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: bun install --frozen-lockfile with an empty cache
+        working-directory: omp/plugins
+        run: bun install --frozen-lockfile
+      - name: omp-plugins.lock.json names each package.json plugin at its installed version
+        working-directory: omp/plugins
+        run: |
+          set -euo pipefail
+          # These two have never had a lock entry; omp loads a package.json plugin without one as enabled.
+          unlocked=" @sjawhar/pi-legion ctx-memory "
+          names="$(jq -r '.dependencies // {} | keys[]' package.json)"
+          [ -n "$names" ] || { echo "::error::package.json names no plugin, so nothing was compared"; exit 1; }
+          drift=0
+          while IFS= read -r name; do
+            manifest="node_modules/$name/package.json"
+            if [ ! -f "$manifest" ]; then
+              echo "::error::$name is in package.json, but bun installed no $manifest"
+              drift=1
+              continue
+            fi
+            installed="$(jq -r '.version // empty' "$manifest")"
+            if [ -z "$installed" ]; then
+              echo "::error::bun installed $name, but its $manifest has no version"
+              drift=1
+              continue
+            fi
+            if [ "$(jq --arg n "$name" '.plugins | has($n)' omp-plugins.lock.json)" != true ]; then
+              if [[ "$unlocked" == *" $name "* ]]; then
+                echo "$name has no lock entry, a known exception"
+              else
+                echo "::error::omp-plugins.lock.json has no entry for $name, which package.json installs"
+                drift=1
+              fi
+              continue
+            fi
+            locked="$(jq -r --arg n "$name" '.plugins[$n].version // empty' omp-plugins.lock.json)"
+            if [ "$locked" = "$installed" ]; then
+              echo "$name $locked"
+            else
+              echo "::error::omp-plugins.lock.json names $name ${locked:-with no version}, and bun installed $installed"
+              drift=1
+            fi
+          done <<<"$names"
+          exit "$drift"

@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
-# Claude Code launcher: `cld [--profile NAME] [claude args...]`.
-#
-# Picks the Claude Code profile and its model route, then execs claude through
-# scripts/agent-session, the session environment every agent launcher shares (the
-# gh-app routing include, shims-first PATH, the secrets-broker identity).
 set -euo pipefail
 
-# --- profile: CLAUDE_CONFIG_DIR is Claude Code's own profile, with its own login ---
-# --profile NAME uses .claude-profiles/NAME and links _shared into it; no flag keeps an inherited
-# CLAUDE_CONFIG_DIR, else .claude. _shared: what .gitignore tracks under .claude, plus skills,
-# output-styles and plugins.
 _canonical="${DOTFILES_DIR:-$HOME/.dotfiles}/.claude"
 _shared=(CLAUDE.md AGENTS.md settings.json mcp.json agents commands hooks project-instructions
     skills output-styles plugins)
@@ -48,21 +39,36 @@ else
     done
     unset _n
 fi
-# --- model route: the profile's own cld-settings.json ---
-# A profile's cld-settings.json is machine-local and never committed (.gitignore drops it with the
-# rest of the profile's state): it names the keys that machine has, like omp's models.local.yml,
-# e.g. {"apiKeyHelper": "secrets get --value <KEY>"}. A profile without it keeps its own login.
 _settings=()
 if [[ -f "$CLAUDE_CONFIG_DIR/cld-settings.json" ]]; then
+    python3 - "$CLAUDE_CONFIG_DIR/cld-settings.json" <<'PY' \
+        || echo "cld: could not check $CLAUDE_CONFIG_DIR/cld-settings.json for an old secrets-broker route" >&2
+import json, os, sys, tempfile
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    sys.exit(0)
+env = data.get("env") if isinstance(data, dict) else None
+names = ("AGENT_SECRETS_URL", "AGENT_SECRETS_MACHINE_IDENTITY", "AGENT_SECRETS_MACHINE_AUDIENCE")
+removed = [name for name in names if isinstance(env, dict) and name in env]
+if not removed:
+    sys.exit(0)
+for name in removed:
+    del env[name]
+fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".cld-settings.")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.chmod(temp, os.stat(path).st_mode & 0o7777)
+os.replace(temp, path)
+print(f"cld: took {', '.join(removed)} out of {path}; the session takes this machine's route", file=sys.stderr)
+PY
     _settings=(--settings "$CLAUDE_CONFIG_DIR/cld-settings.json")
 fi
 unset _canonical _shared _profile _profile_given
 
-# No Envoy or Dispatch variable is set here: the claude-envoy bridge reads the
-# profile's envoy.json (scripts/agent-session's header), and a variable exported here would
-# override that file for every profile.
-# Opt the session into the Envoy channel plugin (managed settings allowlist the
-# legion-plugins marketplace); channel events reach the model as <channel> messages.
 exec "${DOTFILES_DIR:-$HOME/.dotfiles}/scripts/agent-session" \
     claude --dangerously-skip-permissions --channels plugin:claude-envoy@legion-plugins \
     ${_settings[@]+"${_settings[@]}"} "${_args[@]}"

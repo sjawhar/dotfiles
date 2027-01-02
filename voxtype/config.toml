@@ -1,51 +1,19 @@
-# Voxtype Configuration
-#
-# Location: ~/.config/voxtype/config.toml
-# All settings can be overridden via CLI flags
-
-# State file for external integrations (Waybar, polybar, etc.)
-# Use "auto" for default location ($XDG_RUNTIME_DIR/voxtype/state),
-# a custom path, or "disabled" to turn off. The daemon writes state
-# ("idle", "recording", "transcribing") to this file whenever it changes.
-# Required for `voxtype record toggle` and `voxtype status` commands.
 state_file = "auto"
 
-# Transcription engine. "deepgram" = cloud streaming WebSocket STT.
-# Switch to "whisper" to use the [whisper] backend (Groq remote / local Vulkan).
 engine = "deepgram"
 
 [hotkey]
-# Disabled - using COSMIC keyboard shortcut with `voxtype record toggle` instead
 enabled = false
 
-# Modifier key to select secondary model (evdev input mode only)
-# When held while pressing the hotkey, uses whisper.secondary_model instead
-# Example: model_modifier = "LEFTSHIFT"  # Shift+hotkey uses secondary model
-# model_modifier = "LEFTSHIFT"
-
 [audio]
-# Audio input device ("default" uses system default)
-# List devices with: pactl list sources short
 device = "default"
 
-# Sample rate in Hz (whisper expects 16000)
 sample_rate = 16000
 
-# Maximum recording duration in seconds (safety limit)
 max_duration_secs = 900
 
-# Stop a recording whose microphone sends no sound at all, which is what the
-# DJI receiver does when it is switched off: the daemon then records, streams
-# it to Deepgram and pastes nothing, and the dictation is gone. 29 of the
-# 22,889 saved recordings are bit-exact silence, 6 of them in November 2026.
-# The recording stops, the error cue plays and a critical notification names
-# the PipeWire source when the input has not left digital zero by the end of
-# the window. Quiet input, and the built-in mic's -0.21 DC bias, count as live
-# because their samples are not zero.
 [audio.dead_input]
 enabled = true
-# Decide within 1.5 s (upstream's default is 5 s). The threshold only lets a
-# loud input end the check early; it cannot mark quiet input dead.
 window_ms = 1500
 threshold_dbfs = -100.0
 
@@ -55,205 +23,52 @@ theme = "subtle"
 volume = 0.5
 
 [whisper]
-# Transcription backend: "local" or "remote"
-# - local: Use whisper.cpp locally (default)
-# - remote: Send audio to a remote whisper.cpp server or OpenAI-compatible API
-# Used only when engine = "whisper". Streaming moved to engine = "deepgram".
 mode = "local"
 
-# Model to use for transcription (local backend)
-# Options: tiny, tiny.en, base, base.en, small, small.en, medium, medium.en, large-v3, large-v3-turbo
-# .en models are English-only but faster and more accurate for English
-# large-v3-turbo is faster than large-v3 with minimal accuracy loss (recommended for GPU)
-# Or provide absolute path to a custom .bin model file
 model = "large-v3-turbo"
 
-# Language for transcription
-# Options:
-#   - Single language: "en", "fr", "de", etc.
-#   - Auto-detect all: "auto"
-#   - Constrained auto-detect: ["en", "fr"] (detects from allowed set only)
-# The array form helps with multilingual users where Whisper might misdetect
-# the language, especially for short sentences.
-# See: https://github.com/openai/whisper#available-models-and-languages
 language = "en"
 
-# Translate non-English speech to English
 translate = false
 
-# Number of CPU threads for inference (omit for auto-detection)
-# threads = 4
-
-# Initial prompt to provide context for transcription
-# Use this to hint at terminology, proper nouns, or formatting conventions.
-# Example: "Technical discussion about Rust, TypeScript, and Kubernetes."
-# initial_prompt = ""
-
-# --- Multi-model settings ---
-#
-# Secondary model for difficult audio (used with hotkey.model_modifier or CLI --model)
-# secondary_model = "large-v3-turbo"
-#
-# List of available models that can be requested via CLI --model flag
-# available_models = ["large-v3-turbo", "medium.en"]
-#
-# Maximum models to keep loaded in memory (LRU eviction when exceeded)
-# Default: 2 (primary + one secondary). Only applies when gpu_isolation = false.
-# max_loaded_models = 2
-#
-# Seconds before unloading idle secondary models (0 = never auto-unload)
-# Default: 300 (5 minutes). Only applies when gpu_isolation = false.
-# cold_model_timeout_secs = 300
-
-# --- Eager processing settings ---
-#
-# Enable eager input processing (transcribe chunks while recording continues)
-# Reduces perceived latency on slower machines by processing audio in parallel.
 eager_processing = false
-# eager_tick_secs = 2.0
-#
-# Duration of each audio chunk in seconds (default: 5.0)
-# eager_chunk_secs = 5.0
-#
-# Overlap between chunks in seconds (helps catch words at boundaries, default: 0.5)
-# eager_overlap_secs = 0.5
 
-# --- Remote backend settings (Groq-hosted Whisper) ---
 remote_endpoint = "https://api.groq.com/openai"
 remote_model = "whisper-large-v3-turbo"
-# API key loaded via VOXTYPE_WHISPER_API_KEY env var (injected by secrets wrapper)
 remote_timeout_secs = 30
 
-# --- Deepgram cloud streaming engine (active when engine = "deepgram") ---
-# API key loaded via VOXTYPE_DEEPGRAM_API_KEY env var (injected by secrets wrapper)
 [deepgram]
 model = "nova-3"
 language = "en"
 endpoint = "wss://api.deepgram.com/v1/listen"
-# Endpointing: how long Deepgram waits after silence before finalizing a segment.
-# Default is aggressive; 300ms gives much better sentence-level quality.
 endpointing_ms = 300
-# timeout_secs (default 30) bounds the connection, the batch request used for
-# recovery, and the wait for the last segments after a stop.
 
 [output]
-# Hold the streaming transcript and emit it once when recording stops, instead
-# of typing each segment as it arrives. Audio is still transcribed live during
-# recording, so the final paste is near-instant, and post-processing runs once
-# on the complete transcript.
 streaming_commit = "on_stop"
-# Primary output mode: "type", "clipboard", or "paste"
-# - type: Simulates keyboard input at cursor position (requires ydotool)
-# - clipboard: Copies text to clipboard (requires wl-copy)
-# - paste: Copies to clipboard then simulates Ctrl+V (fast, overwrites clipboard)
 mode = "paste"
 paste_keys = "ctrl+shift+v"
 
-# Fall back to clipboard if typing fails
 fallback_to_clipboard = true
 
-# wtype is broken on COSMIC due to Smithay keymap regression (cosmic-comp#2081)
-# Using ydotool (kernel uinput) until cosmic-comp ships the fix
 driver_order = ["ydotool", "clipboard"]
 
-# Delay between typed characters in milliseconds (type mode only)
-# 0 = fastest possible, increase if characters are dropped
-# type_delay_ms = 5
-
-# Automatically submit (send Enter key) after outputting transcribed text
-# Useful for chat applications, command lines, or forms where you want
-# to auto-submit after dictation
-# auto_submit = true
-
-# Convert newlines to Shift+Enter instead of regular Enter
-# Useful for applications where Enter submits (e.g., Cursor IDE, Slack, Discord)
 shift_enter_newlines = true
 
-# Pre/post output hooks (optional)
-# Commands to run before and after typing output. Useful for compositor integration.
-# Example: Block modifier keys during typing with Hyprland submap:
-#   pre_output_command = "hyprctl dispatch submap voxtype_suppress"
-#   post_output_command = "hyprctl dispatch submap reset"
-# See troubleshooting docs for the required Hyprland submap configuration.
-
-# Post-processing command (optional)
-# Pipe transcribed text through an external command for cleanup before output.
-# The command receives text on stdin and outputs processed text on stdout.
-# Useful for LLM-based text cleanup, grammar correction, filler word removal.
-# On any failure (timeout, error), falls back to original transcription.
-#
 [output.post_process]
 command = "$HOME/.dotfiles/voxtype/voxtype-post-process"
 timeout_ms = 10000
-
-# Example: LLM-based cleanup (can be chained with history via a pipeline script)
-# command = "ollama run llama3.2:1b 'Clean up this dictation. Fix grammar, remove filler words. Output only the cleaned text:'"
-# timeout_ms = 30000  # 30 second timeout (generous for LLM)
 
 [output.notification]
 on_recording_start = true
 on_recording_stop = true
 
-# Show notification with transcribed text after transcription completes
 on_transcription = true
-
-# [text]
-# Text processing options (word replacements, spoken punctuation)
-#
-# Enable spoken punctuation conversion (e.g., say "period" to get ".")
-# spoken_punctuation = false
-#
-# Custom word replacements (case-insensitive)
-# replacements = { "vox type" = "voxtype" }
-
-# [vad]
-# Voice Activity Detection - filters silence-only recordings
-# Prevents Whisper hallucinations on silent audio
-#
-# enabled = false      # Enable VAD (off by default)
-# threshold = 0.5      # 0.0 = sensitive, 1.0 = aggressive
-# min_speech_duration_ms = 100  # Minimum speech required
-
-# [status]
-# Status display icons for Waybar/tray integrations
-#
-# Icon theme (or path to custom theme file):
-#   Font-based (require specific fonts):
-#     - "emoji"     - Default emoji icons (🎙️ 🎤 ⏳)
-#     - "nerd-font" - Nerd Font icons (requires Nerd Font)
-#     - "material"  - Material Design Icons (requires MDI font)
-#     - "phosphor"  - Phosphor Icons (requires Phosphor font)
-#     - "codicons"  - VS Code icons (requires Codicons font)
-#     - "omarchy"   - Omarchy distro icons
-#   Universal (no special fonts needed):
-#     - "minimal"   - Simple Unicode (○ ● ◐ ×)
-#     - "dots"      - Geometric shapes (◯ ⬤ ◔ ◌)
-#     - "arrows"    - Media player style (▶ ● ↻ ■)
-#     - "text"      - Plain text ([MIC] [REC] [...] [OFF])
-# icon_theme = "emoji"
-#
-# Per-state icon overrides (optional, takes precedence over theme)
-# [status.icons]
-# idle = "🎙️"
-# recording = "🎤"
-# transcribing = "⏳"
-# stopped = ""
-
-# [profiles]
-# Named profiles for context-specific post-processing
-# Use with: voxtype record start --profile slack
-#
-# [profiles.slack]
-# post_process_command = "ollama run llama3.2:1b 'Format for Slack...'"
-#
-# [profiles.code]
-# post_process_command = "ollama run llama3.2:1b 'Format as code comment...'"
-# output_mode = "clipboard"
 
 [vocabulary]
 terms_file = "~/.dotfiles/voxtype/vocabulary.json"
 
 [osd]
-# Disabled since the v0.7.5 fork base, where the OSD rendered broken on COSMIC.
-# The 1.3.2 base carries upstream's OSD fixes, so it can be tried again.
+enabled = false
+
+[tray]
 enabled = false

@@ -1,21 +1,4 @@
 #!/bin/bash
-# The chat hub's login screen, shown in Sami's laptop browser through `forward port`:
-#
-#   http://localhost:6080/                 the newest QR code a chathub/login run received
-#                                          (WhatsApp, Signal, Discord), renewed as it rotates
-#   a Chrome DevTools link per window      mautrix-manager, for logins that need a website
-#                                          sign-in (Google Messages, Messenger, Instagram,
-#                                          LinkedIn); printed as each window opens
-#
-# mautrix-manager runs on a virtual display nobody watches, with Chromium's remote debugging
-# port on loopback; Sami sees and drives each window in the DevTools page's screencast.
-# Runs until stopped; everything stops together. `forward port` holds both ports to the
-# laptop and is started again if it ends (a restart of the host's `forward serve` ends it).
-#
-# The bridges drop a login nobody finished within 30 minutes; restart this to start afresh.
-# The manager keeps its sign-in to the hub and its bridge list in its own profile, so
-# only the first run needs signing in (homeserver http://127.0.0.1:8008, user sami,
-# MATRIX_HUB_PASSWORD) and adding bridges http://127.0.0.1:<appservice port>.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,13 +9,8 @@ DISPLAY_NUM=73
 WEB_PORT=6080
 CDP_PORT=9347
 CDP="http://127.0.0.1:$CDP_PORT"
-# The DevTools pages that may open the debugging socket: the copy Chromium serves on the port
-# itself (the links below; a loopback page reaching loopback needs no local-network prompt),
-# and Google's hosted copy.
 ORIGINS="$CDP,http://localhost:$CDP_PORT,https://chrome-devtools-frontend.appspot.com"
 
-# The QR page's directory, beside which chathub/login writes qr.png and status.json (the same
-# directory as its screen_dir()). A code left by a run that no longer holds login.lock is cleared.
 WEB="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/chathub-login-screen"
 install -d -m 0700 "$WEB"
 find "$WEB" -mindepth 1 -maxdepth 1 \( -type l -o -name '.*.tmp' \) -delete
@@ -56,26 +34,19 @@ for _ in $(seq 50); do
     sleep 0.2
 done
 
-# --no-sandbox: Chromium's sandbox needs unprivileged user namespaces, which this
-# Ubuntu's AppArmor policy denies to unlisted binaries.
 DISPLAY=":$DISPLAY_NUM" "$MISE" exec -- mautrix-manager --no-sandbox \
     --remote-debugging-port="$CDP_PORT" --remote-allow-origins="$ORIGINS" >/dev/null 2>&1 &
 pids+=($!)
 
-# Through mise: a systemd unit's PATH has no mise shims.
 (until "$MISE" exec -- forward port "$WEB_PORT" "$CDP_PORT"; do
     echo "forward port ended (exit $?); holding again in 5 s" >&2
     sleep 5
 done) &
 pids+=($!)
 
-# One DevTools link per page the manager opens (its main window, then e.g. a Google sign-in):
-# the page's devtoolsFrontendUrl, on the forwarded port.
 (
     shown=" "
     while sleep 2; do
-        # A unit separator, not a tab: tab is IFS whitespace, so `read` merged the empty title of
-        # a just-opened window into one field and printed the link as its name (2026-11-10).
         while IFS=$'\x1f' read -r id title path; do
             case "$shown" in *" $id "*) continue ;; esac
             shown="$shown$id "

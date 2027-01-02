@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+usage() { printf 'usage: fleet-alert --program NAME --key KEY --message-file PATH|- [--instructions-file PATH]\n' >&2; exit 2; }
+program='' key='' message_file='' instructions_file=''
+while (($#)); do
+  (($# >= 2)) || usage
+  case $1 in
+    --program) program=$2 ;;
+    --key) key=$2 ;;
+    --message-file) message_file=$2 ;;
+    --instructions-file) instructions_file=$2 ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ -n $program && -n $key && -n $message_file ]] || usage
+
+refusals=${FLEET_ALERT_REFUSALS:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/fleet-alert/refusals.log}
+not_posted() {
+  local count='' note
+  if mkdir -p "$(dirname "$refusals")" 2> /dev/null &&
+    printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$program" "$key" "$*" >> "$refusals" 2> /dev/null; then
+    count=$(wc -l < "$refusals" 2> /dev/null | tr -d ' ')
+  fi
+  if [[ -n $count ]]; then
+    note="refusal $count on this machine, counted in $refusals"
+  else
+    note="the refusal log $refusals could not be written"
+  fi
+  printf 'fleet-alert: NOT POSTED: %s (%s)\n' "$*" "$note" >&2
+  exit 1
+}
+
+DEFAULT_TOPIC=projects/theorem-agent-infra/topics/alerts-to-slack
+DEFAULT_PUBLISHER=dev-box@theorem-agent-infra.iam.gserviceaccount.com
+topic=${FLEET_ALERT_TOPIC-$DEFAULT_TOPIC}
+publisher=${FLEET_ALERT_PUBLISHER-$DEFAULT_PUBLISHER}
+mint_seconds=${FLEET_ALERT_MINT_SECONDS:-60}
+[[ -n $topic ]] || not_posted "no route: FLEET_ALERT_TOPIC is set, and empty"
+
+if [[ $message_file == - ]]; then
+  message=$(cat) || not_posted "could not read the message on stdin"
+else
+  message=$(< "$message_file") || not_posted "could not read the message file $message_file"
+fi
+[[ -n $message ]] || not_posted "the message is empty"
+instructions=''
+if [[ -n $instructions_file ]]; then
+  instructions=$(< "$instructions_file") || not_posted "could not read the instructions file $instructions_file"
+fi
+
+for tool in gcloud jq timeout; do
+  command -v "$tool" > /dev/null 2>&1 || not_posted "no $tool on PATH"
+done
+payload=$(printf '%s' "$message" | jq -cRs --arg program "$program" --arg key "$key" \
+  --arg instructions "$instructions" \
+  '{origin: "agent-infra", program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||
+  not_posted "jq could not build the notification"
+
+# /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.
+base=/dev/shm
+[[ -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
+dir=$(mktemp -d "$base/fleet-alert.XXXXXX") || not_posted "no temporary directory for the access token"
+trap 'rm -rf "$dir"' EXIT
+token=$dir/token
+mint_failure='' mint_status=0
+if [[ -n $publisher ]]; then
+  timeout -k 2 -- "$mint_seconds" gcloud auth application-default print-access-token \
+    --impersonate-service-account="$publisher" > "$token" 2> /dev/null || mint_status=$?
+  if ((mint_status == 124)); then
+    mint_failure="publisher token mint failed (exit 124: past $mint_seconds s)"
+  elif ((mint_status != 0)); then
+    mint_failure="publisher token mint failed (exit $mint_status)"
+  elif [[ ! -s $token ]]; then
+    mint_failure="publisher token mint failed (exit 0: no token)"
+  fi
+fi
+
+fallback_note=''
+if [[ -z $publisher || -n $mint_failure ]]; then
+  if ! timeout -k 2 20 gcloud auth application-default print-access-token > "$token" 2> /dev/null || [[ ! -s $token ]]; then
+    not_posted "gcloud could not make an access token from the Application Default Credentials"
+  fi
+  if [[ -n $mint_failure ]]; then
+    printf 'fleet-alert: could not mint an access token for the publisher; using the Application Default Credentials token\n' >&2
+    fallback_note="$mint_failure, so the ADC token was used; "
+  fi
+fi
+
+status=0
+timeout -k 2 20 gcloud pubsub topics publish "$topic" --message="$payload" --access-token-file="$token" \
+  > /dev/null 2> "$dir/err" || status=$?
+if ((status != 0)); then
+  last=$(grep -v '^[[:space:]]*$' "$dir/err" | tail -n 1)
+  access_token=$(< "$token")
+  if [[ -n $access_token ]]; then
+    last=${last//"$access_token"/[redacted]}
+  fi
+  not_posted "${fallback_note}gcloud pubsub topics publish exited $status${last:+: $last}"
+fi

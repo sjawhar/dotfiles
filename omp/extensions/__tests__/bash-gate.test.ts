@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { intercept } from "../experiments/bash-gate-core";
-import { DEFAULT_RULES, OMP } from "./omp-interceptor";
+import { DEFAULT_RULES, LOADED_OMP_VERSION, OMP, OMP_VERSION } from "./omp-interceptor";
 
-// Every tool a rule of omp's defaults names, so each rule can block.
-const TOOLS = ["bash", "read", "grep", "glob", "edit", "write", "hub"];
+const TOOLS = ["bash", "read", "grep", "glob", "edit", "write"];
 const run = (command: string, leadingOnly: boolean, extra: Record<string, unknown> = {}, tools = TOOLS) => intercept(OMP, { command, ...extra }, DEFAULT_RULES, tools, leadingOnly);
 const ARMS = [
 	["on", true],
 	["off", false],
 ] as const;
+
+test("the omp under test is the release mise.toml's omp pin builds on", () => {
+	expect(LOADED_OMP_VERSION).toBe(OMP_VERSION);
+});
 
 describe("a read-only rule (read, grep, glob)", () => {
 	test("on: blocks only when it matches the leading segment", () => {
@@ -25,7 +28,6 @@ describe("a read-only rule (read, grep, glob)", () => {
 	});
 	test("on: a leading `cd <path> &&`, which the bash tool turns into the working directory, does not hide the step after it", () => {
 		expect(run("cd /tmp && cat f", true)).toBeDefined();
-		// Given a working directory, the tool runs the `cd` itself, so `cat f` is a later step.
 		expect(run("cd /tmp && cat f", true, { cwd: "/" })).toBeUndefined();
 	});
 });
@@ -36,9 +38,9 @@ describe.each(ARMS)("arm %s", (_arm, leadingOnly) => {
 		expect(run("sed -i 's/a/b/' f", leadingOnly)).toBeDefined();
 		expect(run("ls && sed -i 's/a/b/' f", leadingOnly)).toBeDefined();
 	});
-	test("a hub rule still blocks a later or backgrounded step", () => {
-		expect(run("ls && nohup server", leadingOnly)).toBeDefined();
-		expect(run("make && sleep 9 &", leadingOnly)).toBeDefined();
+	test("a service rule (bash) still blocks a later or backgrounded step", () => {
+		expect(run("ls && bun run dev", leadingOnly)).toBeDefined();
+		expect(run("make && npm start &", leadingOnly)).toBeDefined();
 	});
 	test("a piped stage passes: no dedicated tool reads stdin", () => {
 		expect(run("ps | grep x", leadingOnly)).toBeUndefined();
@@ -74,7 +76,7 @@ describe("the refusal", () => {
 	test("says nothing about other steps when the parser cannot split the call", () => {
 		expect(run("cat $(ls) && ls", false)).not.toContain("No step");
 	});
-	test("names the whole command when no single segment matches (a trailing &)", () => {
-		expect(run("make && sleep 9 &", true)).toContain("`make && sleep 9 &`");
+	test("names the whole command when no single segment matches (a watch rule across steps)", () => {
+		expect(run("pytest tests && ls -w", true)).toContain("`pytest tests && ls -w`");
 	});
 });

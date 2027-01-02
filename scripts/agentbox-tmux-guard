@@ -58,21 +58,8 @@ PANE = os.environ.get("AGENTBOX_GUARD_PANE", "")
 SOCK = os.environ.get("AGENTBOX_GUARD_SOCK", "")
 STATE = os.environ.get("AGENTBOX_GUARD_STATE", "")
 TMUX_HINT = os.environ.get("AGENTBOX_GUARD_TMUX", "")
-# A box that sends nothing this long is not a client of ours (a real tmux binary that found the
-# socket sends binary imsg frames and no GO line, and must not hold the connection open). The
-# deadline is SIGALRM and not a socket timeout: `socket.socket(fileno=os.dup(0)).settimeout()`
-# sets O_NONBLOCK on the file DESCRIPTION, which the dup shares with fd 0, so stdin went
-# non-blocking and a request that had not arrived in the instant python reached it read as end
-# of input. Half of the calls from box agentbox-6378059a3ea1 failed that way at 03:01Z on
-# 2026-11-05 ("this socket is not tmux's protocol"), which left `$(tmux new-window -P -F ...)`
-# empty and the next command aimed at an empty target - refused, since an empty target is the
-# server's current pane and that is another session's.
 READ_TIMEOUT = 30
 
-# Every kill command, its aliases, and what a target of it names. tmux accepts any unambiguous
-# prefix, so a word is taken as a kill command when it is a prefix of one of these; a word that is
-# a prefix of several (`kill-s`, `k`) counts as all of them, which tmux itself would call
-# ambiguous and refuse anyway.
 KILLS = {
     "kill-server": "server",
     "kill-session": "session",
@@ -81,9 +68,6 @@ KILLS = {
     "kill-pane": "pane",
     "killp": "pane",
 }
-# Commands that cannot create a pane, so a run of them needs no before/after pane census. Anything
-# not listed gets one, including run-shell, if-shell and source-file, which can create panes
-# indirectly. Prefix-matched like the kills.
 NO_NEW_PANE = (
     "capture-pane", "capturep", "display-message", "display", "displayp", "display-panes",
     "has-session", "kill-pane", "killp", "kill-server", "kill-session", "kill-window", "killw",
@@ -96,23 +80,19 @@ NO_NEW_PANE = (
     "show-messages", "showmsgs", "show-options", "show", "show-window-options", "showw",
     "swap-pane", "swapp", "swap-window", "swapw", "wait-for", "wait",
 )
-# Commands that create a pane and take tmux's `-e NAME=VALUE`, with their aliases.
-# Prefix-matched like the kills.
 PANE_CREATORS = (
     "new-session", "new", "new-window", "neww", "split-window", "splitw", "respawn-pane",
     "respawnp", "respawn-window", "respawnw", "display-popup", "popup",
 )
-# Commands that run a shell command without making a pane, so they take no -e: their command is
-# wrapped in a shell of its own with the marker set for all of it. These flags take a value.
 SHELL_RUNNERS = ("run-shell", "run", "pipe-pane", "pipep")
 SHELL_RUNNER_VALUE_FLAGS = ("-c", "-d", "-t")
-# Commands that hand the SERVER a tmux command to run later, or in another session, where the
-# marker cannot follow: the environment of an if-shell condition is not the environment of its
-# branch, and a binding or a hook outlives the box that installed it. Refused (INFRA-1538).
 NESTED_TMUX_COMMANDS = (
-    "if-shell", "if", "bind-key", "bind", "set-hook", "confirm-before", "confirm",
+    "bind-key", "bind", "set-hook", "confirm-before", "confirm",
     "command-prompt", "display-menu", "menu",
 )
+COMPARING_CONDITION = re.compile(r"(?:[^#;]|#\{(?:&&:|\|\|:|==:|!=:|!:|[a-z_]+\}))*")
+PLAIN_BRANCH = re.compile(r"[A-Za-z0-9_%@.,:/+; \t-]+")
+PANE_WORD = re.compile(r"%[%0-9]*")
 
 
 def log(line: str) -> None:
@@ -171,7 +151,89 @@ def refuse_nested(word: str) -> None:
         "  eventually makes would run as the person whose server it is (dispatch://INFRA-1538),\n"
         "  and a key binding or a hook a box installs outlives the box.\n"
         "  Instead: run the work in a pane of your own now — `tmux new-window -d <command>`,\n"
-        "  which this relay marks — and read it back with capture-pane.")
+        "  which this relay marks — and read it back with capture-pane. An if-shell passes only\n"
+        "  with -F, a condition that compares plain format variables (#{==:#{pane_id},%1}), and\n"
+        "  branches of send-keys and display-message.")
+
+
+def if_shell_allowed(args: list[str]) -> bool:
+    """Whether a box's if-shell, given the arguments after its command word as tmux reads them,
+    is claude-envoy's guarded write: the rule of ~/.dotfiles/shims/tmux's if_shell_allowed.
+
+    tmux 3.8 reads `if-shell [-bF] [-t pane] condition command [command]` (cmd-if-shell.c, flags
+    as arguments.c's args_parse reads them). -F makes the condition a format, not a shell
+    command, and the condition must be a COMPARING_CONDITION. tmux 3.8 expands nothing in a pane
+    target: a `#` there is refused only to keep the form narrow. Each branch must be a list of
+    send-keys and display-message commands."""
+    index, format_condition = 0, False
+    while index < len(args):
+        word = args[index]
+        if not word.startswith("-") or word == "-":
+            break
+        index += 1
+        if word == "--":
+            break
+        flags = word[1:]
+        while flags:
+            flag, flags = flags[0], flags[1:]
+            if flag == "F":
+                format_condition = True
+            elif flag == "t":
+                if not flags:
+                    if index == len(args):
+                        return False
+                    flags, index = args[index], index + 1
+                if "#" in flags:
+                    return False
+                break
+            elif flag != "b":
+                return False
+    positional = args[index:]
+    if not format_condition or len(positional) not in (2, 3):
+        return False
+    if not COMPARING_CONDITION.fullmatch(positional[0]):
+        return False
+    return all(if_shell_branch_allowed(branch) for branch in positional[1:])
+
+
+def if_shell_branch_allowed(branch: str) -> bool:
+    """Whether tmux's command parser reads BRANCH as one or more send-keys and display-message
+    commands and nothing else. Only plain words pass: no quote, escape, variable, tilde, block,
+    comment or format (`#`), no `=`, which makes a leading word an assignment to the server's
+    global environment, and no `%` word other than a pane id, since `%if` and the rest are
+    directives. send-keys may not take -X, a copy-mode command (copy-pipe runs a shell), -K,
+    which runs a client's key bindings, or -M and -c, which serve those; its template is
+    "c:FHKlMN:Rt:X". A send-keys into a pane in copy mode still runs that mode's key binding,
+    as a top-level send-keys, which this relay passes, already does."""
+    if not PLAIN_BRANCH.fullmatch(branch):
+        return False
+    commands = 0
+    for command in branch.split(";"):
+        words = command.split()
+        if not words:
+            continue
+        commands += 1
+        if any(word.startswith("%") and not PANE_WORD.fullmatch(word) for word in words):
+            return False
+        if words[0] in ("display-message", "display"):
+            continue
+        if words[0] not in ("send-keys", "send"):
+            return False
+        index = 1
+        while index < len(words):
+            word = words[index]
+            index += 1
+            if not word.startswith("-") or word in ("-", "--"):
+                break
+            flags = word[1:]
+            while flags:
+                flag, flags = flags[0], flags[1:]
+                if flag in "Nt":
+                    index += 0 if flags else 1
+                    break
+                if flag not in "FHlR":
+                    return False
+    return commands > 0
 
 
 def tmux_bin() -> str:
@@ -188,12 +250,6 @@ def tmux_bin() -> str:
     for directory in os.environ.get("PATH", "").split(":"):
         if directory:
             candidates.append(os.path.join(directory, "tmux"))
-    # The mise SHIM, not only an install path: on sami-devbox tmux 3.8 is reachable at
-    # ~/.mise/shims/tmux and at no */installs/*tmux*/*/bin/tmux, while the unit's PATH is
-    # systemd's, whose /usr/bin/tmux is 3.4. Without this the probe fell through to 3.4, every
-    # command the guard ALLOWED answered "server exited unexpectedly" against this 3.8 server,
-    # and only its refusals worked - measured in box agentbox-6378059a3ea1 at 03:03Z on
-    # 2026-11-05, which is what creating one live box before a fleet-wide reboot is for.
     candidates.append(str(home / ".mise/shims/tmux"))
     candidates.append(str(home / ".local/share/mise/shims/tmux"))
     for root in (home / ".mise/installs", home / ".local/share/mise/installs"):
@@ -202,8 +258,6 @@ def tmux_bin() -> str:
     for candidate in candidates:
         if not candidate or not os.access(candidate, os.X_OK):
             continue
-        # The shim refuses nothing here and execs the real binary, but it is a shell script: skip
-        # it so the cache holds the binary itself.
         probe = subprocess.run([candidate, "-S", SOCK, "list-sessions"],
                                capture_output=True, timeout=20, check=False)
         if probe.returncode == 0:
@@ -213,7 +267,6 @@ def tmux_bin() -> str:
                 except OSError:
                     pass
             return candidate
-    # Said in the log rather than left as tmux's own "server exited unexpectedly".
     log(f"no tmux client could talk to {SOCK}; tried {len(candidates)} candidates")
     return "tmux"
 
@@ -284,7 +337,6 @@ def may_create_pane(word: str) -> bool:
     return not any(name.startswith(word) for name in NO_NEW_PANE)
 
 
-# Server and client options sit before the first command word; these three take a value.
 SERVER_OPTION_WITH_VALUE = ("-c", "-f", "-T")
 
 
@@ -398,7 +450,7 @@ def mark_new_panes(args: list[str]) -> list[str]:
     prefix = f"env {marker} AGENT_SHIM_AGENT=1 "
     out: list[str] = []
     index = 0
-    while index < len(args):  # the server options, which sit before the first command word
+    while index < len(args):
         arg = args[index]
         if arg == "--":
             out.append(arg)
@@ -413,6 +465,8 @@ def mark_new_panes(args: list[str]) -> list[str]:
         index += 1
     starts_command = True
     awaiting_shell_command = False
+    if_shell: str | None = None
+    if_shell_args: list[str] = []
     rest = args[index:]
     position = 0
     while position < len(rest):
@@ -425,6 +479,13 @@ def mark_new_panes(args: list[str]) -> list[str]:
         else:
             ends_command, word = False, arg
         if starts_command and word:
+            if "if-shell".startswith(word):
+                if ends_command:
+                    refuse_nested(word)
+                if_shell, if_shell_args = word, []
+                out.append(arg)
+                starts_command = False
+                continue
             if any(name.startswith(word) for name in NESTED_TMUX_COMMANDS):
                 refuse_nested(word)
             if any(name.startswith(word) for name in PANE_CREATORS):
@@ -439,20 +500,26 @@ def mark_new_panes(args: list[str]) -> list[str]:
                 awaiting_shell_command = not ends_command
                 starts_command = ends_command
                 continue
+        if if_shell is not None:
+            if not ends_command and arg.endswith("\\;"):
+                if_shell_args.append(arg[:-2] + ";")
+            elif not ends_command or word:
+                if_shell_args.append(word)
+            out.append(arg)
+            if ends_command:
+                if not if_shell_allowed(if_shell_args):
+                    refuse_nested(if_shell)
+                if_shell = None
+            starts_command = ends_command
+            continue
         if awaiting_shell_command and not ends_command:
             if "C" in arg[1:] and arg.startswith("-"):
-                # run-shell -C: the argument is a tmux command the server runs, not a shell
-                # command of its own, so there is nothing here to mark.
                 refuse_nested("run-shell -C")
             if arg in SHELL_RUNNER_VALUE_FLAGS and position < len(rest):
                 out.extend([arg, rest[position]])
                 position += 1
                 continue
             if not arg.startswith("-"):
-                # The shell command: the first word that is not a flag. It goes to tmux as a
-                # FILE, whose path holds nothing tmux expands and nothing a shell splits, so
-                # the command arrives byte for byte; `env <markers> /bin/sh <path>` then runs
-                # all of it marked.
                 out.append(f"{prefix}/bin/sh {shell_command_file(arg)}")
                 awaiting_shell_command = False
                 continue
@@ -460,6 +527,8 @@ def mark_new_panes(args: list[str]) -> list[str]:
         if ends_command:
             awaiting_shell_command = False
         starts_command = ends_command
+    if if_shell is not None and not if_shell_allowed(if_shell_args):
+        refuse_nested(if_shell)
     return out
 
 
@@ -547,7 +616,7 @@ def check(args: list[str]) -> list[list[str]]:
                 f"  This box owns: {own_text}.")
         found = victims(kind, target, everything)
         if found is None:
-            continue  # tmux will report the bad target itself, in its own words.
+            continue
         panes, where = found
         foreign = [pane for pane in panes if pane not in own]
         if foreign:
@@ -595,9 +664,6 @@ def main() -> int:
     directory = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
     done = subprocess.run([TMUX, "-S", SOCK, *args], capture_output=True, check=False,
                           cwd=directory)
-    # Nothing removes a command file from here: the file's own first line does that when its
-    # command starts, and a file whose command tmux has only QUEUED must survive a failure
-    # elsewhere in the same call (round 9 of dispatch://INFRA-1538).
     if census:
         remember_panes({row[0] for row in pane_table()} - before)
     respond(done.stdout, done.stderr, done.returncode)

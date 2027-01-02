@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the git shim's global-option reader with Git 2.43."""
+"""Compare the git shim's global-option reader and builtin table with Git 2.56, installers/git.sh's release."""
 import os
 import shutil
 import subprocess
@@ -13,7 +13,6 @@ from test_jj_lock_shim import real_jj
 REAL_GIT = "/usr/bin/git"
 SHIMS = Path(__file__).resolve().parents[1]
 
-# name, accepted argv before the command, result kind, command arguments, working directory
 GLOBAL_OPTIONS = (
     ("-p", ("-p",), "top", ("rev-parse", "--show-toplevel"), "repo"),
     ("--paginate", ("--paginate",), "top", ("rev-parse", "--show-toplevel"), "repo"),
@@ -27,6 +26,8 @@ GLOBAL_OPTIONS = (
     ("--noglob-pathspecs", ("--noglob-pathspecs",), "top", ("rev-parse", "--show-toplevel"), "repo"),
     ("--icase-pathspecs", ("--icase-pathspecs",), "top", ("rev-parse", "--show-toplevel"), "repo"),
     ("--no-optional-locks", ("--no-optional-locks",), "top", ("rev-parse", "--show-toplevel"), "repo"),
+    ("--no-lazy-fetch", ("--no-lazy-fetch",), "top", ("rev-parse", "--show-toplevel"), "repo"),
+    ("--no-advice", ("--no-advice",), "top", ("rev-parse", "--show-toplevel"), "repo"),
     ("-C separate", ("-C", "repo"), "directory", ("rev-parse", "--show-toplevel"), "root"),
     ("-c separate", ("-c", "test.probe=from-short"), "config", ("config", "--get", "test.probe"), "repo"),
     ("--shallow-file separate", ("--shallow-file", "shallow"), "top", ("rev-parse", "--show-toplevel"), "repo"),
@@ -52,8 +53,6 @@ GLOBAL_OPTIONS = (
     ("--version", ("--version",), "stop", ("rev-parse", "--show-toplevel"), "repo"),
 )
 
-# Every Git global option appears here. The expected alias behavior comes from
-# real Git; this list only says which option forms Git accepts.
 ALIAS_GLOBAL_OPTIONS = (
     ("-p", (("-p",),)),
     ("--paginate", (("--paginate",),)),
@@ -67,6 +66,8 @@ ALIAS_GLOBAL_OPTIONS = (
     ("--noglob-pathspecs", (("--noglob-pathspecs",),)),
     ("--icase-pathspecs", (("--icase-pathspecs",),)),
     ("--no-optional-locks", (("--no-optional-locks",),)),
+    ("--no-lazy-fetch", (("--no-lazy-fetch",),)),
+    ("--no-advice", (("--no-advice",),)),
     ("-C", (("-C", "."),)),
     ("-c", (("-c", "test.probe=from-alias"),)),
     ("--shallow-file", (("--shallow-file", "shallow"),)),
@@ -92,8 +93,6 @@ ALIAS_GLOBAL_OPTIONS = (
     ("--version", (("--version",),)),
 )
 
-# Rejected forms are as important as accepted forms: a future permissive reader must not move the
-# command past an option Git itself rejects.
 REJECTED_OPTIONS = (
     ("-C attached", ("-C.", "rev-parse", "--show-toplevel"), "repo", "rejected"),
     ("-c attached", ("-ctest.probe=value", "config", "--get", "test.probe"), "repo", "rejected"),
@@ -265,6 +264,23 @@ class GitGlobalOptions(unittest.TestCase):
                     self.assertEqual((shim.returncode, shim.stdout, shim.stderr),
                                      (real.returncode, real.stdout, real.stderr))
 
+    def shim_case(self, function: str) -> set[str]:
+        """The words of the first `case` pattern in shims/git's FUNCTION."""
+        source = (SHIMS / "git").read_text(encoding="utf-8")
+        body = source.partition(f"\n{function}() {{\n    case \"$1\" in\n")[2]
+        self.assertNotEqual(body, "", f"shims/git has no {function}")
+        pattern = body.partition(") return 0 ;;")[0]
+        return {word.strip() for word in pattern.replace("\\\n", " ").split("|")}
+
+    def test_the_builtin_tables_are_the_installed_gits(self) -> None:
+        for function, listing in (("git_builtin", "builtins"), ("git_deprecated_builtin", "deprecated")):
+            with self.subTest(listing=listing):
+                real = self.real(f"--list-cmds={listing}", cwd=self.repo, check=True)
+                expected = set(real.stdout.split())
+                self.assertNotEqual(expected, set(), real.stdout)
+                shim = self.shim_case(function) - {"--help", "-h", "--version", "-v"}
+                self.assertSetEqual(shim, expected)
+
 
 
 
@@ -289,8 +305,6 @@ JJ_FLAG_GLOBAL_OPTIONS = (
 
 JJ_STOP_GLOBAL_OPTIONS = ("-h", "--help", "-V", "--version")
 
-# The last row is a valid Clap option parse whose value fails jj's config
-# validation. The reader still identifies root and does not read --dry-run.
 JJ_REJECTED_GLOBAL_OPTIONS = (
     ("long value attached without equals", ("--repository{other}", "root"), ""),
     ("boolean with equals", ("--quiet=true", "root"), ""),

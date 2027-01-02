@@ -40,7 +40,7 @@ def stamp(entry):
 
 def one(path: Path, gap_s: float, since_line: int) -> dict:
     lines = 0
-    entries = []  # (timestamp, line number), sorted below by timestamp
+    entries = []
     with path.open("rb") as fh:
         for n, raw in enumerate(fh, 1):
             lines = n

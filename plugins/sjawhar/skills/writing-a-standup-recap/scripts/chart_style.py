@@ -25,9 +25,7 @@ plt.rcParams.update({
     "axes.spines.right": False, "svg.fonttype": "none", "font.family": "DejaVu Sans",
 })
 
-# Set these to THIS recap's window before you draw anything: the weekend band and the timeline read them, and a
-# stale value shades the wrong days.
-WEEKEND_START, WEEKEND_END = "2026-10-31", "2026-11-02"  # Saturday 00:00 to Monday 00:00, Pacific
+WEEKEND_START, WEEKEND_END = "2026-10-31", "2026-11-02"
 
 
 def d(s: str) -> dt:

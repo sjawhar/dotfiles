@@ -16,7 +16,6 @@ const ROOT_SESSION_FILE = `/tmp/transcripts/2026-11-11T00-00-00.000Z_${ROOT}.jso
 const SUBAGENT = "abcdef01-2345-6789-abcd-ef0123456789";
 
 
-/** A span recording its attributes, made active the way OpenTelemetry's global context manager reports it. */
 function activate(name: string) {
 	const attributes: Record<string, string> = {};
 	const span = { name, setAttribute: (key: string, value: string) => (attributes[key] = value) };
@@ -26,7 +25,6 @@ function activate(name: string) {
 	return attributes;
 }
 
-/** The extension bound to an OAuth store and a session identity. */
 function bind(
 	accounts: (provider: string) => Account[],
 	options: {
@@ -56,9 +54,7 @@ function bind(
 	};
 	return {
 		debug,
-		/** The provider's response arrived with `headers`. */
 		respond: (headers: Record<string, string>) => handlers.get("after_provider_response")?.({ type: "after_provider_response", headers }, ctx),
-		/** The turn finalized; omp stamped the serving credential's row id on it (absent for a key from no stored credential). */
 		finish: (provider: string, credentialId?: number) =>
 			handlers.get("assistant_message")?.({ type: "assistant_message", message: { role: "assistant", provider, credentialId, content: [] } }, ctx),
 	};

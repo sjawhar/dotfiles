@@ -10,7 +10,6 @@ completions.d/
 /ignore/
 vendor/
 
-# Claude Code - ignore all machine-specific state, whitelist config
 .claude/*
 !.claude/CLAUDE.md
 !.claude/AGENTS.md
@@ -31,32 +30,19 @@ vendor/
 .playwright-mcp/
 .superpowers
 omp/plugins/node_modules
-# omp marketplace installs (installers/omp.sh): the plugin cache and a per-machine install record
 omp/plugins/cache
 omp/plugins/installed_plugins.json
 
-# local-only secrets (never committed; `secrets` reads these on top of the
-# committed files in the same root)
 secrets.local.env
 secrets.human.d/*.local.env
 
-# Planning artifacts stay local-only — never committed
 docs/superpowers/
 
-# Private secrets repo (its own git repo, never part of dotfiles)
 .secrets/
-# Private Trajectory secrets repo (its own git repo; installers/secretsd.sh declares it where it is cloned)
 .secrets-trajectory/
 omp/models.local.yml
-# shims/omp loads omp/config.<profile>.local.yml for a named profile, as it loads config.local.yml for the default one.
 omp/config.*.local.yml
-# The machine's own model routing (roles and fallback chains): on sami-rocqperf it points the Claude roles at
-# Theorem's model gateway. shims/omp loads it after omp/config.yml for the default profile only.
 omp/config.local.yml
-# backups of the machine-local files above (2026-11-03: four sat staged in the checkout)
 omp/*.local.yml.*
-# No longer read; ignored so a copy left on a machine is never snapshotted or committed.
 envoy/env.local
-# cosmic-config writes each setting through a temp directory beside it
-# (atomicwrites), which lands in laptop/cosmic/ while COSMIC saves
 laptop/cosmic/**/.atomicwrite*

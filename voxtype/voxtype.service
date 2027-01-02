@@ -6,14 +6,8 @@ Wants=ydotoold.service
 
 [Service]
 Type=simple
-# Brief delay to let WirePlumber finish ACP probing of ALSA cards.
-# Without this, voxtype can grab raw ALSA devices before PipeWire claims
-# them, blocking the HiFi profile and hiding devices from desktop applets.
 ExecStartPre=/usr/bin/sleep 3
 ExecStart=%h/.dotfiles/voxtype/voxtype-daemon
-# "always", not "on-failure": systemd treats SIGPIPE as a *clean* exit
-# signal, and the daemon dies via SIGPIPE when its audio device vanishes
-# (e.g. dock USB flap mid-recording).
 Restart=always
 RestartSec=5
 

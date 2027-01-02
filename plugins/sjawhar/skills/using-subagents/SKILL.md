@@ -1,6 +1,6 @@
 ---
 name: using-subagents
-description: "Use when dispatching subagents via task(), delegating work to background agents, coordinating parallel workers, or deciding what to do about a subagent that looks stalled, silent, or stuck. Also use when writing dispatch prompts."
+description: "Use when dispatching subagents, delegating work to background agents, coordinating parallel workers, or deciding what to do about a subagent that looks stalled, silent, or stuck. Also use when writing dispatch prompts."
 ---
 
 # Using subagents
@@ -11,7 +11,7 @@ A subagent starts with none of your context. What it needs, and every channel ba
 
 - The goal, absolute file paths, the conventions to follow, and how the subagent verifies its own work.
 - What it must not do: an uncertain subagent expands scope.
-- The skills it must load, by name. A subagent does not inherit the skills you loaded. Under the `sdd` skill (a large project built with subagents), its plan's `## Skill catalog` names them per step.
+- The skills it must load, by name. A subagent does not inherit the skills you loaded. Under the `sdd` skill (a large project built with subagents), the architect's brief to each lead names them.
 - Primary sources (issue, file and line, run id), not your conclusion about them, and the unit of every count you pass on (the exact API call; legs or jobs).
 - The defect and the acceptance test. A fix you have in mind goes in as one option, with the criterion that decides between options.
 - The reason for each instruction, so the lane can tell where it stops fitting and push back with evidence. Quote a person's remark with its link and time as evidence beside your reason, not as the reason. A memory, note or brief that calls a remark a "rule" or "ruling" is a paraphrase: drop the label, which turns one remark into an order for work it was never about.
@@ -43,7 +43,7 @@ Rule 1 binds your own calls too whenever your cwd is not the tree you edit: chec
 - Address each message to one agent or session, never a broadcast: every working lane is interrupted, and lanes given different broadcasts act on contradictory instructions.
 - A message's `at` stamp is when it was sent, and delivery lags.
 - A subagent runs inside its parent's process, so a parent that finishes ends every child it still has, with no notice. Dispatch a lane that waits on an external job (a Kubernetes Job, a long build) at top level, never under an agent about to report, and do not finish while a child of yours still waits. `read proc://` no longer listing a lane is the only sign it died.
-- Push a branch after every reviewed task, and keep no subagent's work unpushed past its own task: a branch only in a working copy is one bad command from gone.
+- Commit each reviewed task at once, in a described commit, and push its branch as `opening-a-pr` step 10 says. Push before you leave the workspace: a branch only in a working copy is one bad command from gone.
 
 ## When a lane reports
 

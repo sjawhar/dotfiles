@@ -6,6 +6,8 @@ On a host with the agent-secrets helper's unit installed, the session execs the 
 machine login-status` prints `issued`. It registers nothing when `login-status` prints no state
 (the helper does not answer, or the client cannot run), when agent-secrets is missing, in a box
 (AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way.
+test_agent_secrets_session_pod.py tests a pod or an agent box of Sami's image
+(DOTFILES_AGENT_SECRETS_POD_DIR).
 
 scripts/agent-secrets-login names the operator by the email they sign in to Dispatch with: a GitHub
 login is refused (exit 2) before the operator file is written.
@@ -45,10 +47,6 @@ AGENTBOX = DOTFILES / "scripts" / "agentbox"
 STALE_URL = "https://stale.example"
 CHOSEN_URL = "http://127.0.0.1:8443"
 LOCAL_URL = "https://local.example"
-# case -> (the caller's environment, env.local's URL or None, the URL and record the consumer ends
-# with; "unset" is no record). A stale default is a URL a dotfiles load recorded before broker.env
-# changed. A chosen URL is one exported from outside the dotfiles (Legion's dev-broker.sh prints
-# one for a local broker), also in a shell whose own load recorded the default.
 URL_CASES: dict[str, tuple[dict[str, str], str | None, tuple[str, str]]] = {
     "unset": ({}, None, (BROKER_URL, BROKER_URL)),
     "stale default": (
@@ -124,7 +122,6 @@ exit 99
 """
 
 
-# name -> (argv, the line the agent stub prints once it runs)
 LAUNCHERS: dict[str, tuple[list[str], str]] = {
     "omp": ([str(DOTFILES / "shims" / "omp"), "--version"], "AGENT omp --version"),
     "cld": ([str(DOTFILES / "scripts" / "cld"), "--version"], "AGENT claude"),
@@ -142,10 +139,7 @@ class AgentSecretsSession(unittest.TestCase):
         self.log = self.root / "agent-secrets.log"
         self.sock = self.root / "run" / "agent-secrets" / "helper.sock"
         write_stub(self.stub_dir, "agent-secrets", AGENT_SECRETS_STUB)
-        # The agent reports its pid: registration must keep the session's.
         write_stub(self.stub_dir, "agent", 'echo "AGENT pid=$$ $*"')
-        # shims/omp gets the pinned release's install dir on PATH from `mise env -s bash`; cld
-        # execs its agent by name.
         tool_dir = self.home / ".mise" / "installs" / "github-sjawhar-oh-my-pi" / "1.0.0" / "bin"
         tool_dir.mkdir(parents=True)
         write_stub(tool_dir, "omp", 'echo "AGENT omp $*"')
@@ -370,8 +364,6 @@ class SourcedBrokerUrl(unittest.TestCase):
         root = Path(self.temp_dir.name)
         self.home = root / "home"
         (self.home / ".config").mkdir(parents=True)
-        # A DOTFILES_DIR holding only the real agent-secrets/, so .bashrc runs none of the
-        # checkout's tools (bin/mise, dockerfunc).
         self.dotfiles = root / "dotfiles"
         self.dotfiles.mkdir()
         (self.dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")

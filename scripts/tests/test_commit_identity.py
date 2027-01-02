@@ -3,7 +3,7 @@
 
 Every cybermonklabs and sjawhar repository commits as sami@thecybermonk.com unless its own config
 overrides it; every theorem-labs repository commits as sami@theorem.dev. git
-matches a clone by its remote URL (.gitconfig's includes), so a git clone with a remote in both
+matches a clone by its remote URL (identities.gitconfig's includes, which .gitconfig includes), so a git clone with a remote in both
 organizations commits as cybermonk. jj takes the identity git resolves for the backing git repository,
 through shims/jj. Each case makes one commit in a scratch repository under a HOME of its own, whose
 ~/.dotfiles is this checkout, and reads the commit's author and committer.
@@ -80,7 +80,6 @@ class Home(unittest.TestCase):
         (self.home / ".jjconfig.toml").symlink_to(self.home / ".dotfiles" / ".jjconfig.toml")
         machine = self.home / ".config" / "jj" / "config.toml"
         machine.write_text('[user]\nname = "Sami Jawhar"\nemail = "sami@trajectorylabs.net"\n', encoding="utf-8")
-        # No identity, config location or scratch directory of whoever runs the suite reaches a case.
         kept = {k: v for k, v in os.environ.items()
                 if not k.startswith(("GIT_", "JJ_", "XDG_")) and k not in ("EMAIL", "TMPDIR")}
         self.env = {**kept, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
@@ -111,7 +110,6 @@ class GitIdentityTest(Home):
             self.git("remote", "add", f"r{i}", url, cwd=repo)
         if local_email:
             self.git("config", "--local", "user.email", local_email, cwd=repo)
-        # The scratch HOME has no signing key, and signing is not what is under test.
         self.git("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
         author, committer = self.git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", cwd=repo).splitlines()
         return author, committer
@@ -146,14 +144,12 @@ class GitIdentityTest(Home):
                     self.assertEqual(self.commit_identity(*remotes), (expected, expected))
 
     def test_a_remote_in_both_organizations_commits_as_cybermonk(self) -> None:
-        # Both orders of the remotes: the include that comes later in .gitconfig decides, not the remote.
         for remotes in (("https://github.com/theorem-labs/verification-skills", "https://github.com/cybermonklabs/legion.git"),
                         ("git@github.com:cybermonklabs/legion.git", "git@github.com:theorem-labs/verification-skills.git")):
             with self.subTest(remotes=remotes):
                 self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
     def test_a_cybermonklabs_remote_in_another_case_or_with_a_user_part_commits_as_cybermonk(self) -> None:
-        # Alone and beside a theorem-labs remote, where a missed shape would commit as sami@theorem.dev.
         for url in ("https://github.com/CybermonkLabs/legion", "https://github.com/CYBERMONKLABS/legion.git",
                     "git@github.com:Cybermonklabs/legion.git", "ssh://git@github.com/CyberMonkLabs/oh-my-pi",
                     "https://x-access-token@github.com/cybermonklabs/legion.git",
@@ -188,25 +184,44 @@ class GitIdentityTest(Home):
                 self.assertEqual(self.commit_identity(*remotes), (DEFAULT, DEFAULT))
 
     def test_a_repositorys_own_identity_wins_over_the_rule(self) -> None:
-        # ~/src/oh-my-pi's local config sets the noreply address (`git-identity nr`).
         for url in ("https://github.com/cybermonklabs/oh-my-pi", "https://github.com/sjawhar/dotfiles"):
             with self.subTest(url=url):
                 self.assertEqual(self.commit_identity(url, local_email="sjawhar@users.noreply.github.com"), (NOREPLY, NOREPLY))
 
     def test_without_personal_rules_remotes_in_both_organizations_commit_as_theorem(self) -> None:
-        # Without the later personal rules, the theorem-labs rule decides for either personal owner.
-        text = (DOTFILES / ".gitconfig").read_text(encoding="utf-8")
+        text = (DOTFILES / "identities.gitconfig").read_text(encoding="utf-8")
         stanza = re.compile(r'^\[includeIf "hasconfig:remote\.\*\.url:[^"]*"\]\n'
-                            r'\tpath = ~/\.dotfiles/cybermonk-identity\.gitconfig\n', re.M)
+                            r'\tpath = cybermonk-identity\.gitconfig\n', re.M)
         without, removed = stanza.subn("", text)
         self.assertEqual(removed, 8, "the cybermonklabs and sjawhar rules were not found")
+        edited = self.tmp / "edited"
+        edited.mkdir()
+        for name in ("theorem-identity.gitconfig", "cybermonk-identity.gitconfig"):
+            shutil.copy(DOTFILES / name, edited / name)
+        (edited / "identities.gitconfig").write_text(without, encoding="utf-8")
         (self.home / ".gitconfig").unlink()
-        (self.home / ".gitconfig").write_text(without, encoding="utf-8")
+        (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {edited / 'identities.gitconfig'}\n", encoding="utf-8")
         for url in ("https://github.com/cybermonklabs/legion.git", "https://github.com/sjawhar/pivot"):
             for theorem in ("https://github.com/theorem-labs/verification-skills",
                             "https://user@github.com/theorem-labs/verification-skills"):
                 with self.subTest(url=url, theorem=theorem):
                     self.assertEqual(self.commit_identity(theorem, url), (THEOREM, THEOREM))
+
+    def test_a_checkout_at_another_path_with_no_dotfiles_link_gives_the_same_identities(self) -> None:
+        (self.home / ".dotfiles").unlink()
+        (self.home / ".gitconfig").unlink()
+        (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n", encoding="utf-8")
+        repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
+        self.git("init", "-q", str(repo), cwd=self.tmp)
+        self.git("remote", "add", "origin", "https://github.com/theorem-labs/verification-skills", cwd=repo)
+        self.assertNotEqual(self.run_command(REAL_GIT, "config", "user.email", cwd=repo).stdout.strip(), "sami@theorem.dev")
+        (self.home / ".gitconfig").write_text(
+            f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n\tpath = {DOTFILES / 'identities.gitconfig'}\n", encoding="utf-8")
+        for remotes, expected in (((), DEFAULT), (("https://github.com/theorem-labs/verification-skills",), THEOREM),
+                                  (("git@github.com:sjawhar/pivot.git",), CYBERMONK),
+                                  (("https://github.com/cybermonklabs/legion",), CYBERMONK)):
+            with self.subTest(remotes=remotes):
+                self.assertEqual(self.commit_identity(*remotes), (expected, expected))
 
 
 class JjIdentityTest(Home):
@@ -222,7 +237,6 @@ class JjIdentityTest(Home):
         self.env["PATH"] = path
 
     def jj(self, *argv: str, cwd: Path, signed: bool = False, env: dict[str, str | None] | None = None) -> str:
-        # The scratch HOME has no signing key and no watchman, and only the signing case is about signing.
         return self.run_ok("jj", *self.jj_options(signed), *argv, cwd=cwd, env=env)
 
     @staticmethod
@@ -351,8 +365,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.commit_identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_a_fresh_git_clone_made_colocated_commits_as_cybermonk(self) -> None:
-        # cybermonklabs/legion#4775's checkout: `git clone`, then `jj git init --colocate`. jj keeps the author of the
-        # working-copy commit that init makes, and that commit is the one a describe then turns into the change.
         source = self.tmp / "source"
         self.git("init", "-q", str(source), cwd=self.tmp)
         self.git("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base", cwd=source)
@@ -365,8 +377,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.commit_identity(clone), (CYBERMONK, CYBERMONK))
 
     def test_a_jj_git_clone_of_a_cybermonklabs_url_commits_as_cybermonk(self) -> None:
-        # The working-copy commit `jj git clone` makes, too: the shim asks git about the URL before the clone exists.
-        # git fetches the GitHub URL from a local repository instead, so the case needs no network.
         source = self.tmp / "source.git"
         self.git("init", "-q", "--bare", str(source), cwd=self.tmp)
         work = self.tmp / "work"
@@ -383,7 +393,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(clone), (CYBERMONK, CYBERMONK))
 
     def test_jj_git_init_on_a_git_repository_elsewhere_takes_its_identity(self) -> None:
-        # `jj git init --git-repo`: the remote of the bare repository it names decides, by an absolute or a relative path.
         for name, spelling in (("absolute", lambda bare: [f"--git-repo={bare}"]),
                                ("relative", lambda bare: ["--git-repo", f"../{bare.name}"])):
             with self.subTest(path=name):
@@ -397,7 +406,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.identity(workspace), (CYBERMONK, CYBERMONK))
 
     def test_an_inherited_dotfiles_git_email_is_not_taken(self) -> None:
-        # A repository whose git names no address of its own: only the default may decide.
         self.env["DOTFILES_GIT_EMAIL"] = "sami@theorem.dev"
         repo = self.home / "elsewhere" / "fresh"
         repo.mkdir(parents=True)
@@ -405,8 +413,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (DEFAULT, DEFAULT))
 
     def test_a_remote_added_after_init_gives_the_undescribed_working_copy_commit_its_identity(self) -> None:
-        # `jj git init`, some work, then the remote: init made the working-copy commit with the default author, and
-        # signing.behavior = "own" leaves a commit unsigned whose author is not jj's address.
         self.signing_key()
         for command, change in (("describe", "@"), ("commit", "@-"), ("new", "@-")):
             with self.subTest(command=command):
@@ -420,7 +426,6 @@ class JjIdentityTest(Home):
                 self.assertTrue(self.signed(repo, change), "the change is not signed")
 
     def test_a_remote_url_git_changed_gives_the_undescribed_working_copy_commit_its_identity(self) -> None:
-        # A colocated repository whose remote git changed, which never passes the jj shim.
         self.signing_key()
         source = self.tmp / "source"
         self.git("init", "-q", str(source), cwd=self.tmp)
@@ -435,7 +440,6 @@ class JjIdentityTest(Home):
         self.assertTrue(self.signed(clone, "@-"), "the change is not signed")
 
     def test_a_described_working_copy_commit_keeps_its_author(self) -> None:
-        # Only a commit nobody has described yet takes the new address; a described one is someone's finished work.
         repo = self.home / "elsewhere" / "legion"
         repo.mkdir(parents=True)
         self.jj("git", "init", "--colocate", "--quiet", cwd=repo)
@@ -451,7 +455,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (DEFAULT, CYBERMONK))
 
     def test_an_author_someone_set_is_kept(self) -> None:
-        # `jj metaedit --author` credits a co-author on purpose; only an address jj itself set is replaced.
         pat = "Pat Pair <pat@example.org>"
         for command, change in (("describe", "@"), ("commit", "@-"), ("new", "@-")):
             with self.subTest(command=command):
@@ -461,8 +464,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.identity(repo, change)[0], pat)
 
     def test_a_describe_through_the_editor_gives_the_working_copy_commit_its_identity(self) -> None:
-        # The shim re-authors @ before jj runs the editor, and the caller's own --config (here signing.behavior=drop,
-        # without which jj signs with no key and fails) reaches jj.
         editor = self.tmp / "editor"
         editor.write_text("#!/bin/sh\nprintf 'from the editor\\n' > \"$1\"\n", encoding="utf-8")
         editor.chmod(0o755)
@@ -472,7 +473,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_a_command_that_leaves_the_working_copy_commit_leaves_its_author(self) -> None:
-        # Describing another commit, or a new one that does not move @ there (--no-edit), works on something else.
         for name, argv in (("describe -r @-", ["describe", "--quiet", "-r", "@-", "-m", "base, reworded"]),
                            ("new --no-edit root()", ["new", "--quiet", "--no-edit", "-m", "sibling", "root()"]),
                            ("new --no-edit", ["new", "--quiet", "--no-edit", "-m", "child"])):
@@ -488,8 +488,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.identity(repo)[0], DEFAULT)
 
     def test_naming_the_working_copy_commit_by_its_id_leaves_no_divergent_change(self) -> None:
-        # `jj agent-log` prints commit ids; a re-author in an operation of its own would leave the named commit
-        # beside its rewrite.
         for command in ("describe", "new"):
             with self.subTest(command=command):
                 repo = self.stale_working_copy(f"elsewhere/by-id-{command}")
@@ -501,10 +499,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.divergent(repo), "")
 
     def test_the_lock_is_held_while_jj_runs_and_reaches_nothing_jj_starts(self) -> None:
-        # Commands queued behind a re-author run one at a time: a helper holds the lock until jj exits. jj and what it
-        # starts get no copy of it, so a process jj leaves running (a watchman server, say) cannot keep it. jj starts
-        # the signing program for the re-author's metaedit and again for the describe; it records, each time, whether
-        # the lock is held and whether it has the lock open itself, and leaves a process running past jj.
         self.signing_key()
         repo = self.stale_working_copy("elsewhere/legion")
         program, seen, left = self.lock_recorder(repo, 'exec /usr/bin/ssh-keygen "$@"')
@@ -520,7 +514,6 @@ class JjIdentityTest(Home):
         self.assertTrue(self.signed(repo, "@"), "the change is not signed")
 
     def test_a_describe_from_stdin_runs_jj_with_the_lock_held_and_no_copy_of_it(self) -> None:
-        # `describe --stdin` reads its own stdin; the shim's helper holds the lock until jj exits, and jj gets no copy of it.
         self.signing_key()
         repo = self.stale_working_copy("elsewhere/legion")
         program, seen, left = self.lock_recorder(repo, 'exec /usr/bin/ssh-keygen "$@"')
@@ -538,8 +531,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_a_commit_with_a_diff_tool_runs_it_with_the_lock_released(self) -> None:
-        # A diff editor, like an editor, stays open as long as a person likes; jj runs the tool with $left $right, and
-        # this one keeps every change.
         repo = self.stale_working_copy("elsewhere/legion")
         program, seen, left = self.lock_recorder(repo, "exit 0")
         try:
@@ -577,10 +568,6 @@ class JjIdentityTest(Home):
         return recorders
 
     def test_nothing_the_shim_starts_while_it_holds_the_lock_gets_a_copy_of_it(self) -> None:
-        # The lock is a bash file descriptor, and a child inherits each one its parent has open, so each process the
-        # shim starts while it holds the lock must close it: the second look at @, the re-author's metaedit, the trailer
-        # check (which runs only where JJ_CONFIG names an omp session's omp-attribution-*.toml overlay), and jj itself,
-        # run directly or fed a description from stdin. A jj and a git ahead of the real ones on PATH record each run.
         session = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
         overlay = self.tmp / f"omp-attribution-{session}.toml"
         overlay.write_text(f"[templates]\ncommit_trailers = '\"Omp-Session: {session}\"'\n", encoding="utf-8")
@@ -600,11 +587,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_a_re_author_in_a_pid_namespace_that_sees_the_hosts_proc_returns(self) -> None:
-        # Under the host's /proc, /proc/$$ is another process, which never becomes a zombie: a lock helper watching it
-        # would never stop, so the re-author lock would stay held after jj returned. util-linux unshare makes the pid
-        # namespace and leaves /proc the host's; a shell is the namespace's init, so jj's shim runs as pid 2 and
-        # /proc/$$ is a host kernel thread. The shell reads the lock while it is still alive: once the namespace's init
-        # exits, the kernel ends every process left in it, which would hide a helper that never stops.
         unshare, flock = shutil.which("unshare"), shutil.which("flock")
         if unshare is None or flock is None:
             self.skipTest("no unshare or flock, so no pid namespace to run jj in")
@@ -629,8 +611,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_the_shim_jj_config_and_git_identity_name_the_same_addresses(self) -> None:
-        # The scopes turn git's address into jj's, git-identity sets one of them, and the shim re-authors only from
-        # one of them: an address missing from any list would leave @ with an author nothing replaces.
         scopes = set(re.findall(r'^--when\.environments = \["DOTFILES_GIT_EMAIL=([^"]+)"\]$',
                                 (DOTFILES / ".jjconfig.toml").read_text(encoding="utf-8"), re.M))
         known = set(re.findall(r'^[A-Z]+_EMAIL="([^"]+)"$', (DOTFILES / "scripts" / "git-identity").read_text(encoding="utf-8"),
@@ -643,7 +623,6 @@ class JjIdentityTest(Home):
         self.assertEqual(set(cases[0].split(" | ")), scopes)
 
     def test_a_working_copy_commit_made_with_another_known_address_takes_gits(self) -> None:
-        # The noreply address, say, from a repository that commits as cybermonk now.
         noreply = {"JJ_USER": "Sami Jawhar", "JJ_EMAIL": "sjawhar@users.noreply.github.com"}
         repo = self.home / "elsewhere" / "legion"
         repo.mkdir(parents=True)
@@ -655,14 +634,11 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_the_lock_is_free_once_jj_exits_though_no_one_has_reaped_it(self) -> None:
-        # A caller that waits on several jj runs in turn reaps each one late; until then the exited jj is a zombie,
-        # and the lock must not wait for the reaping.
         repo = self.stale_working_copy("elsewhere/legion")
         lock = repo / ".jj" / "repo" / "shims-jj-reauthor.lock"
         describe = subprocess.Popen(["jj", *self.jj_options(), "describe", "--quiet", "-m", "the change"], cwd=repo,
                                     env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            # Read from /proc, since Popen.poll() would reap it.
             deadline = time.monotonic() + 600
             while Path(f"/proc/{describe.pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z":
                 self.assertLess(time.monotonic(), deadline, "jj never exited")
@@ -682,7 +658,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_an_editor_runs_with_the_lock_released(self) -> None:
-        # An editor stays open as long as a person likes, and the lock serves the whole repository.
         repo = self.stale_working_copy("elsewhere/legion")
         lock = repo / ".jj" / "repo" / "shims-jj-reauthor.lock"
         started, go = self.tmp / "started", self.tmp / "go"
@@ -713,7 +688,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_a_jj_run_inside_the_editor_while_the_lock_is_held_finishes(self) -> None:
-        # Only a command on a stale @ waits for the lock, and the command holding it has just made @ current.
         repo = self.stale_working_copy("elsewhere/legion")
         nested = self.tmp / "nested.err"
         options = " ".join(self.jj_options())
@@ -728,8 +702,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
 
     def test_a_rewrite_waits_for_the_repositorys_lock_and_looks_again(self) -> None:
-        # Another session rewrites @ under the lock while this one waits for it; this one then finds @ done and
-        # rewrites nothing, so the change has one rewrite and no divergent copy.
         repo = self.stale_working_copy("elsewhere/legion")
         with open(repo / ".jj" / "repo" / "shims-jj-reauthor.lock", "a", encoding="utf-8") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -746,7 +718,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo, "@-")[0], CYBERMONK)
 
     def test_parallel_news_on_a_stale_working_copy_commit_leave_no_divergent_change(self) -> None:
-        # Six sessions at once: one re-authors @ under the repository's lock, and the rest find it done.
         for trial in range(5):
             with self.subTest(trial=trial):
                 repo = self.stale_working_copy(f"elsewhere/parallel-{trial}")
@@ -770,8 +741,6 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(repo)[0], "sjawhar-agent[bot] <329211056+sjawhar-agent[bot]@users.noreply.github.com>")
 
     def test_a_run_whose_jj_address_is_not_gits_leaves_the_author(self) -> None:
-        # With no JJ_CONFIG, jj reads the shared file first and the per-machine file after it, whose address wins
-        # (.jjconfig.toml); with an empty one it has no address at all. Neither is git's, so @ keeps cybermonk.
         for name, value in (("unset", None), ("empty", "")):
             with self.subTest(jj_config=name):
                 repo = self.cybermonk_working_copy(f"src/legion-{name}")
@@ -779,9 +748,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.identity(repo)[0], CYBERMONK)
 
     def test_a_cybermonklabs_checkout_commits_as_cybermonk_under_omps_jj_config(self) -> None:
-        # An omp session that inherits no JJ_CONFIG chains the user config files jj names
-        # (omp/extensions/session-env.ts). Its session start runs here, under this HOME, and the commit uses the
-        # chain it exports.
         env = {k: v for k, v in self.env.items()
                if k not in ("JJ_CONFIG", "OMP_SESSION_ID", "PI_COMMIT_TRAILERS", "GH_CONFIG_DIR", "CLOUDSDK_CONFIG",
                             "GOOGLE_APPLICATION_CREDENTIALS", "AGENT_SECRETS_HELPER_SOCK", "AGENTBOX_BOX")}
@@ -792,7 +758,6 @@ class JjIdentityTest(Home):
                            capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
         chain = json.loads(r.stdout)["jjConfig"]
-        # The chain jj named, not a fallback of omp's own.
         self.assertIn(str(self.home / ".jjconfig.toml"), chain.split(":"))
         self.env["JJ_CONFIG"] = chain
         repo = self.init("elsewhere/legion", "https://github.com/cybermonklabs/legion.git")
@@ -825,7 +790,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.commit_identity(self.init(f"both-{i}", *remotes)), (CYBERMONK, CYBERMONK))
 
     def test_a_checkouts_own_git_identity_decides(self) -> None:
-        # ~/src/oh-my-pi's local git config holds the noreply address, which wins over its cybermonklabs remote.
         for path, url in (("src/oh-my-pi", "https://github.com/cybermonklabs/oh-my-pi"),
                           ("src/dotfiles", "https://github.com/sjawhar/dotfiles")):
             with self.subTest(path=path):
@@ -834,7 +798,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.commit_identity(repo), (NOREPLY, NOREPLY))
 
     def test_a_repositorys_or_workspaces_own_jj_identity_wins_over_gits(self) -> None:
-        # `git-identity nr` in one knives workspace sets jj's identity for that workspace alone, and leaves git's.
         for scope in ("--workspace", "--repo"):
             with self.subTest(scope=scope):
                 repo = self.init(f"elsewhere/legion{scope}", "https://github.com/cybermonklabs/legion")
@@ -842,7 +805,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.commit_identity(repo), (NOREPLY, NOREPLY))
 
     def test_jj_user_and_jj_email_win(self) -> None:
-        # The Legion daemon commits as its role's GitHub App this way.
         repo = self.init("elsewhere/legion", "https://github.com/cybermonklabs/legion")
         bot = "sjawhar-agent[bot] <329211056+sjawhar-agent[bot]@users.noreply.github.com>"
         self.env.update(JJ_USER="sjawhar-agent[bot]", JJ_EMAIL="329211056+sjawhar-agent[bot]@users.noreply.github.com")
@@ -855,8 +817,6 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.commit_identity(self.init(path, *remotes)), (DEFAULT, DEFAULT))
 
     def test_a_jj_rewrite_of_a_cybermonk_git_commit_keeps_its_signature(self) -> None:
-        # With signing.behavior = "own", jj signs a rewrite of a commit whose author email is its user.email and drops
-        # the signature of any other; a git commit there is cybermonk's, so jj must be too.
         self.signing_key()
         repo = self.home / "elsewhere" / "legion"
         repo.mkdir(parents=True)

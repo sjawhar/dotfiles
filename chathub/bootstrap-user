@@ -1,8 +1,4 @@
 #!/bin/bash
-# One time, on the hub machine, after installers/chathub.sh: create @sami:chathub and
-# give agents a token. Stores MATRIX_HUB_URL, MATRIX_HUB_TOKEN and MATRIX_HUB_PASSWORD in
-# this machine's own agent-tier secrets.local.env, never the shared secrets.env: the hub
-# listens on loopback only, and the token acts as Sami on every chat network (HOME-104).
 set -euo pipefail
 
 DOTFILES="${DOTFILES_DIR:-$HOME/.dotfiles}"
@@ -16,10 +12,6 @@ fi
 password="$(openssl rand -hex 24)"
 
 systemctl --user stop tuwunel
-# create-user fails harmlessly if a previous run already created @sami (errors are
-# ignored); reset-password then sets the password this run knows either way. Tuwunel
-# logs passwords it sets, so this one-shot run's output is discarded instead of
-# reaching the journal.
 "$DOTFILES/chathub/tuwunel-serve" \
     -O "admin_execute_errors_ignore=true" \
     -O "admin_execute=[\"users create-user sami $password\", \"users reset-password sami $password\", \"server shutdown\"]" \
@@ -40,8 +32,6 @@ login="$(jq -n --arg pw "$password" '{
 token="$(curl -sf -X POST "$HUB/_matrix/client/v3/login" \
     -H 'Content-Type: application/json' -d "$login" | jq -er .access_token)"
 
-# `secrets edit-local` hands $EDITOR the decrypted file. This editor appends the three
-# keys; it lives on the per-user tmpfs, never on disk.
 editor="$(mktemp -p "${XDG_RUNTIME_DIR:?}" chathub-editor.XXXXXX)"
 trap 'rm -f "$editor"' EXIT
 cat > "$editor" <<EOF

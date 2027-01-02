@@ -37,7 +37,6 @@ class SshKeygenShim(unittest.TestCase):
         self.after = root / "after"
         write_stub(self.before, "before")
         write_stub(self.after, "after")
-        # The shim's own tools, without the system's real ssh-keygen beside them.
         self.tools = root / "tools"
         self.tools.mkdir()
         for tool in ("readlink", "dirname"):

@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_browser_capture import script_python  # noqa: E402 - found through the path above
+from test_browser_capture import script_python  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / "worktree-clone-check"
 
@@ -55,14 +55,13 @@ class WorktreeCloneCheckTest(unittest.TestCase):
         self.root = self.base / "worktrees"
         (self.root / "proj").mkdir(parents=True)
 
-        # The upstream repository lives OUTSIDE the root, as ~/src/<project> does.
         self.origin = self.base / "origin"
         self.origin.mkdir()
         git("init", "-q", "-b", "main", ".", cwd=self.origin)
         (self.origin / "file").write_text("one\n")
         git("add", "file", cwd=self.origin)
         git("commit", "-qm", f"first\n\nOmp-Session: {SESSION}", cwd=self.origin)
-        git("repack", "-adq", cwd=self.origin)  # a pack, so the stores have an object set
+        git("repack", "-adq", cwd=self.origin)
 
     def run_check(self, *argv: str) -> tuple[int, str]:
         done = subprocess.run([self.python, str(SCRIPT), str(self.root), *argv],
@@ -85,7 +84,6 @@ class WorktreeCloneCheckTest(unittest.TestCase):
         self.assertIn("head    branch main", out)
         self.assertIn("reflog", out)
         self.assertIn("clone: from", out)
-        # It changed nothing: both children are still what they were.
         self.assertTrue((self.root / "proj" / "real" / ".git").is_file())
         self.assertTrue((self.root / "proj" / "copy" / ".git").is_dir())
 
@@ -99,7 +97,6 @@ class WorktreeCloneCheckTest(unittest.TestCase):
         self.assertIn("duplication: 0 bytes", out)
 
     def test_hardlinked_store_is_not_duplicated_bytes_but_a_second_inode_is(self) -> None:
-        # `git clone <path>` hardlinks the packs: two directories, one copy on disk.
         git("clone", "-q", str(self.origin), str(self.root / "proj" / "hardlinked"), cwd=self.base)
         git("clone", "-q", str(self.root / "proj" / "hardlinked"),
             str(self.root / "proj" / "hardlinked-too"), cwd=self.base)
@@ -108,7 +105,6 @@ class WorktreeCloneCheckTest(unittest.TestCase):
         self.assertIn("hardlinked to another store", out)
         self.assertIn("duplication: 0 bytes", out)
 
-        # --no-hardlinks copies the same objects to their own inode: now bytes are duplicated.
         git("clone", "-q", "--no-hardlinks", str(self.origin),
             str(self.root / "proj" / "own-inode"), cwd=self.base)
         code, out = self.run_check()

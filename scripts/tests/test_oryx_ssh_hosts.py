@@ -40,9 +40,6 @@ class OryxSshHosts(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def ssh_g(self, host: str) -> dict[str, list[str]]:
-        # OpenSSH expands ~ in `Include ~/.ssh/config.local` from the account's
-        # passwd home, not from HOME, so the temporary HOME would not keep a real
-        # config.local out. ssh reads a copy without the Include line.
         config = Path(self.temp_dir.name) / "ssh-config"
         lines = SSH_CONFIG.read_text(encoding="utf-8").splitlines(keepends=True)
         config.write_text("".join(line for line in lines if not line.startswith("Include ")), encoding="utf-8")
@@ -72,12 +69,6 @@ class OryxSshHosts(unittest.TestCase):
         self.assertTrue(values["controlpath"][0].endswith("/.ssh/sockets/agent@oryx.thecybermonk.com-22"))
 
     def test_oryx_signin_shows_its_url_and_opens_in_brave(self) -> None:
-        # cloudflared opens the Access sign-in with the first xdg-open on its
-        # PATH. Host oryx's ProxyCommand runs here with a cloudflared that does
-        # only that and a brave-browser that records its HOME and the URL it
-        # gets, in a new session with no terminal, so the URL goes to standard
-        # error. HOME is a temporary directory: Brave must still start with the
-        # account's home, where its signed-in profile is.
         url = "https://oryx.thecybermonk.com/cdn-cgi/access/cli?token=test"
         (self.home / ".dotfiles").symlink_to(DOTFILES)
         fakes = Path(self.temp_dir.name) / "fakes"

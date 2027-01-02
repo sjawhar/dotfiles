@@ -49,6 +49,11 @@ for a in "$@"; do
 done
 """
 
+CREDENTIAL_STUB = r"""
+echo "this machine holds no Envoy credential" >&2
+exit 3
+"""
+
 
 def write_stub(directory: Path, name: str, body: str) -> None:
     path = directory / name
@@ -63,6 +68,7 @@ class EnvoyCase(unittest.TestCase):
         stub_dir = self.root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "curl", CURL_STUB)
+        write_stub(stub_dir, "credential", CREDENTIAL_STUB)
         bun = shutil.which("bun")
         assert bun is not None, "bun is required"
         (stub_dir / "bun").symlink_to(bun)
@@ -80,6 +86,7 @@ class EnvoyCase(unittest.TestCase):
             "CURL_LOG": str(self.curl_log),
             "CURL_HEADERS": str(self.headers),
             "CURL_SESSIONS": str(self.sessions),
+            "ENVOY_CREDENTIAL_COMMAND": str(stub_dir / "credential"),
         }
 
     def tearDown(self) -> None:
@@ -248,7 +255,6 @@ class Listener(EnvoyCase):
                 self.assert_refused(result, f"{self.neutral} sets envoy.enabled to false: Envoy is off")
 
     def test_without_an_enabled_section_only_a_variable_names_an_envoy(self) -> None:
-        # A section without enabled: true counts for nothing, its url and token included.
         self.write(self.neutral, {"envoy": {"url": "http://listener.test", "token": "file-token"}})
         result = self.ps()
         self.assert_refused(
@@ -505,7 +511,7 @@ class BearerCheck(EnvoyCase):
             ),
             ("secret-literal", other_origin, wrong_origin),
             ("", {}, f"envoy.token in {file.name} must be a non-empty bearer token"),
-            ("", other_origin, wrong_origin),  # The origin is checked before the token.
+            ("", other_origin, wrong_origin),
             ("!false", {}, f"{file.name}: envoy.token's command exited with status 1"),
             ("!true", {}, f"{file.name}: envoy.token's command printed nothing"),
         ):
@@ -539,7 +545,6 @@ class Bearer(EnvoyCase):
             f"ENVOY_URL names https://listener.test, but {self.neutral}'s envoy.token is for http://listener.test; "
             "set ENVOY_TOKEN or ENVOY_TOKEN_FILE for it",
         )
-        # The same origin spelled another way: case, user info, the default port, a path.
         result = self.ps(ENVOY_URL="HTTP://user@Listener.TEST:80/base/")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.called_urls(), ["HTTP://user@Listener.TEST:80/base/v1/sessions"])
@@ -558,7 +563,6 @@ class Bearer(EnvoyCase):
             ({"ENVOY_TOKEN": "plain-token"}, "plain-token"),
             ({"ENVOY_TOKEN_FILE": str(pointer), "ENVOY_TOKEN": "plain-token"}, "pointed-token"),
             ({"ENVOY_TOKEN_FILE": "", "ENVOY_TOKEN": "plain-token"}, "plain-token"),
-            # Another listener needs a token of its own, which a variable gives.
             ({"ENVOY_URL": "http://other.test", "ENVOY_TOKEN": "plain-token"}, "plain-token"),
         ):
             with self.subTest(extra=extra):

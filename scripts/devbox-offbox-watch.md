@@ -59,10 +59,14 @@ address every pass — and it is read once with `tailscale ip -4 <the node name>
 
 **Every message is also a log line.** Each alert and each refusal prints
 `OFFBOX-ALERT <json>` (kind, targets, the watched host, the text) on stdout as well as going to
-Envoy. In the cluster there is no Envoy client in the pod at all and its state directory dies with
-the pass, so that line is the only thing that leaves a finished pod; a log monitor on the marker
-posts to `#fleet-alerts` and to the box-health role, and the job needs no second credential for it
-(agent-infra#2194).
+its targets. In the cluster there is no Envoy client in the pod at all and its state directory dies
+with the pass, so that line is the only thing that leaves a finished pod; a log monitor on the
+marker posts to `#fleet-alerts` and to the box-health role, and the job needs no second credential
+for it (agent-infra#2194). That monitor is agent-infra's `monitoring/offboxwatch.go`. Today it opens
+an incident for each kind of line it matches and sends a notification for it, at most one per
+300 s, to #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion controller
+(the Envoy role `legion-infra-controller`); the whole line stays in the pod's log. The targets this
+script names do not change it.
 
 ## Why it exists
 
@@ -85,14 +89,14 @@ never inferred from a title or directory. There is no separate window key or pla
 
 ## What it does each run
 
-1. One ssh probe. Two failures in a row alert the SRE and the chief of staff.
+1. One ssh probe. Two failures in a row alert the box's owner and the chief of staff.
 2. The writeback-stall test: a process in state D running `umount` or `fusermount3`, or
    `/proc/pressure/io` full avg10 above 5. A stall that holds for 10 minutes is its own alert, and
    while one holds **no session is restarted** — a resume into a stalled box hangs, as 87 did on
    2026-11-04. `--remote-proc` points the test at a private procfs, which is how it is tested
    without stalling anything.
 3. The merge train, `/mnt/nvme/sami/tmp/verified-linux/redesign/merge-train`: its operator (the
-   `agent` in `runner.lock`) and the Verified Linux lead hear when the queue holds work and
+   `agent` in `runner.lock`) and LINUX's Legion controller hear when the queue holds work and
    `events.tsv` has not moved for 30 minutes, when `runner.lock` names a pid that is not
    running, when `gate.lock` does, and when any of the three standing train processes
    (`operator/revert_watch.py`, `operator/nightly_accept_load.py`, `operator/snapshot.sh
@@ -141,7 +145,7 @@ never inferred from a title or directory. There is no separate window key or pla
    fails with a report: rebuild the layout before retrying. When omp-session-live says it is
    live, its `after` message is sent.
 
-## The five refusals
+## The six refusals
 
 * **A writeback stall.** Nothing is restarted while one holds.
 * **3 restarts in 10 minutes, 10 in an hour**, across every session. Past that it reports and
@@ -172,24 +176,72 @@ never inferred from a title or directory. There is no separate window key or pla
   come, so a relaunch that died must not make a session unrestartable for ever.
   `scripts/tests/test_devbox_offbox_watch_refusals.py` holds a fresh marker refusing and an
   expired one not.
+* **An answer omp-session-live could not give.** `devbox-offbox-act live` prints
+  `live <id> unknown <why>` when omp-session-live exits other than 0 or 1 (3: a box, or the SQL
+  session leases, it could not read). An omp on SQL storage started from a prompt names its
+  session nowhere but its lease in `public.omp_session_leases`, so on a failed lease read a live
+  session looks dead to every other reading. Such a session is refused, reported once, and judged
+  again on the next run. `scripts/tests/test_devbox_offbox_watch_refusals.py` holds it.
 
-Every one of them is an Envoy message, deduped to one per condition, to the SRE and to the holder
-of the session's role. Every restart names the full `--dir` list its resume gave the box: a box
-with too few of them looks healthy and fails hours later at one path (CURL, 2026-11-04).
+Every one of them goes, deduped to one per condition, to the box's owner and over Envoy to the
+holder of the session's role. Every restart names the full `--dir` list its resume gave the box: a
+box with too few of them looks healthy and fails hours later at one path (CURL, 2026-11-04).
 
-## When Envoy will not take a message
+## Where notices go
 
-Envoy's hub is `envoy-hub.tail12ec1c.ts.net`, a tailnet node of its own, so an alert about a dead
-sami-devbox still goes out; the installer prints which host the hub is and warns if it ever
-becomes sami-devbox. A message Envoy refuses is written to
+The box's owner hears its notices in Slack's #fleet-alerts: `--owner` (or `BOX_HEALTH_OWNER`)
+defaults to `fleet-alerts`, which posts each one through `scripts/fleet-alert` beside the script,
+as program `devbox-offbox-watch`. dispatch://INFRA-7300's approved R2 has alerts reach each fan
+through Slack, and no alert route names a fan's role; `superfans/alert-areas.yaml` in
+theorem-labs/agent-infra gives the program its fan. The alert sink posts `agent-infra alert from
+devbox-offbox-watch: <the message>`, one line per key and UTC day. The key is
+`devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about sessions:
+the session's id for a notice about one (its restart, a refusal of it alone, its after message
+sent), and for a notice about several (`refuse-untestable`, `refuse-stall`, `refuse-limit`,
+`refuse-box-restart`) their set, the one id or `<n>-sessions-<digest of the sorted ids>`, so an
+episode for other sessions the same day is a post of its own. `report-only` and `defer-budget`,
+which speak every pass, take the run's UTC stamp instead, `run-<YYYYmmddTHHMMSSZ>`, so every pass
+posts. A box that goes down twice in one UTC day is posted once.
+
+The route is fleet-alert's own default, so the machine the watch runs on needs nothing installed
+for it beyond `gcloud`, `jq` and `timeout`; `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the
+service's environment override it. The log says `told #fleet-alerts: <message>`, or `COULD NOT
+POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`. Each post has up to 120 s.
+
+A role topic or a session id given with `--owner` or `BOX_HEALTH_OWNER` hears the box's notices
+over Envoy instead, as before. The merge train's alarms are not box notices: they go to LINUX's
+Legion controller, `notifications.role.legion-linux-controller` (`--merge-train-owner`, or
+`OFFBOX_MERGE_TRAIN_OWNER`), which holds the Verified Linux lane's work
+(dispatch://INFRA-2700/spec, R2), and to the box's owner. The chief of staff (`--chief`) hears the
+box go down and its writeback stall. Neither default is a fixed session id: a role passes to its
+next holder. Until this change the box owner's notices went to the retired box-health lead's role,
+and the merge train's to the Verified Linux lead's, roles that no session held
+(dispatch://INFRA-2397).
+
+## When a notice does not reach its target
+
+Envoy's hub runs on a node of its own, off sami-devbox, so an alert about a dead sami-devbox still
+goes out; the installer prints which host the hub is and warns if it ever becomes sami-devbox. A
+post fleet-alert could not make, and a message Envoy refuses, is written to
 `~/.local/state/devbox-offbox-watch/undelivered/<time>-<kind>.txt` on sami-rocqperf, and the
 journal says so.
+
+A role is read before it is told: `envoy role --json <role>`, Envoy's own role record, as the fan
+watch reads it. A holder whose `holder_state` is `live` hears the notice. A role that no live
+session holds (the listener's 404 `unclaimed` or `holder_lapsed`, or a holder in another state)
+sends it to the holder of `superfan-cloud`, the cloud fan, which owns this watch and the box's
+health (dispatch://INFRA-2397), and the journal says so in one line:
+`role <role> has no live holder (<why>); its notice goes to superfan-cloud instead`. A session that
+two targets resolve to hears the notice once. A role read that fails, and a `superfan-cloud` that
+nobody holds live, are an undelivered message as above. On 2026-12-20 every one of the 24 roles the
+registry's entries named was unheld, standing leads' among them, so until then each notice for
+one of those sessions reached nobody.
 
 ## Report-only
 
 It restarts nothing while `DEVBOX_OFFBOX_REPORT_ONLY` is set (the drop-in
 `~/.config/systemd/user/devbox-offbox-watch.service.d/report-only.conf` on sami-rocqperf) or
-`--report-only` is given. Every run then logs what it would have restarted and sends the SRE one
+`--report-only` is given. Every run then logs what it would have restarted and sends the box's owner one
 message naming each session with its tmux stream target, cwd, `--dir` list and resume line. The
 target uses `chief` if absent on the server. Alerts and refusals
 go out as usual. That is how it runs until a person says automatic restarting is live; removing

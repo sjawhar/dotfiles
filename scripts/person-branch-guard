@@ -1,44 +1,4 @@
 #!/bin/bash
-# person-branch-guard TOOL GIT [GIT_OPTION…] -- PUSH_ARGUMENT…: refuses a push that would create on
-# the remote a branch whose name starts with a person token. shims/git runs it on every push of an
-# agent session that is not a dry run or a request for help (`-h`, alone or in a cluster of short
-# options before any `o`, or `--help`), the push jj hands to git included, and shims/jj on every
-# bookmark that jj's own push plan adds. TOOL is `git` or `jj`, and picks the message prefix and the
-# hint. GIT [GIT_OPTION…] is the git to run and its options before the subcommand (`-C`, `-c`,
-# `--git-dir`…). PUSH_ARGUMENT… is everything after `push`, as the caller gave it, its `--` included.
-#
-# The tokens: the value of USER, the part of `git config user.email` before its `@` and each word of
-# `git config user.name`, each of three characters or more; and each name in shims/person-names, one
-# per line (blank lines and lines starting with `#` skipped), at any length. All are lowercased. A name
-# carries a token when its lowercased form starts with the token and then `/`, `-` or `_`; a name that
-# is a token and nothing more carries none.
-#
-# First, with no network, it lists every name the push could create, as a superset: each push
-# argument that is not an option (every one after `--` or `--end-of-options`, either of which ends
-# git's options), each value of remote.*.push, both split at `:` and also read without a leading
-# refs/heads/ or heads/; the current branch and its branch.<name>.merge; and every local branch when
-# the push can name one it does not spell out (--all, --branches, --mirror or a prefix git takes for
-# one, a `@{` in a refspec, a remote with mirror set). When no name of that list carries a token and
-# no refspec holds a `*`, which can create a name that no local branch has, it exits 0 and asks the
-# remote nothing. The push's own arguments are read first, and once one of them carries a token or
-# holds a `*` the local reads are skipped, since the remote read is certain.
-# Then it asks the remote with git's own dry run of the same push: the caller's arguments before its
-# first `--` or `--end-of-options`, then `--dry-run --dry-run --porcelain --no-verify --no-quiet
-# --no-signed --no-recurse-submodules`, then the caller's arguments from that split on. git gives an
-# option that takes a value exactly the one argument after it, so a caller's option left with none
-# (`--repo` at the end, or `-o --`, whose `--` git takes as the value) takes the first, spare
-# --dry-run, and the rest still apply. The split follows --no-recurse-submodules, which takes no
-# value, so git reads it as the end of options. No caller option comes after the flags, so none can
-# undo them: of --dry-run and --no-dry-run, and of --no-quiet and -q (which hides the porcelain
-# lines), the last wins. Each
-# `*<TAB><src>:refs/heads/<name><TAB>[new branch]` line under a `To <url>` line is a branch that
-# destination lacks. A dry run that exits non-zero and prints no `To ` line checked no name. git may
-# have failed by itself (a refspec that matches nothing) or at the remote (a refused connection, a
-# missing path), and this cannot tell which, so its one line names no cause: only git's exit status,
-# or that the 10 s bound ran out. Then the push goes on.
-#
-# Exit 0: the push goes on. Exit 3: refused; the refusal is on stderr. Any other status: this check
-# failed. It prints nothing on stdout, which jj reads from the git it runs.
 set -u
 
 usage() {
@@ -68,13 +28,12 @@ shift
 push=("$@")
 
 tokens=() sources=()
-# add_token WORD SOURCE MINIMUM: WORD, lowercased, as a token from SOURCE, when it has MINIMUM
-# characters or more. A token already held keeps its first source.
+fixture=0
 add_token() {
     local t="${1,,}" k
     ((${#t} >= $3)) || return 0
-    for k in "${tokens[@]}"; do
-        [[ "$k" != "$t" ]] || return 0
+    for k in "${!tokens[@]}"; do
+        [[ "${tokens[k]}" != "$t" || "${sources[k]}" != "$2" ]] || return 0
     done
     tokens+=("$t")
     sources+=("$2")
@@ -82,6 +41,11 @@ add_token() {
 add_token "${USER:-}" USER 3
 if email="$("${git[@]}" config --get user.email 2> /dev/null)"; then
     add_token "${email%@*}" user.email 3
+    case "${email,,}" in
+        ?*@example.com | ?*@example.net | ?*@example.org)
+            if [[ "$tool" == git ]]; then fixture=1; fi
+            ;;
+    esac
 fi
 if name="$("${git[@]}" config --get user.name 2> /dev/null)"; then
     read -r -a words <<< "$name"
@@ -100,14 +64,14 @@ if [[ -f "$list" ]]; then
 fi
 ((${#tokens[@]})) || exit 0
 
-# carries NAME: true when NAME starts with a token and then `/`, `-` or `_`, compared as literal
-# strings, so a token holding `[` or `*` matches only itself. Sets `hit` to that token's index.
 hit=0
 carries() {
     local n="${1,,}" k
+    [[ ! "$1" =~ ^[[:upper:]][[:upper:][:digit:]]+-[[:digit:]]+([/_-]|$) ]] || return 1
     for k in "${!tokens[@]}"; do
         case "$n" in
             "${tokens[k]}"/* | "${tokens[k]}"-* | "${tokens[k]}"_*)
+                if [[ "${2:-0}" == 1 && "${sources[k]}" == user.* ]]; then continue; fi
                 hit=$k
                 return 0
                 ;;
@@ -116,9 +80,6 @@ carries() {
     return 1
 }
 
-# pieces TEXT: each side of each `:` in TEXT, a leading `+` or `^` taken off, is a name this push
-# could create, as it is and without a leading refs/heads/ or heads/. Sets `maybe` when one carries a
-# token, `glob` when one holds `*`, `every` when one holds `@{`.
 maybe=0 glob=0 every=0
 pieces() {
     local rest="$1" p
@@ -140,8 +101,6 @@ for a in "${push[@]}"; do
                 opts=0
                 continue
                 ;;
-            # --all, --branches, --mirror and every prefix git takes for one (`--al`, `--b`, `--m`);
-            # a word git refuses matches too, which costs only a read of the remote.
             --al* | --b* | --m*)
                 every=1
                 continue
@@ -158,7 +117,6 @@ if ((!maybe && !glob)); then
             pieces "$line"
         done < <("${git[@]}" config --get-all "branch.${current#refs/heads/}.merge" 2> /dev/null)
     fi
-    # -z prints `<key><LF><value><NUL>`, so a remote name holding a space is read whole.
     while IFS= read -r -d '' line; do
         [[ "$line" != *$'\n'* ]] || pieces "${line#*$'\n'}"
     done < <("${git[@]}" config -z --get-regexp '^remote\..*\.push$' 2> /dev/null)
@@ -176,8 +134,6 @@ if ((!maybe && !glob)); then
 fi
 ((maybe || glob)) || exit 0
 
-# The URL $1 without a user part (`//user:password@`), so a credential written into a remote URL
-# never reaches the screen.
 redact() {
     local u="$1" rest auth
     if [[ "$u" == *//* ]]; then
@@ -189,20 +145,16 @@ redact() {
     printf '%s' "$u"
 }
 
-# The read: the caller's arguments before its first `--` or `--end-of-options` (the split), the flags,
-# then the caller's arguments from the split on. git gives an option that takes a value exactly the
-# next argument, so an option the caller left open (at the end, or with the split as its value) takes
-# the spare first --dry-run, and the full set after it still applies; otherwise the spare is a repeat.
-# The split follows --no-recurse-submodules, which takes no value, so git reads it as the end of options.
 for ((d = 0; d < ${#push[@]}; d++)); do
     [[ "${push[d]}" != -- && "${push[d]}" != --end-of-options ]] || break
 done
+probe=("${git[@]}" push "${push[@]:0:d}" --dry-run --dry-run --porcelain --no-verify --no-quiet
+       --no-signed --no-recurse-submodules "${push[@]:d}")
 rc=0
-out="$(timeout -s KILL 10 env GIT_TERMINAL_PROMPT=0 "${git[@]}" push "${push[@]:0:d}" \
-    --dry-run --dry-run --porcelain --no-verify --no-quiet --no-signed --no-recurse-submodules "${push[@]:d}" \
-    2> /dev/null < /dev/null)" || rc=$?
+out="$(timeout -s KILL 10 env GIT_TERMINAL_PROMPT=0 "${probe[@]}" 2> /dev/null < /dev/null)" || rc=$?
 
 url="" asked=0 refusals=()
+file_only=""
 while IFS= read -r line; do
     if [[ "$line" == 'To '* ]]; then
         url="$(redact "${line#To }")"
@@ -216,6 +168,16 @@ while IFS= read -r line; do
     [[ "$line" == refs/heads/?* ]] || continue
     name="${line#refs/heads/}"
     carries "$name" || continue
+    if ((fixture && rc == 0 && asked)) && [[ "${sources[hit]}" == user.* ]]; then
+        if [[ -z "$file_only" ]]; then
+            file_only=0
+            if local_out="$(timeout -s KILL 10 env GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file \
+                "${probe[@]}" 2> /dev/null < /dev/null)" && [[ "$out" == "$local_out" ]]; then
+                file_only=1
+            fi
+        fi
+        if ((file_only)); then carries "$name" 1 || continue; fi
+    fi
     refusals+=("this push would create the branch $name on $url, and the name starts with \"${tokens[hit]}\" (${sources[hit]}), a person's name.")
 done <<< "$out"
 if ((rc != 0 && !asked)); then

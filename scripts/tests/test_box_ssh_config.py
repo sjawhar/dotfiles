@@ -50,7 +50,6 @@ class BoxSshConfig(unittest.TestCase):
         self.assertEqual((self.home / ".ssh/config").read_text(encoding="utf-8").splitlines()[0],
                          f"Include {self.home}/.ssh/config.d/*.conf")
         self.assertEqual(oct((self.home / ".ssh/config.d/sami-rocqperf.conf").stat().st_mode)[-3:], "600")
-        # `ssh -G` reads it the way ssh itself does.
         shown = subprocess.run(["ssh", "-F", str(self.home / ".ssh/config"), "-G", "sami-rocqperf"],
                                capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual(shown.returncode, 0, shown.stderr)

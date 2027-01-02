@@ -86,13 +86,6 @@ done
 exec /usr/bin/timeout "$@"
 '''
 
-# A helper that a start or a restart left booting (the systemctl stub's `booting` file) refuses
-# `sessions` STUB_REFUSALS times (default 3; `never` keeps refusing), as the real helper refuses
-# with exit 2 before its socket listens, and then answers. Each answer adds a `helper answered`
-# line to the log after the call's own line. With STUB_REFUSE_DELAY set, each refusal takes that
-# many seconds and logs a `helper refused` line when it ends, and a SIGTERM during it takes
-# STUB_STOP_DELAY seconds and logs a `helper stopped` line, like a helper that saves its state as it
-# stops.
 BOOTING_HELPER_STUB = r'''
 echo "helper $*" >>"$STUB_LOG"
 if [[ "$1" == sessions && -f "$STUB_STATE/booting" ]]; then
@@ -114,9 +107,6 @@ echo "helper answered $*" >>"$STUB_LOG"
 printf "%s" "${STUB_SESSIONS:-}"
 '''
 
-# `agent-secrets machine login-status` as cmdMachineLoginStatus answers: the state word on stdout,
-# why on stderr, exit 0 only for `issued`. The client dials the helper once, so while the helper
-# is still booting (or with STUB_UNREACHABLE set) it fails with the dial error and prints no state.
 LOGIN_STATUS_STUB = r'''
 echo "agent-secrets $*" >>"$STUB_LOG"
 [[ "$*" == "machine login-status" ]] || exit 1
@@ -378,8 +368,6 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assertIn(
             f"systemctl --user enable --now {UNIT_NAME}", self.calls()
         )
-        # The first run started the helper itself, so it records the installed files without the
-        # `sessions` call that decides a restart (`timeout 10 ... sessions`), and with no restart.
         for verb in ("restart", "try-restart"):
             self.assertEqual(self.systemctl_verb(self.calls(), verb), [], self.calls())
         helper = self.mise_v1 / "bin" / "agent-secrets-helper"
@@ -516,9 +504,6 @@ class AgentSecretsLocal(unittest.TestCase):
         )
 
     def test_e2_unchanged_run_after_first_install_started_the_helper_is_quiet(self) -> None:
-        # R1: a second run with the same pin, unit, wrapper and broker.env, while the helper
-        # runs, makes no call that enables, starts or restarts it. The first install started the
-        # helper itself, so the helper already runs the installed files.
         self.make_helper_answer_only_after_startup(self.mise_v1)
         self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
         first = self.run_local()
@@ -533,8 +518,6 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assert_positive_log()
 
     def test_h2_unchanged_run_after_starting_a_stopped_helper_on_a_new_pin_is_quiet(self) -> None:
-        # A stopped helper is started on the new pin by `enable --now`, so it already runs the
-        # installed version; the next unchanged run must not restart it.
         self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
         self.assertEqual(self.run_local().returncode, 0)
         (self.state / "active").unlink()
@@ -554,9 +537,6 @@ class AgentSecretsLocal(unittest.TestCase):
     def test_h3_active_but_disabled_helper_on_a_new_pin_still_follows_the_restart_rules(
         self,
     ) -> None:
-        # `enable --now` on an active but disabled helper enables it without restarting it, so
-        # the helper still runs the old pin: the run did not start it, and the new pin is
-        # recorded only through the sessions check and a restart.
         self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
         self.assertEqual(self.run_local().returncode, 0)
         (self.state / "enabled").unlink()
@@ -609,7 +589,6 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assertNotIn("no live launcher credential", output)
         self.assertNotIn("machine login-status exited", output)
         after = new_calls[new_calls.index(f"systemctl --user {lifecycle} {UNIT_NAME}") + 1 :]
-        # Three refusals, the first answer, and then the one login-status call.
         self.assertEqual(
             self.helper_and_client_calls(after),
             ["helper sessions"] * 4
@@ -618,9 +597,6 @@ class AgentSecretsLocal(unittest.TestCase):
         )
 
     def test_l_waits_for_the_restarted_helper_before_login_status(self) -> None:
-        # INFRA-3887: `enable --now` and `try-restart` return before the new helper listens, so
-        # login-status asked at once fails for that reason alone. The installer waits for the
-        # helper it (re)started to answer `sessions`, then reads login-status once.
         self.use_booting_helper(self.mise_v1)
         self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
 
@@ -639,7 +615,6 @@ class AgentSecretsLocal(unittest.TestCase):
             restarted, self.calls()[before:], "try-restart"
         )
         self.assertIn("legion-envoy-v2.0.0", self.marker.read_text(encoding="utf-8"))
-        # Neither run set AGENT_SECRETS_HELPER_SOCKET_WAIT, so each wait is the 10 s default.
         waits = [
             line for line in self.calls() if line.startswith("timeout ") and " bash -c " in line
         ]
@@ -650,7 +625,6 @@ class AgentSecretsLocal(unittest.TestCase):
         self.use_booting_helper(self.mise_v1)
         self.write_env_local(url)
         self.assertEqual(self.run_local(STUB_REFUSALS="0").returncode, 0)
-        # The reasons are legion-envoy-v30.21.1's (helper.NoCredentialReason).
         none = (
             "agent-secrets machine login-status: no machine login since the helper started, "
             "and none kept on this machine; run: agent-secrets machine login"
@@ -669,20 +643,15 @@ class AgentSecretsLocal(unittest.TestCase):
             "journalctl --user -u agent-secrets-helper"
         )
         cases = {
-            # `none` on a helper that proves no machine identity: no machine login has run, and
-            # agent-secrets-login names the operator for the first one.
             "none": (url, {"STUB_LOGIN_STATE": "none", "STUB_LOGIN_REASON": none},
                      f"none\n{none}\n  run: agent-secrets-login <email>"),
             "expired": (url, {"STUB_LOGIN_STATE": "expired", "STUB_LOGIN_REASON": expired},
                         f"expired\n{expired}"),
-            # A helper that proves the machine's identity (broker.Start's startIdentity) answers
-            # `none` until its first trade: no person's login is missing.
             "none with a machine identity": (
                 url + "AGENT_SECRETS_MACHINE_IDENTITY=metadata\n",
                 {"STUB_LOGIN_STATE": "none", "STUB_LOGIN_REASON": none},
                 f"none\n{none}\n{identity}",
             ),
-            # No state on stdout: the client could not ask the helper.
             "no state": (url, {"STUB_UNREACHABLE": "1"}, dial),
         }
         for name, (env_local, stub, expected) in cases.items():
@@ -704,7 +673,6 @@ class AgentSecretsLocal(unittest.TestCase):
         for lifecycle, how in (("enable --now", "start"), ("try-restart", "restart")):
             with self.subTest(how=how):
                 if how == "restart":
-                    # The helper the first run started came up after that run gave up on it.
                     (self.state / "booting").unlink()
                     self.change_pin()
                     self.use_booting_helper(Path(self.env["STUB_MISE_WHERE"]))
@@ -726,7 +694,6 @@ class AgentSecretsLocal(unittest.TestCase):
                 self.assertIn("helper sessions", new_calls)
                 self.assertNotIn("agent-secrets machine login-status", new_calls)
                 self.assertNotIn("no live launcher credential", result.stdout + result.stderr)
-                # The 1 s wait, not the 10 s default, bounds the run.
                 self.assertLess(elapsed, 8)
 
     def test_l4_no_restart_reads_login_status_at_once(self) -> None:
@@ -787,7 +754,6 @@ class AgentSecretsLocal(unittest.TestCase):
                 before = len(self.calls())
                 began = time.monotonic()
 
-                # The outer deadline also stops the whole poll loop on a broken installer.
                 result = subprocess.run(
                     ["/usr/bin/timeout", "18", "bash", str(LOCAL_INSTALLER)],
                     capture_output=True,
@@ -833,15 +799,8 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assertLess(elapsed, 8)
 
     def test_l8_a_wait_that_ends_leaves_no_sessions_call_running(self) -> None:
-        # On 2026-12-13, under `pytest -n 16`, test_l6 failed in tearDown with "Directory not
-        # empty": the `sessions` call in flight when the installer's wait ended ran on after the
-        # installer exited, and wrote this test's stub log while tearDown removed the directory.
-        # Here each refusal takes 1.5 s, so the 1 s wait ends inside the first call, and that call
-        # takes 0.3 s to stop once it is told to.
         self.use_booting_helper(self.mise_v1)
         self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
-        # Every process the run starts inherits the write end of this pipe, which the installer
-        # never redirects, so its read end reaches end of file once the last of them has exited.
         read_end, write_end = os.pipe()
         try:
             result = subprocess.run(
@@ -872,10 +831,8 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assertIn("within 1 s after its start", result.stdout)
         self.assertIn("helper sessions", at_exit)
         self.assertTrue(ended, "a process the installer started still ran 10 s after it exited")
-        # The call in flight is stopped at the deadline, not left to finish its refusal ...
         self.assertIn("helper stopped", at_exit, at_exit)
         self.assertNotIn("helper refused sessions after 1.5 s", self.calls())
-        # ... and the installer goes on only once it has exited.
         self.assertEqual(
             self.calls()[len(at_exit) :], [], "a call the installer started logged after it exited"
         )

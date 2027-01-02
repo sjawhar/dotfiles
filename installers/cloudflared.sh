@@ -1,11 +1,9 @@
 #!/bin/bash
-# Install Cloudflare Access's SSH client from its pinned GitHub release file, checked by SHA-256,
-# at the same version as dojo's platform/oryx-edge/deploy/install-cloudflared.sh.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-VERSION=2026.10.7
+VERSION=2026.12.0
 PREFERENCES=/etc/apt/preferences.d/cloudflared.pref
 INSTALL_ROOT="${INSTALL_ROOT:-}"
 
@@ -19,9 +17,8 @@ if has_pinned_version; then
     exit 0
 fi
 
-# Published in https://github.com/cloudflare/cloudflared/releases/tag/2026.10.7.
-SHA256_AMD64=70b1a1e0f46033ffc8d90b406e554044ba6cbf2e4360295ef1163aed31e09393
-SHA256_ARM64=d9407eb6e70ac31f54978a6b408a0320b51b664a6d0b498248692d7ac56bf836
+SHA256_AMD64=463f9762f77350d19cccfa2e8a518f7d69465af9532ef68427c6d1f740c5417d
+SHA256_ARM64=d31aef9629b7cd0157baba418cb56f62ef1100e4fca4509cbb6c84ff392f7efe
 
 arch="$(dpkg --print-architecture)"
 case "$arch" in
@@ -53,8 +50,6 @@ Pin-Priority: 1001
 EOF
 sudo chmod 0644 "$preferences"
 
-# Use dpkg, not apt-get: apt could use a same-version configured cloudflared instead of this checked file.
-# This release has no dependencies.
 sudo dpkg -i "$deb"
 
 if ! has_pinned_version; then

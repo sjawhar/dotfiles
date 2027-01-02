@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Drop the prepared pi_natives addon into an oh-my-pi worktree so `bun install`
-# does not have to build the Rust crate. Part of /data/toolchain on the gate VM.
-#
-# Usage: omp-toolchain-prepare <worktree> [--force]
-#   <worktree>  path of the oh-my-pi checkout (must contain packages/natives)
-#   --force     overwrite addon files that are already there
-#               (default: leave an existing file alone, e.g. one the lane built)
 set -euo pipefail
 
 TOOLCHAIN=${TOOLCHAIN:-/data/toolchain}

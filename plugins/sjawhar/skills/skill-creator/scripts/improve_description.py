@@ -26,8 +26,6 @@ def _call_claude(prompt: str, model: str | None, timeout: int = 300) -> str:
     if model:
         cmd.extend(["--model", model])
 
-    # Remove CLAUDECODE env var to allow nesting claude -p inside a
-    # Claude Code session.
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
 
     result = subprocess.run(
@@ -64,7 +62,6 @@ def improve_description(
         r for r in eval_results["results"] if not r["should_trigger"] and not r["pass"]
     ]
 
-    # Build scores summary
     train_score = (
         f"{eval_results['summary']['passed']}/{eval_results['summary']['total']}"
     )
@@ -165,7 +162,6 @@ Please respond with only the new description text in <new_description> tags, not
         "over_limit": len(description) > 1024,
     }
 
-    # Safety net: if the description is over 1024 chars, ask for a shorter rewrite
     if len(description) > 1024:
         shorten_prompt = (
             f"{prompt}\n\n"
@@ -254,7 +250,6 @@ def main():
     if args.verbose:
         print(f"Improved: {new_description}", file=sys.stderr)
 
-    # Output as JSON with both the new description and updated history
     output = {
         "description": new_description,
         "history": history

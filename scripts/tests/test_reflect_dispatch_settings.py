@@ -104,7 +104,7 @@ class DispatchSettings(unittest.TestCase):
         ):
             env |= change
             with self.subTest(name):
-                self.assertEqual(self.settings(**env), (f"https://{name}.example/api/v1", name))
+                self.assertEqual(self.settings(**env), (f"https://{name}.example/api/v2", name))
 
     def test_claude_codes_directory_counts_only_under_claude_code(self) -> None:
         """A shell exports CLAUDE_CONFIG_DIR (Claude Code's docs tell users to), so outside Claude
@@ -124,7 +124,7 @@ class DispatchSettings(unittest.TestCase):
             ("opencode", {"OPENCODE_CONFIG_DIR": str(opencode.parent)}),
         ):
             with self.subTest(extra=extra):
-                self.assertEqual(self.settings(**base, **extra), (f"https://{expected}.example/api/v1", expected))
+                self.assertEqual(self.settings(**base, **extra), (f"https://{expected}.example/api/v2", expected))
 
     def test_a_relative_path_the_rule_uses_is_refused_naming_it(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="t")
@@ -135,22 +135,20 @@ class DispatchSettings(unittest.TestCase):
             CLAUDE_CODE_CHILD_SESSION="1",
             CLAUDE_CONFIG_DIR="claude",
         )
-        # Outside Claude Code the rule does not reach CLAUDE_CONFIG_DIR, so nothing refuses it.
-        self.assertEqual(self.settings(CLAUDE_CONFIG_DIR="claude"), (f"{SERVER}/api/v1", "t"))
+        self.assertEqual(self.settings(CLAUDE_CONFIG_DIR="claude"), (f"{SERVER}/api/v2", "t"))
 
     def test_the_server_is_DISPATCH_URL_else_the_enabled_section(self) -> None:
         self.dispatch(enabled=True, serverUrl=f"{SERVER}/", token="t")
-        self.assertEqual(self.settings(), (f"{SERVER}/api/v1", "t"))
+        self.assertEqual(self.settings(), (f"{SERVER}/api/v2", "t"))
         self.dispatch(enabled=True, token="t")
-        self.assertEqual(self.settings(), ("http://localhost:8766/api/v1", "t"))
-        self.assertEqual(self.settings(DISPATCH_URL="http://localhost:8766/base"), ("http://localhost:8766/base/api/v1", "t"))
+        self.assertEqual(self.settings(), ("http://localhost:8766/api/v2", "t"))
+        self.assertEqual(self.settings(DISPATCH_URL="http://localhost:8766/base"), ("http://localhost:8766/base/api/v2", "t"))
 
     def test_dispatch_off_is_refused(self) -> None:
         self.refused(f"no envoy.json at {self.neutral}, and DISPATCH_URL is not set: Dispatch is off")
         self.dispatch(enabled=False, serverUrl=SERVER, token="t")
         self.refused(f"{self.neutral} sets dispatch.enabled to false: Dispatch is off")
         self.refused("Dispatch is off", DISPATCH_URL=SERVER, DISPATCH_TOKEN="t")
-        # A section without enabled: true names no server.
         self.dispatch(serverUrl=SERVER, token="t")
         self.refused(f"{self.neutral} has no dispatch section with enabled true, and DISPATCH_URL is not set")
 
@@ -162,14 +160,12 @@ class DispatchSettings(unittest.TestCase):
             DISPATCH_URL="https://other.example",
         )
         self.refused("is for https://dispatch.example", DISPATCH_URL="http://dispatch.example")
-        # The same origin spelled another way: case, user info, the default port, a path.
         self.assertEqual(
             self.settings(DISPATCH_URL="HTTPS://user@Dispatch.EXAMPLE:443/x"),
-            ("HTTPS://user@Dispatch.EXAMPLE:443/x/api/v1", "file-token"),
+            ("HTTPS://user@Dispatch.EXAMPLE:443/x/api/v2", "file-token"),
         )
-        # A section without enabled: true still pairs its token with the server written beside it.
         self.dispatch(token="file-token")
-        self.assertEqual(self.settings(DISPATCH_URL="http://localhost:8766"), ("http://localhost:8766/api/v1", "file-token"))
+        self.assertEqual(self.settings(DISPATCH_URL="http://localhost:8766"), ("http://localhost:8766/api/v2", "file-token"))
 
     def test_the_variables_name_the_token_ahead_of_the_file(self) -> None:
         self.dispatch(enabled=True, serverUrl=SERVER, token="file-token")
@@ -177,7 +173,6 @@ class DispatchSettings(unittest.TestCase):
         self.assertEqual(self.settings(DISPATCH_TOKEN="plain")[1], "plain")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE=str(pointer), DISPATCH_TOKEN="plain")[1], "pointed-token")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE="", DISPATCH_TOKEN="")[1], "file-token")
-        # A token for another server comes from a variable.
         self.assertEqual(self.settings(DISPATCH_URL="https://other.example", DISPATCH_TOKEN="plain")[1], "plain")
 
     def test_dispatch_token_with_javascript_whitespace_or_controls_is_refused(self) -> None:
@@ -316,7 +311,6 @@ class DispatchSettings(unittest.TestCase):
                     self.assertIn(f"{section}.{key}: must be an http or https URL", result.stderr)
 
     def test_http_kind_takes_what_the_plugin_takes(self) -> None:
-        # Intercept network I/O in the child after it constructs its request.
         _ = self.write(
             self.root / "sitecustomize.py",
             textwrap.dedent("""\
@@ -325,9 +319,12 @@ class DispatchSettings(unittest.TestCase):
                 import os
                 import urllib.request
 
+                class Answer(BytesIO):
+                    headers = {}
+
                 def urlopen(request, **kwargs):
                     Path(os.environ['REQUEST_LOG']).write_text(request.full_url)
-                    return BytesIO(b'[]')
+                    return Answer(b'{"items": [], "total": 0}')
 
                 urllib.request.urlopen = urlopen
                 """),
@@ -343,7 +340,8 @@ class DispatchSettings(unittest.TestCase):
                     result = self.run_script(PYTHONPATH=str(self.root), REQUEST_LOG=str(request_log))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     expected = url if section == "dispatch" else "http://localhost:8766"
-                    self.assertEqual(request_log.read_text(encoding="utf-8"), f"{expected}/api/v1/projects")
+                    self.assertEqual(request_log.read_text(encoding="utf-8"),
+                                     f"{expected}/api/v2/projects?limit=200&offset=0")
 
     def test_DISPATCH_URL_refuses_an_invalid_port(self) -> None:
         result = self.run_script(DISPATCH_URL="http://127.0.0.1:65536", DISPATCH_TOKEN="t")

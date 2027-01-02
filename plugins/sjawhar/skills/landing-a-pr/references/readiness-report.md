@@ -1,17 +1,17 @@
 # The readiness report
 
-Read before you write the readiness report (the packet), after `pr-gate`. Which verdicts count is in `review-and-readiness.md`.
+Read before you write the readiness report (the packet). Which verdicts count is in `review-and-readiness.md`.
 
 ## The packet
 
 - **Head and scope:** full sha, title, changed files, measured deploy consequence, production-behavior disclosure.
-- **Verification:** scenarios, surface, outcome, duration and evidence links at this head. A waiver from the person who owns the work is a disclosed limit, never a pass.
+- **Verification:** scenarios, surface, outcome, duration and evidence links. A waiver from the person who owns the work is a disclosed limit, never a pass.
 - **CI:** full current-head check state and diagnosed failures.
 - **Review state:** each review, comment and finding by its author's ID with its disposition: `fixed @ <commit>`, `rejected because <evidence>`, or `no reviews posted yet, waiting`. Cite verdicts by PR-comment URL, each bound to its sha, never by an agent message or session file.
 
 ## Notes
 
-- `pr-gate`'s header lists what it checks. It does not read findings or prove paths. An initial UNKNOWN mergeability is not a conflict.
+- An initial UNKNOWN mergeability is not a conflict.
 - Measure deploy consequence from the full file list and diff against the workflow filters, not the body or a stat, and read the incidental changes too.
 - Reread each rollback, version and deploy claim when the event it waits on happens (the deploy, the release, the base move).
 - Reread the PR title and body against the final head: the squash merge message is built from them, and old subjects or retracted claims carry into main.

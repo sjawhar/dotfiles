@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,18 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 ENTRYPOINT = DOTFILES / "agentbox" / "entrypoint.sh"
 SSH_CONFIG = DOTFILES / "agentbox" / "box-ssh-config"
+MISE_TRUST_MARKER = "# mise trusts this box's own directory"
+MISE = next((str(p) for p in (DOTFILES / "bin" / "mise",) if os.access(p, os.X_OK)), None) or shutil.which("mise")
+
+
+def mise_trust_block() -> str:
+    """The entrypoint's mise trust step alone, so the tests need no container."""
+    text = ENTRYPOINT.read_text()
+    assert MISE_TRUST_MARKER in text, "the mise trust step is no longer findable in agentbox/entrypoint.sh"
+    return MISE_TRUST_MARKER + text.split(MISE_TRUST_MARKER, 1)[1].split("# The session's HOME starts empty", 1)[0]
+
+
+SETPRIV = 'setpriv() { while [ "$1" != env ]; do shift; done; "$@"; }\n'
 
 
 class AgentboxStartup(unittest.TestCase):
@@ -24,7 +37,6 @@ class AgentboxStartup(unittest.TestCase):
             mounted = home / ".gcloud"
             own.mkdir(parents=True)
             (mounted / "sdk").mkdir(parents=True)
-            # Both directories have the same st_dev. Bind mounts cannot be detected by device.
             self.assertEqual(own.stat().st_dev, mounted.stat().st_dev)
             prefix = ENTRYPOINT.read_text().split("mkdir -p /var/log", 1)[0]
             setup = r'''
@@ -88,7 +100,6 @@ findmnt() { printf '%s\n' "$FINDMNT_JSON"; }
                 helper.chmod(0o755)
             source = ENTRYPOINT.read_text()
             block = source.split("# Private agent-c images:", 1)[1].split("# A mounted host SSH", 1)[0]
-            # Restore the opening comment after extracting the production startup block.
             block = "# Private agent-c images:" + block
             setup = r'''
 setpriv() { while [ "$1" != env ]; do shift; done; "$@"; }
@@ -136,6 +147,99 @@ secrets() { echo unexpected-login >&2; return 1; }
             self.assertNotIn(str(ssh), events.read_text())
             generated = (root / "etc/50-agentbox-sami-rocqperf.conf").read_text()
             self.assertIn(f"IdentityFile {ssh}/sami-rocqperf", generated)
+
+    def test_an_empty_home_gets_the_image_users_bashrc_and_an_existing_one_is_kept(self) -> None:
+        """omp's bash tool reads its functions from ~/.bashrc alone, and a box's HOME starts empty:
+        the image user's .bashrc, which gives a shell mise's not-found handler, is copied there."""
+        marker = "# The session's HOME starts empty"
+        block = marker + ENTRYPOINT.read_text().split(marker, 1)[1].split("# The session runs as", 1)[0]
+        setup = 'install() { printf "install %s\\n" "$*" >>"$EVENTS"; }\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            events = root / "events"
+            env = {**os.environ, "HOME": str(root), "EVENTS": str(events), "AGENTBOX_USER": "ubuntu"}
+            result = subprocess.run(["bash"], input=setup + block, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(events.read_text().splitlines(),
+                             [f"install -m 0644 -o ubuntu -g ubuntu /opt/agentbox/bashrc {root}/.bashrc"])
+            events.unlink()
+            (root / ".bashrc").write_text("the session's own\n")
+            result = subprocess.run(["bash"], input=setup + block, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(events.exists(), "an existing ~/.bashrc was replaced")
+
+    @unittest.skipUnless(MISE, "no mise binary in bin/ or on PATH")
+    def test_mise_trusts_the_boxs_own_directory_and_no_other_path(self) -> None:
+        """A clone in the box's own directory loads its mise config after startup; a path outside it
+        stays untrusted, and the global config keeps its own roots. Control first: the same clone
+        is refused before the step runs, so the check can fail."""
+        assert MISE is not None
+        mise = MISE
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            (home / "src").mkdir(parents=True)
+            workspace = root / "boxes" / "agentbox-trusttest"
+            clone, outside = workspace / "repo", root / "elsewhere" / "repo"
+            for directory in (clone, outside):
+                directory.mkdir(parents=True)
+                (directory / "mise.toml").write_text('[env]\nAGENTBOX_TRUST_PROBE = "loaded"\n')
+            config = root / "global.toml"
+            config.write_text('[settings]\nparanoid = true\ntrusted_config_paths = ["~/src"]\n')
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MISE_")}
+            env |= {"HOME": str(home), "PATH": f"{Path(mise).parent}:/usr/bin:/bin",
+                    "MISE_DATA_DIR": str(root / "data"), "MISE_GLOBAL_CONFIG_FILE": str(config),
+                    "AGENTBOX_USER": "ubuntu", "AGENTBOX_WORKSPACE": str(workspace)}
+
+            def mise_env(directory: Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([mise, "env", "-s", "bash"], cwd=directory, env=env,
+                                      capture_output=True, text=True, timeout=60)
+
+            before = mise_env(clone)
+            self.assertNotEqual(before.returncode, 0, before.stdout)
+            self.assertIn("not trusted", before.stderr)
+
+            result = subprocess.run(["bash"], input=SETPRIV + mise_trust_block(), capture_output=True,
+                                    text=True, timeout=60, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("agentbox:", result.stderr)
+
+            trusted = mise_env(clone)
+            self.assertEqual(trusted.returncode, 0, trusted.stderr)
+            self.assertIn("AGENTBOX_TRUST_PROBE=loaded", trusted.stdout)
+            untrusted = mise_env(outside)
+            self.assertNotEqual(untrusted.returncode, 0, untrusted.stdout)
+            self.assertIn("not trusted", untrusted.stderr)
+            paths = subprocess.run([mise, "settings", "get", "trusted_config_paths"], cwd="/", env=env,
+                                   capture_output=True, text=True, timeout=60)
+            self.assertEqual(paths.returncode, 0, paths.stderr)
+            trusted_paths: list[str] = json.loads(paths.stdout)
+            self.assertEqual(sorted(trusted_paths), sorted(["~/src", str(workspace)]))
+
+    def test_a_missing_workspace_or_a_failed_mise_is_said_and_startup_goes_on(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            calls, stubs = root / "calls", root / "bin"
+            stubs.mkdir()
+            stub = ('#!/bin/sh\nprintf "%s|%s|%s\\n" "$PWD" "$MISE_GLOBAL_CONFIG_FILE" "$*" >>"$CALLS"\n'
+                    + 'echo "mise ERROR read-only file" >&2\nexit 1\n')
+            (stubs / "mise").write_text(stub)
+            (stubs / "mise").chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("MISE_", "AGENTBOX_"))}
+            env |= {"HOME": str(root), "PATH": f"{stubs}:/usr/bin:/bin", "CALLS": str(calls),
+                    "AGENTBOX_USER": "ubuntu", "MISE_GLOBAL_CONFIG_FILE": "/opt/mise/config.toml"}
+            block = mise_trust_block() + "echo after\n"
+            result = subprocess.run(["bash"], input=SETPRIV + block, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual((result.returncode, result.stdout), (0, "after\n"), result.stderr)
+            self.assertIn("AGENTBOX_WORKSPACE is not set, so mise trusts no clone in this box", result.stderr)
+            self.assertFalse(calls.exists(), "mise ran with no workspace to trust")
+            result = subprocess.run(["bash"], input=SETPRIV + block, capture_output=True, text=True, timeout=30,
+                                    env={**env, "AGENTBOX_WORKSPACE": "/boxes/agentbox-t"})
+            self.assertEqual((result.returncode, result.stdout), (0, "after\n"), result.stderr)
+            self.assertEqual(calls.read_text(),
+                             "/|/opt/mise/config.toml|settings add trusted_config_paths /boxes/agentbox-t\n")
+            self.assertIn("mise does not trust /boxes/agentbox-t", result.stderr)
+            self.assertIn("mise ERROR read-only file", result.stderr)
 
     def test_agentbox_does_not_add_a_metadata_firewall(self) -> None:
         self.assertNotIn("iptables -I DOCKER-USER", ENTRYPOINT.read_text())

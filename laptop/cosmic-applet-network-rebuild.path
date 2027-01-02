@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch dpkg's status for cosmic-applets upgrades
+
+[Path]
+PathChanged=/var/lib/dpkg/status
+Unit=cosmic-applet-network-rebuild.service
+
+[Install]
+WantedBy=default.target

@@ -123,7 +123,7 @@ class ForwardChannels(unittest.TestCase):
         scripts.mkdir(parents=True)
         broker = self.root / "dotfiles/agent-secrets"
         broker.mkdir()
-        for name in ("broker-url.sh", "broker.env"):
+        for name in ("broker-url.sh", "broker.env", "machine-route.sh"):
             shutil.copyfile(DOTFILES / "agent-secrets" / name, broker / name)
         on_google_vm = scripts / "on-google-vm"
         on_google_vm.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")

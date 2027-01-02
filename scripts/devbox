@@ -1,10 +1,4 @@
 #!/bin/bash
-# devbox — open a session on a machine: devbox <host> [-- command].
-#
-# `oryx` goes through Cloudflare Access with ssh and tmux. It does not use mosh.
-# Other hosts use mosh over the tailnet. Bare `devbox` lists the Linux machines
-# online on the tailnet. Arguments after another host pass through to mosh, for
-# example: devbox sami-rocqperf -- tm
 set -euo pipefail
 
 usage() {

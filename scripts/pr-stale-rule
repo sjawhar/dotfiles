@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -uo pipefail
+[ $# -eq 2 ] || { echo "usage: pr-stale-rule <owner/repo> <base-branch>" >&2; exit 2; }
+repo=$1; base=$2
+benc=$(jq -rn --arg b "$base" '$b|@uri')
+say() { printf '%s\t%s\n' "$1" "$2"; exit 0; }
+get() { timeout 30 gh api "$@" 2>/dev/null; }
+
+rules=$(get "repos/$repo/rules/branches/$benc" --paginate) || say unknown "could not read the rulesets on $base"
+rs=$(jq -rs '
+  if length == 0 or any(.[]; type != "array") or any(add[]; type != "object" or (.type | type) != "string") then "bad"
+  else [add[] | select(.type == "pull_request") | .parameters
+        | if (.dismiss_stale_reviews_on_push | type) == "boolean" and (.require_last_push_approval | type) == "boolean"
+          then (.dismiss_stale_reviews_on_push or .require_last_push_approval) | tostring
+          else "missing" end]
+       | if any(. == "true") then "true" elif any(. == "missing") then "missing" else "false" end
+  end' <<<"$rules" 2>/dev/null) || rs=bad
+case $rs in
+  true) say yes "a ruleset on $base sets dismiss_stale_reviews_on_push or require_last_push_approval" ;;
+  missing) say unknown "a pull_request rule on $base lacks dismiss_stale_reviews_on_push or require_last_push_approval" ;;
+  false) ;;
+  *) say unknown "the rulesets read for $base is not a list of rules" ;;
+esac
+
+branch=$(get "repos/$repo/branches/$benc") || say unknown "could not read whether $base has classic protection"
+ce=$(jq -r 'if (.protection.enabled? | type) == "boolean" then .protection.enabled | tostring else "bad" end' <<<"$branch" 2>/dev/null) || ce=bad
+case $ce in
+  false) say no "no ruleset or classic protection on $base dismisses an approval on a push" ;;
+  true) ;;
+  *) say unknown "the branch read for $base gives no protection.enabled" ;;
+esac
+prot=$(get "repos/$repo/branches/$benc/protection") || say unknown "$base has classic protection and its review settings are unreadable (reading them needs admin)"
+cs=$(jq -r '
+  if type != "object" then "bad"
+  elif has("required_pull_request_reviews") | not then "false"
+  else .required_pull_request_reviews
+       | if type == "object" and (.dismiss_stale_reviews | type) == "boolean" and (.require_last_push_approval | type) == "boolean"
+         then (.dismiss_stale_reviews or .require_last_push_approval) | tostring
+         else "missing" end
+  end' <<<"$prot" 2>/dev/null) || cs=bad
+case $cs in
+  true) say yes "classic protection on $base sets dismiss_stale_reviews or require_last_push_approval" ;;
+  false) say no "no ruleset or classic protection on $base dismisses an approval on a push" ;;
+  missing) say unknown "classic protection on $base lacks dismiss_stale_reviews or require_last_push_approval" ;;
+  *) say unknown "the classic protection read for $base is not an object" ;;
+esac

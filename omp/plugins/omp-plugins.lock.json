@@ -1,22 +1,32 @@
 {
   "plugins": {
     "superpowers": {
-      "version": "7.0.1",
+      "version": "7.1.0",
       "enabledFeatures": null,
       "enabled": true
     },
     "@bopstack/pi-codegraph": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "enabledFeatures": null,
       "enabled": true
     },
     "@sjawhar/opencode-knives": {
-      "version": "3.0.0",
+      "version": "7.9.5",
+      "enabledFeatures": null,
+      "enabled": true
+    },
+    "@sjawhar/pi-dispatch": {
+      "version": "16.1.6",
+      "enabledFeatures": null,
+      "enabled": true
+    },
+    "@sjawhar/pi-envoy": {
+      "version": "48.3.0",
       "enabledFeatures": null,
       "enabled": true
     },
     "secretsd": {
-      "version": "3.6.0",
+      "version": "3.8.15",
       "enabledFeatures": null,
       "enabled": true
     },
@@ -26,7 +36,7 @@
       "enabled": true
     },
     "gws-accounts": {
-      "version": "0.1.3",
+      "version": "0.2.2",
       "enabledFeatures": null,
       "enabled": true
     },
@@ -51,12 +61,12 @@
       "enabled": true
     },
     "engineering": {
-      "version": "0.16.2",
+      "version": "0.19.0",
       "enabledFeatures": null,
       "enabled": true
     },
     "verification": {
-      "version": "0.26.0",
+      "version": "0.26.1",
       "enabledFeatures": null,
       "enabled": true
     }

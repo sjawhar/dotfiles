@@ -1,137 +1,26 @@
 #!/usr/bin/env bash
-# Envoy CLI — query and manage the Envoy notification system.
-#
-# Subcommands:
-#   envoy ps         — list live sessions registered with Envoy (subagent sessions hidden)
-#   envoy ps --sub-agents — include subagent sessions
-#   envoy ps --json  — JSON output
-#   envoy ps --local — filter to this machine (its host, or a listener id)
-#   envoy send [--source envoy] [--message-file <path>] <t> [<msg>] — send message
-#                          (session UUID = direct, else publish to topic)
-#   envoy notify [--message-file <path>] <topic> [<msg>] — publish as envoy:
-#                          `send --source envoy <topic> <msg>`
-#   envoy broadcast [--message-file <path>] [<msg>] — direct-send the message to
-#                          every live titled session
-#                          `envoy ps` lists for this machine, by host
-#                          (`--all-machines` widens, `--machine <id>` picks a
-#                          host or a listener such as envoy-hub or gke), and
-#                          says how many of the live sessions it matched;
-#                          `--dir <substr>`
-#                          narrows by working directory; `--dry-run` lists
-#                          recipients only. `--untitled` adds untitled rows: an
-#                          OMP session before its first turn, but also — until
-#                          every parent process runs pi-legion-envoy with
-#                          sjawhar/legion#1249 (LEGION-225) — the leftover
-#                          registration of a finished task subagent, whose
-#                          inbox still wakes that finished subagent. Once that
-#                          release is installed everywhere, make untitled rows
-#                          the default and drop the flag.
-#   envoy config-path — print the envoy.json envoy reads (below)
-#   envoy config-check FILE — check the schema of an envoy.json (missing is OK)
-#   envoy bearer-check FILE — print bearer or none for an envoy.json without sending a request
-#   envoy seed-check FILE — print none, empty, literal or command for envoy.natsSeed without sending a request
-#
-# `envoy send` identifies the sender. From an interactive shell the message is
-# stamped source=human. Inside an agent harness (the bash tool of an OMP or
-# Claude Code session exports one of the markers below) it is
-# stamped source=agent with that session's id as source_session, so the
-# recipient's reply hint names a real inbox instead of an anonymous "agent".
-# A leading `--source envoy` stamps source=envoy with no source_session whatever
-# the environment holds: an automated notice (a timer, a service) speaks for the
-# platform, not as whichever session ran it, and the inbox shows the sender as
-# source_session ?? source. envoy is the only source a caller may assert.
-# `envoy notify` is that send, for the timers that post such notices: an envoy
-# from before it answers `notify` as an unknown command, exits nonzero and sends
-# nothing, so a caller needs no probe for it.
-#
-# A send counts as delivered only when the listener answers 200. A publish to a
-# role that no live session holds is answered 202: the listener keeps the copy
-# for the role's next holder for one hour (cybermonklabs/legion#4079), so no
-# session has the message now. send, notify and broadcast exit 1 on that 202, as
-# they do on a 404, so a caller's fallback or retry still runs; the error names
-# the status and the listener's answer. A direct send that the listener stores is
-# answered 200, for a live session and for one that is away alike, so it is not
-# affected (sendHandler, packages/envoy/cmd/listener/api.go in that repository).
-#
-# The message body of `send`, `notify` and `broadcast` comes either from the
-# command line or from `--message-file <path>` — `-` for stdin, the spelling
-# dispatch uses for its own --<field>-file flags. Give both and the command
-# refuses, naming the two inputs, since silently preferring one is how an
-# operator sends the wrong text. A body on an argv is readable by every process
-# on the box through /proc/<pid>/cmdline, lands in shell history, and passes the
-# shell's quoting rules first: on 2026-11-01 a command name in backticks inside
-# a double-quoted argument was run by the shell and its output substituted into
-# the message before envoy saw it, and on 2026-11-05 the same shape ran
-# `omp --resume <another session>` from inside a chief's session. So an AGENT
-# SESSION may not give a body on the command line at all: when one of the
-# harness markers below is set, `send`, `notify` and `broadcast` refuse a
-# command-line body, exit 2, and say to use --message-file (a path, or - with
-# the body on stdin). A person at a terminal, with no marker in the
-# environment, keeps the positional form. A script that runs inside a session
-# passes its body on stdin: `envoy send --message-file - <target> <<'EOF'`.
-# A --message-file body is never a shell word and never an argv: its bytes
-# reach the listener exactly as they are, newlines, backticks, `$(…)` and a
-# trailing newline included (jq --rawfile reads the file; a shell variable would
-# drop every trailing newline and any NUL). An empty one is refused — a
-# pipeline that produced nothing is a mistake, not a message.
-#
-# `envoy --help` (also -h, help) prints the usage and exits 0; an unknown or
-# missing command prints it to stderr and exits 2.
-#
-# The listener and its bearer come from the envoy.json a command reads, the way
-# Legion's envoy-client resolves them for a script (envoyConfigPath("command"),
-# envoySettings): the file ENVOY_CONFIG_FILE names (a session's plugin sets it in
-# its shell), else a named omp profile's $PI_CODING_AGENT_DIR/envoy.json
-# (OMP_PROFILE set and not default), else, under Claude Code
-# (CLAUDE_CODE_CHILD_SESSION=1, which Claude Code sets in every command it runs),
-# $CLAUDE_CONFIG_DIR/envoy.json, else $OPENCODE_CONFIG_DIR/envoy.json, else
-# ${XDG_CONFIG_HOME:-~/.config}/legion/envoy.json.
-# Each of those must be an absolute path, and an empty variable counts as unset.
-# A checkout's .envoy/envoy.json is never read. ENVOY_URL overrides the file's
-# envoy.url (default http://127.0.0.1:9020), but a file that sets envoy.enabled
-# to false wins over it, and a file that is not a valid envoy.json is refused.
-# scripts/http-url reads URLs with Bun's own `new URL` and refuses a configured
-# URL if bun is not on PATH, naming bun.
-# Without an enabled envoy section, envoy refuses unless ENVOY_URL or
-# ENVOY_NATS_URL is set. The bearer is ENVOY_TOKEN_FILE's trimmed contents, else
-# ENVOY_TOKEN, else the enabled section's envoy.token, which goes only to the
-# listener written beside it: with ENVOY_URL naming another origin, envoy
-# refuses. An envoy.token starting with `!` runs under /bin/sh -c in the
-# configuration file's directory, for at most 10 s. Its trimmed stdout is the
-# token; neither stream is printed. The bearer reaches curl through a file
-# descriptor, never an argv.
 set -euo pipefail
 
-# Seconds any call to the listener may take before it fails. The listener's own
-# HTTP server times a request out after 10 s, so 30 s only ever cuts off one that
-# accepts the connection and never answers, which would otherwise hang the
-# caller (a timer's run, a session's tool call) for good.
+exec 9>&2
+
 ENVOY_MAX_TIME="${ENVOY_MAX_TIME:-30}"
 HOSTNAME="${HOSTNAME:-$(hostname)}"
-# A registry entry's machine_id is the LISTENER the session registered through (its owner), and
-# host is where the session runs: envoy-client's machineID(), ENVOY_MACHINE_ID falling back to the
-# kernel hostname (sjawhar/legion packages/envoy/cmd/listener/claim_wiring.go:24-25; owner
-# delivery keys on host, else MachineID, api.go:698-703). Every dev box registers through the hub,
-# so its sessions read machine_id "envoy-hub". So a machine filter matches host OR machine_id (a
-# box's hostname, or a listener such as envoy-hub or gke), and MACHINE shows (.host // .machine_id),
-# host first. Override MACHINE_ID when ENVOY_MACHINE_ID and hostname diverge.
 MACHINE_ID="${ENVOY_MACHINE_ID:-$HOSTNAME}"
-# The listener when neither ENVOY_URL nor envoy.url names one (envoy-client's
-# DEFAULT_ENVOY_URL), and how long a `!` envoy.token may run (its limit too).
 DEFAULT_ENVOY_URL="http://127.0.0.1:9020"
 COMMAND_TIMEOUT_S=10
+ENVOY_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ENVOY_DIR="${ENVOY_DIR%/*}"
+ENVOY_CREDENTIAL_COMMAND="${ENVOY_CREDENTIAL_COMMAND:-$ENVOY_DIR/../shims/dispatch}"
+CREDENTIAL_SESSION="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
+BROKER_ROUTE_READ=false
 
 die() { echo "envoy: $*" >&2; exit 1; }
 
-# absolute NAME VALUE: VALUE, or a refusal naming NAME when VALUE is relative,
-# which would resolve against each caller's working directory.
 absolute() {
     [[ "$2" == /* ]] || { echo "envoy: $1 is $2, which is not an absolute path" >&2; return 1; }
     printf '%s\n' "$2"
 }
 
-# The envoy.json envoy reads (the order above), or a refusal of the path the
-# rule picked when it is relative.
 envoy_config_path() {
     local dir
     if [ -n "${ENVOY_CONFIG_FILE:-}" ]; then
@@ -149,14 +38,7 @@ envoy_config_path() {
     fi
 }
 
-# Check envoy-client's schema for both sections. Reject top-level natsUrls.
-# Output: "ok", the envoy section's switch, the selected field's kind (none,
-# command, or literal), then its value, last and raw. On a schema error, output
-# "error" and the first problem. If the input is not exactly one JSON value,
-# output "invalid".
-# $urls comes from --slurpfile, so $urls[0] holds http-url's result for each
-# URL key, keyed by section.key.
-# shellcheck disable=SC2016  # jq's own $variables
+# shellcheck disable=SC2016
 ENVOY_FILE_JQ='
 def fits($kind; $url):
   if $kind == "boolean" then type == "boolean"
@@ -199,7 +81,6 @@ if length != 1 then "invalid" else .[0]
     end
 end'
 
-# Build the sets on first use. Only the character operations use C.UTF-8.
 js_whitespace=""
 controls=""
 
@@ -207,7 +88,6 @@ init_js_characters() {
     local LC_ALL=C.UTF-8 escapes
     printf -v js_whitespace '%b' \
         '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
-    # List the controls explicitly: regex ranges depend on collation.
     printf -v escapes '\\u%04x' {1..31} {127..159}
     printf -v controls '%b' "$escapes"
 }
@@ -220,7 +100,6 @@ trim_js_whitespace() {
     text="${text%"${text##*[!"$js_whitespace"]}"}"
 }
 
-# NUL is detected when reading the value, since Bash cannot store it.
 unsendable() {
     [[ -n "$js_whitespace" ]] || init_js_characters
     local LC_ALL=C.UTF-8
@@ -232,26 +111,20 @@ has_nats_server() {
     local LC_ALL=C.UTF-8
     [[ "$1" == *[!",$js_whitespace"]* ]]
 }
-# Run http-url beside this script (which may have been called through a symlink).
-# Capture stderr separately so a failure can report just its first line.
 parse_urls() {
-    local here errors
-    here="$(readlink -f -- "${BASH_SOURCE[0]}")" || return 1
-    if ! errors="$(printf '%s\n' "$1" | "${here%/*}/http-url" 2>&1 >&3)"; then
+    local errors
+    if ! errors="$(printf '%s\n' "$1" | "$ENVOY_DIR/http-url" 2>&1 >&3)"; then
         die "${errors%%$'\n'*}"
     fi 3>&1
 }
 
-# Set the caller's file state, selected field, and URL results. Include ENVOY_URL
-# in the batch if the file has URL keys. Otherwise resolve_listener checks it
-# later, after the file's schema and switch.
 read_envoy_file() {
     local file="$1" named="${2:-}" key="${3:-token}" data requests parsed
     state=absent enabled=unset kind=none raw_value="" value_has_nul=false urls='{}'
     [ -e "$file" ] || return 0
     [ ! -d "$file" ] && [ -r "$file" ] || die "$file: could not be read"
     data="$(jq -cs . -- "$file" 2>/dev/null)" || die "$file: invalid JSON"
-    # shellcheck disable=SC2016  # jq's own $variables
+    # shellcheck disable=SC2016
     requests="$(printf '%s' "$data" | jq -c --rawfile named <(printf '%s' "$named") '
         def has_url($section; $key):
           type == "object" and (.[$section] | type == "object" and has($key));
@@ -290,11 +163,8 @@ config_check() {
     read_envoy_file "$1"
 }
 
-# secret_file_value NAME PATH prints the trimmed contents of the file a
-# <NAME> pointer names, or refuses naming NAME, never the path or contents.
 secret_file_value() {
     local name="$1" path="$2" value
-    # Replace NUL with a control byte that Bash can store and unsendable rejects.
     value="$(tr '\000' '\001' 2>/dev/null <"$path")" || die "$name names a file that could not be read"
     trim_js_whitespace value
     if unsendable "$value"; then
@@ -304,23 +174,15 @@ secret_file_value() {
     printf '%s' "$value"
 }
 
-# command_value FIELD FILE COMMAND prints the value of FILE's `!` FIELD: COMMAND
-# under /bin/sh -c in FILE's directory, with stdin from /dev/null.
-# timeout runs it in a process group of its own and signals the whole group at
-# COMMAND_TIMEOUT_S seconds. Stdout goes to a private file rather than a pipe, so a
-# background process that inherited it cannot hold envoy up once the command
-# has exited; its exit status decides, and its trimmed stdout is the value.
-# Neither stream is ever printed: a failure names FIELD and FILE only.
 command_value() (
     local field="$1" file="$2" command="$3" out resolved status=0 started=$SECONDS value nul=false
-    # Normalize . and .. without following symlinks, like path.resolve(file).
     IFS= read -r -d '' resolved < <(realpath -z -ms -- "$file" 2>/dev/null) ||
         die "$file: $field's command could not start: could not resolve the file's directory"
     out="$(mktemp)" || die "$file: $field's command could not start: no temporary file"
     trap 'rm -f -- "$out"' EXIT
     (
         cd -- "${resolved%/*}/" && exec timeout -k 2 "$COMMAND_TIMEOUT_S" /bin/sh -c "$command"
-    ) </dev/null >"$out" 2>/dev/null || status=$?
+    ) </dev/null >"$out" 2>/dev/null 9>&- || status=$?
     if [ "$status" -ne 0 ]; then
         if (( SECONDS - started >= COMMAND_TIMEOUT_S )); then
             die "$file: $field's command did not finish within $COMMAND_TIMEOUT_S s"
@@ -338,7 +200,6 @@ command_value() (
     printf '%s' "$value"
 )
 
-# Resolve the caller's raw_value selected by read_envoy_file.
 resolve_file_value() {
     local field="$1" file="$2"
     if [ "$kind" = command ]; then
@@ -365,10 +226,6 @@ seed_check() {
     printf '%s\n' "$kind"
 }
 
-# The listener this shell's Envoy session uses (LISTENER_URL) and its bearer
-# (LISTENER_TOKEN, empty for none), resolved once per run as the header says.
-# Call it outside $(…), so every later call, and every subshell, sees the result.
-# Pass FILE to use it instead of the path from envoy_config_path.
 LISTENER_URL=""
 LISTENER_TOKEN=""
 resolve_listener() {
@@ -382,7 +239,6 @@ resolve_listener() {
     read_envoy_file "$file" "$named"
     [ "$enabled" != false ] || die "$file sets envoy.enabled to false: Envoy is off"
     if [ "$enabled" != true ]; then
-        # The file's values count only for an enabled section.
         kind=none
         if [ -z "$named" ] && ! has_nats_server "${ENVOY_NATS_URL:-}"; then
             [ "$state" = absent ] && die "no envoy.json at $file, and neither ENVOY_URL nor ENVOY_NATS_URL is set: Envoy is off"
@@ -432,23 +288,64 @@ bearer_check() {
     fi
 }
 
-# curl with the listener's bearer, when there is one, as a header read from a
-# file descriptor: printf is a builtin, so the token never enters an argv.
-listener_curl() {
-    if [ -n "$LISTENER_TOKEN" ]; then
-        curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$LISTENER_TOKEN")
-    else
-        curl "$@"
+read_broker_route() {
+    [ "$BROKER_ROUTE_READ" = false ] || return 0
+    BROKER_ROUTE_READ=true
+    [ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ] || return 0
+    local line name
+    if [ -f "$ENVOY_DIR/../agent-secrets/broker.env" ]; then
+        local DOTFILES_DIR="${DOTFILES_DIR:-$ENVOY_DIR/..}"
+        # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
+        # shellcheck disable=SC1091
+        . "$ENVOY_DIR/../agent-secrets/broker-url.sh"
     fi
+    [ -f "$ENVOY_DIR/../agent-secrets/machine-route.sh" ] || return 0
+    # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+    # shellcheck disable=SC1091
+    . "$ENVOY_DIR/../agent-secrets/machine-route.sh"
+    while IFS= read -r line; do
+        name="${line%%=*}"
+        if [ -z "${!name:-}" ]; then
+            export "${name}=${line#*=}"
+        fi
+    done < <(machine_broker_route)
 }
 
-# envoy role [--json] <role>: the role's live holder, read from Envoy's own
-# role record (GET /v1/roles/<role>) rather than from the session listing.
-# The two are not the same source: a session row can carry `roles: []` after a
-# restart while the role record still names that session, which on 2026-11-07
-# lost two INFRA-6 polls (dispatch://INFRA-6). It prints the holder's session
-# id, or nothing and exit 1 when the listener names no live holder (a 404) or
-# the lookup fails, with the reason on stderr. --json prints the whole answer.
+CREDENTIAL_HEADERS=""
+request_credential() {
+    local method="$1" url="$2" status=0
+    local -a command=("$ENVOY_CREDENTIAL_COMMAND" envoy-credential --method "$method" --url "$url")
+    [ -z "$CREDENTIAL_SESSION" ] || command+=(--session "$CREDENTIAL_SESSION")
+    CREDENTIAL_HEADERS="$("${command[@]}" 2>&9 9>&-)" || status=$?
+    return "$status"
+}
+
+listener_curl() {
+    local method="$1" url="$2" status=0
+    shift 2
+    if [ -n "$LISTENER_TOKEN" ]; then
+        curl --request "$method" "$url" "$@" -H @<(printf 'Authorization: Bearer %s\n' "$LISTENER_TOKEN")
+        return
+    fi
+    read_broker_route
+    CREDENTIAL_HEADERS=""
+    request_credential "$method" "$url" || status=$?
+    case "$status" in
+        0)
+            [ -n "$CREDENTIAL_HEADERS" ] ||
+                die "the credential for $method $url is empty: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited 0 and printed no header"
+            curl --request "$method" "$url" "$@" -H @<(printf '%s\n' "$CREDENTIAL_HEADERS")
+            ;;
+        3)
+            echo "envoy: $method $url carries no credential: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited 3, and its reason is on stderr above" >&9
+            curl --request "$method" "$url" "$@"
+            ;;
+        *)
+            die "the credential for $method $url could not be minted: ${ENVOY_CREDENTIAL_COMMAND##*/} envoy-credential exited $status, with its reason on stderr; nothing was sent"
+            ;;
+    esac
+}
+
 _envoy_role() {
     local json=false role=""
     while [ $# -gt 0 ]; do
@@ -463,8 +360,8 @@ _envoy_role() {
     fi
     resolve_listener
     local raw status=0 holder
-    raw=$(listener_curl -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" \
-        "$LISTENER_URL/v1/roles/$(jq -rn --arg r "$role" '$r | @uri')" 2>&1) || status=$?
+    raw=$(listener_curl GET "$LISTENER_URL/v1/roles/$(jq -rn --arg r "$role" '$r | @uri')" \
+        -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" 2>&1) || status=$?
     if [ "$status" -ne 0 ]; then
         echo "envoy: Envoy at $LISTENER_URL failed GET /v1/roles/$role: $raw" >&2
         return 1
@@ -489,7 +386,7 @@ _envoy_ps() {
     done
     resolve_listener
     local raw
-    raw=$(listener_curl -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" "$LISTENER_URL/v1/sessions" 2>&1) || {
+    raw=$(listener_curl GET "$LISTENER_URL/v1/sessions" -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" 2>&1) || {
         echo "error: Envoy at $LISTENER_URL failed GET /v1/sessions: $raw" >&2
         return 1
     }
@@ -507,25 +404,15 @@ _envoy_ps() {
         echo "No live sessions"
         return
     fi
-    # `column -t -s` merges adjacent tabs, so an empty TITLE (the Claude Code
-    # bridge registers "", and OMP names a session only after its first turn)
-    # would shift TOPICS/UPDATED left; `//` does not catch "", so test for it.
     {
         printf 'SESSION\tPORT\tMACHINE\tDIR\tTITLE\tTOPICS\tUPDATED\n'
         echo "$raw" | jq -r '.[] | [.session_id, .port, (.host // .machine_id), .dir, (if (.title // "") == "" then "-" else .title end), (.topics | length | tostring), ((.updated_at / 1000) | strftime("%Y-%m-%d %H:%M"))] | @tsv'
     } | column -t -s $'\t'
 }
 
-# The path holding a --message-file body, and the private copy of a stream when
-# one had to be made. Set by resolve_message_file, read by _envoy_send.
 MESSAGE_FILE=""
 MESSAGE_FILE_TMP=""
 
-# resolve_message_file PATH sets MESSAGE_FILE to the file whose bytes are the
-# message: PATH itself when it is a regular file, else a private copy of it.
-# `-` is stdin, and stdin — like any pipe, fifo or /dev/fd path — can be read
-# only once, while broadcast sends the same body to every recipient, so it is
-# read once here and the copy is what each send reads.
 resolve_message_file() {
     local src="$1"
     if [ "$src" != - ]; then
@@ -536,7 +423,7 @@ resolve_message_file() {
     if [ "$src" = - ] || [ ! -f "$src" ]; then
         MESSAGE_FILE_TMP="$(mktemp "${TMPDIR:-/tmp}/envoy-message.XXXXXX")" ||
             die "--message-file $src: no temporary file to read it into"
-        # shellcheck disable=SC2064  # $MESSAGE_FILE_TMP is fixed now
+        # shellcheck disable=SC2064
         trap "rm -f '$MESSAGE_FILE_TMP'" EXIT
         if [ "$src" = - ]; then cat; else cat -- "$src"; fi >"$MESSAGE_FILE_TMP" ||
             die "--message-file $src could not be read"
@@ -544,26 +431,15 @@ resolve_message_file() {
     else
         MESSAGE_FILE="$src"
     fi
-    # A body nobody wrote is a mistake upstream, not a message to deliver.
     [ -s "$MESSAGE_FILE" ] ||
         die "--message-file $src holds no bytes: there is no message to send"
 }
 
-# both_bodies WHERE COUNT FILE refuses a command given a message twice. It
-# names the two inputs and never prints either body: the command-line one is
-# already in this process's argv, and the file's bytes are the caller's.
 both_bodies() {
     echo "envoy: $1 was given a message twice: $2 word(s) on the command line and --message-file $3. Pass one or the other." >&2
     return 2
 }
 
-# flag_after_target WHERE WORD… refuses a message whose first word is an option
-# this command parses only BEFORE the target. Parsing stops at the target, so
-# `envoy send <t> --message-file x` would otherwise send the literal words
-# "--message-file x" as the message, and the sender reads a success. Measured
-# 2026-11-01: that is exactly what reached a peer, sent by the author of the
-# flag, within an hour of it landing. A body that genuinely begins with one of
-# these words goes through --message-file, which sends bytes verbatim.
 flag_after_target() {
     local where="$1"; shift
     case "${1:-}" in
@@ -576,12 +452,6 @@ flag_after_target() {
     return 0
 }
 
-# agent_marker prints the name of the first agent-harness session marker this
-# environment holds, and fails when there is none. OMP exports OMP_SESSION_ID
-# (and OMPCODE) into every command of its bash tool; Claude Code exports
-# CLAUDE_CODE_SESSION_ID (and CLAUDECODE). These are the same markers the
-# sender's source=agent stamp is derived from, so "an agent typed this" has one
-# definition in this script.
 agent_marker() {
     local name
     for name in OMP_SESSION_ID CLAUDE_CODE_SESSION_ID OMPCODE CLAUDECODE; do
@@ -590,13 +460,6 @@ agent_marker() {
     return 1
 }
 
-# inline_body_refused WHERE refuses a command-line message body in an agent
-# session, and allows it for a person at a terminal. The body an agent types
-# goes through the shell's quoting rules before envoy sees it: on 2026-11-05 a
-# backquoted command inside such a message ran `omp --resume <another session>`
-# in the sending session. The rule "remember to use --message-file" kept being
-# broken, so the command enforces it; a person at a terminal, whose environment
-# holds no harness marker, is unaffected.
 inline_body_refused() {
     local where="$1" marker
     marker="$(agent_marker)" || return 1
@@ -606,9 +469,6 @@ inline_body_refused() {
 
 _envoy_send() {
     local asserted_source="" message_file=""
-    # Options may come in any order, and parsing stops at the first word that is
-    # not one of them, so every word from the target on is message text exactly
-    # as before — `envoy send <t> --message-file x` still sends that text.
     while [ $# -gt 0 ]; do
         case "$1" in
             --source)
@@ -629,7 +489,7 @@ _envoy_send() {
     if [ $# -lt 1 ] || { [ -z "$message_file" ] && [ $# -lt 2 ]; }; then
         echo "Usage: envoy send [--source envoy] --message-file <path> <target>" >&2
         echo "       envoy send [--source envoy] <target> <message>   (refused in an agent session)" >&2
-        echo "  target: session ID (UUID) for direct send, or topic for publish" >&2
+        echo "  target: session ID (UUID or subagent~<parent>~<UUID>) for direct send, or topic for publish" >&2
         echo "  --message-file: the message's bytes, from a path or - for stdin" >&2
         return 1
     fi
@@ -644,8 +504,6 @@ _envoy_send() {
         message="$*"
     fi
 
-    # OMP exports OMP_SESSION_ID (and OMPCODE); Claude Code exports
-    # CLAUDE_CODE_SESSION_ID (and CLAUDECODE).
     local source="human" source_session=""
     if [ -n "$asserted_source" ]; then
         source="$asserted_source"
@@ -653,17 +511,17 @@ _envoy_send() {
         source="agent"; source_session="$OMP_SESSION_ID"
     elif [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
         source="agent"; source_session="$CLAUDE_CODE_SESSION_ID"
+    elif [ -n "${DISPATCH_SESSION_ID:-}" ]; then
+        source="agent"; source_session="$DISPATCH_SESSION_ID"
     elif [ -n "${CLAUDECODE:-}${OMPCODE:-}" ]; then
         source="agent"
     fi
 
     local endpoint payload
-    # --rawfile for a file body, so its bytes reach the payload exactly: a shell
-    # variable drops every trailing newline and any NUL.
     local -a body
     if [ -n "$message_file" ]; then body=(--rawfile m "$MESSAGE_FILE"); else body=(--arg m "$message"); fi
-    # Direct send for session ids (OMP and Claude Code use UUIDs).
-    if [[ "$target" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    local uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    if [[ "$target" =~ ^($uuid|subagent~[A-Za-z0-9+/_-]+=*~$uuid)$ ]]; then
         endpoint="/v1/messages/send"
         payload=$(jq -n "${body[@]}" --arg t "$target" --arg s "$source" --arg ss "$source_session" \
             '{ target_session: $t, message: $m, source: $s } + (if $ss == "" then {} else { source_session: $ss } end)')
@@ -674,10 +532,9 @@ _envoy_send() {
     fi
 
     resolve_listener
+    CREDENTIAL_SESSION="$source_session"
     local out status
-    # -w appends the HTTP status as the last line, so the answer decides and not curl's exit
-    # alone: --fail-with-body fails only a 4xx or 5xx, and a 202 is a 2xx (the header above).
-    out=$(listener_curl -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" -X POST "$LISTENER_URL$endpoint" \
+    out=$(listener_curl POST "$LISTENER_URL$endpoint" -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" \
         -H "Content-Type: application/json" \
         -w '\n%{http_code}' \
         -d "$payload" 2>&1) || {
@@ -723,7 +580,6 @@ _envoy_broadcast() {
         return 1
     fi
     local message=""
-    # Read a stream body once, here: every recipient's send reads the same file.
     local -a pre=() post=()
     if [ -n "$message_file" ]; then
         resolve_message_file "$message_file"
@@ -734,7 +590,6 @@ _envoy_broadcast() {
         post=("$message")
     fi
 
-    # Here, not in _envoy_ps's subshell below, so a `!` envoy.token runs once.
     resolve_listener
     local all rows total
     all=$(_envoy_ps --json) || return 1
@@ -752,7 +607,6 @@ _envoy_broadcast() {
     [ -n "$rows" ] && matched=$(printf '%s\n' "$rows" | wc -l)
     echo "matched $matched of $total live sessions, subagents excluded (machine=${machine:-any}, dir=${dir_filter:-any}, untitled=$untitled)" >&2
     if [ "$matched" -eq 0 ]; then
-        # Say which filter emptied the set, so a zero reads as a filter, not as nobody to tell.
         local counts
         counts=$(echo "$all" | jq -r --arg m "$machine" --arg d "$dir_filter" --arg self "${OMP_SESSION_ID:-}" --argjson untitled "$untitled" '
             [.[] | select($m == "" or .host == $m or .machine_id == $m)] as $a
@@ -800,8 +654,6 @@ _envoy_notify() {
             *) break ;;
         esac
     done
-    # A topic, and a message unless a file holds it. Both at once reaches
-    # _envoy_send, whose refusal names the two inputs.
     if [ $# -lt 1 ] || [ $# -gt 2 ] || { [ ${#opts[@]} -eq 0 ] && [ $# -ne 2 ]; }; then
         echo "Usage: envoy notify <topic> <message>" >&2
         echo "       envoy notify --message-file <path> <topic>" >&2
@@ -820,7 +672,7 @@ Usage: envoy <command> [args]
 Commands:
   ps [--json] [--local] [--sub-agents]    list live sessions registered with Envoy
   role [--json] <role>                    print the session id holding <role>
-  send [--source envoy] <target> <msg>    send to a session UUID, else publish to a topic
+  send [--source envoy] <target> <msg>    send to a session or subagent address, else publish to a topic
   notify <topic> <msg>                    publish as envoy (send --source envoy)
   broadcast [--all-machines|--machine <id>] [--untitled] [--dir <substr>] [--dry-run] <msg>
                                           direct-send to every live titled session

@@ -22,11 +22,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 NAME = b"\xffbadname"
-# NAME as a reader that decodes with replacement reads it.
 READ_AS = "\ufffdbadname"
 
-# The child names itself, runs the command it was given (if any) as its own child, says so, and
-# lives until its stdin closes.
 _CHILD = """\
 import ctypes, subprocess, sys
 PR_SET_NAME = 15
@@ -41,8 +38,8 @@ sys.stdin.read()
 
 class Named(NamedTuple):
     pid: int
-    code: int  # the exit code of the command the child ran, 0 when it ran none
-    output: str  # what that command printed, both streams
+    code: int
+    output: str
 
 
 @contextlib.contextmanager
@@ -64,7 +61,7 @@ def process_named(
             stdout=subprocess.PIPE,
             stderr=output,
             env=env,
-            start_new_session=True,  # one group, so a hung command dies with the child
+            start_new_session=True,
         )
         try:
             assert child.stdout is not None

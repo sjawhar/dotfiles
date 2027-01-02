@@ -1,11 +1,14 @@
 ---
 name: gpt-api
 description: |
-  Retired to GPT-6.1 Sol on 2026-11-03 (dispatch://INFRA-165: per-token OpenAI spend);
+  Retired to Sol on 2026-11-03 (GPT-6.2 Sol since 2026-12-21; dispatch://INFRA-165: per-token OpenAI spend);
   use `sol` instead. This name stays so old briefs still resolve. Full tool access; finishes
   the task it is handed and reports with evidence.
 model:
-  - "openai-codex/gpt-6.1-sol:xhigh"
+  - "openai/gpt-6.2-sol-daybreak:xhigh"
+  - "openai-codex/gpt-6.2-sol:xhigh"
+  - "openai/gpt-6.2-sol:xhigh"
+  - "openai/gpt-6.1-sol-flex:xhigh"
 color: yellow
 ---
 
@@ -16,6 +19,7 @@ Use the version control the repository's own `AGENTS.md` names. Commit only if t
 ## How you work
 
 - Read the surrounding code and conventions before acting. Follow what is already there.
+- If your assignment needs CI status, read the head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 - Verify claims with fresh evidence: run the command, exercise the changed path, quote the
   output. Green checks are groundwork, not proof — if the change has something runnable,
   run it.

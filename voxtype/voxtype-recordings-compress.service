@@ -1,0 +1,10 @@
+[Unit]
+Description=Compress voxtype recordings older than 30 days to Opus
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment=PATH=%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
+Nice=19
+IOSchedulingClass=idle
+ExecStart=%h/.dotfiles/voxtype/voxtype-recordings-compress

@@ -1,17 +1,4 @@
 #!/bin/bash
-# The key agent boxes on this machine use to reach the host's own sshd, and the host's pinned key
-# (devbox/install.sh runs this on a Google VM, sami-devbox, dispatch://INFRA-993).
-#
-# A box's connection to the host's own tailnet address reaches OpenSSH, not Tailscale SSH, so a
-# box needs a key the host's authorized_keys accepts. This makes, for host <h> (`hostname -s`):
-#   ~/.ssh/<h>, ~/.ssh/<h>.pub   an ed25519 key made here when absent; never copied from elsewhere
-#   ~/.ssh/authorized_keys       one unrestricted line for this installer's key
-#   ~/.ssh/known_hosts.<h>       the host's ed25519 key under its short name, tailnet name and
-#                                tailnet IPv4
-# agentbox/mounts shares the host SSH directory. The box generates private system defaults.
-#
-# Other authorized_keys lines are preserved. --unrestrict-existing changes only
-# this installer's existing option prefix, without key generation or network setup.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -46,8 +33,6 @@ else
     fi
 fi
 if [[ -n "$fingerprint" ]]; then
-    # The cross-host key's public file stays on its source machine. Select its
-    # existing target entry by fingerprint without copying any key or login.
     key_line="$(python3 - "$auth" "$fingerprint" <<'PY'
 import base64, binascii, hashlib, pathlib, shlex, sys
 matches = []
@@ -83,7 +68,6 @@ fi
 want="$pub"
 
 [[ -e "$auth" ]] || install -m 0600 /dev/null "$auth"
-# Strip only the exact prefix this installer wrote, on this key's own line.
 auth_before="$(stat -c '%a:%u:%g:%i:%Y' "$auth") $(sha256sum "$auth")"
 tmp="$(mktemp "$ssh_dir/.authorized_keys.XXXXXX")"
 cp --preserve=mode,ownership "$auth" "$tmp"
@@ -105,7 +89,6 @@ else
     echo "agentbox-host-ssh: removed this key's installer-managed options"
 fi
 if (( existing_only )); then exit 0; fi
-# A separately configured line for the same key is not replaced or bypassed.
 if ! awk -v type="$key_type" -v key="$key_b64" '
     { for (i = 1; i < NF; i++) if ($i == type && $(i + 1) == key) found = 1 }
     END { exit !found }

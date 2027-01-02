@@ -22,7 +22,6 @@ from pathlib import Path
 INSTALLER = Path(__file__).resolve().parents[2] / "installers" / "ssh-known-hosts.sh"
 GITHUB = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 HOSTS = [f"host{i}.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBSMTE8mzzNzH5YkKIz4W0c{i}" for i in range(3)]
-# What tests/py/test_sched_service.py ran through pool/job-run.sh's service_known_hosts.
 WIPE = f"printf '%s\\n' '{GITHUB}' > \"$HOME/.ssh/known_hosts\""
 
 
@@ -41,7 +40,7 @@ class Base(unittest.TestCase):
         self.home = self.tmp / "home"
         (self.home / ".ssh").mkdir(parents=True, mode=0o700)
         self.kh = self.home / ".ssh" / "known_hosts"
-        (self.tmp / "etc").mkdir()  # the user's, so the root-owned drop-in in it can be removed
+        (self.tmp / "etc").mkdir()
         self.dropin = self.tmp / "etc" / "50-known-hosts-append-only.conf"
         self.addCleanup(self.cleanup)
 

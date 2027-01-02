@@ -63,6 +63,7 @@ cargo test -p jj-cli -- <your_test_pattern>
 ```
 
 Never use `cargo fmt` alone (must use nightly). Run tests relevant to your changes.
+A change that edits only comments or prose needs only `cargo +nightly fmt --all` before the push: CI runs clippy and the tests. This excludes `///` and `//!` doc comments, whose examples `cargo test` compiles.
 
 ### PR Stack Workflow
 
@@ -76,7 +77,7 @@ When working with a stack of PRs/commits:
 
 1. **Check CI status** - don't assume success, verify on GitHub
 2. **Address ALL review comments** before pushing subsequent changes
-3. **Re-run local tests** after addressing review feedback
+3. **Re-run local tests** after addressing review feedback, unless the fixes edit only comments or prose
 
 ### GitHub Interactions
 

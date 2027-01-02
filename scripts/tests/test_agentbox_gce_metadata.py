@@ -50,7 +50,6 @@ NO_HOST = (
     "check_box_disk_space() { :; };\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
     "mount_args() { :; }; clone_checkout() { :; }; close_box() { :; }\n"
-    # The collector every launch starts would walk this host's own run dir: never from a test.
     "collect_start() { :; }\n"
 )
 
@@ -80,8 +79,6 @@ class AgentboxGceMetadata(unittest.TestCase):
             "AGENTBOX_SRC": str(self.root / "src"),
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISK": "0",
-            # The box's record and its exit row, in the fixture and not in this host's
-            # /mnt/scratch/<user>/agentbox/disks and /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_DISKS": str(self.root / "disks"),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENT_SECRETS_URL": "https://broker.example",
@@ -92,14 +89,15 @@ class AgentboxGceMetadata(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def box_env(self, metadata_host: str) -> dict[str, str]:
-        """The -e values `docker run` got, as a name -> value map."""
+        """The -e values `docker run` got, as a name -> value map. A bare name (docker run passes
+        the launcher's value, or removes the image's) is not a value, so it is left out."""
         script = f'source "{AGENTBOX}"\n{NO_HOST}cmd_new repo1 -- omp\n'
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, timeout=60,
                                 env={**self.env, "GCE_METADATA_HOST": metadata_host})
         self.assertEqual(result.returncode, 0, result.stderr)
         args = self.run_args.read_text(encoding="utf-8").splitlines()
         values = [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
-        return dict(value.split("=", 1) for value in values)
+        return dict(value.split("=", 1) for value in values if "=" in value)
 
     def test_a_google_vm_box_reaches_the_metadata_server_through_the_relay(self) -> None:
         stub = MetadataStub.start()

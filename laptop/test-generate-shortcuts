@@ -119,7 +119,6 @@ if "${GENERATOR}" --check --monitors "${SINGLE_MONITORS}" --conf "${template_col
     fail 'chord colliding with template binding must fail'
 fi
 
-# A '?' query keeps its own group's rows together when the monitor is otherwise unused.
 unused_group="${TMPDIR}/unused-group.conf"
 printf '%s\n' \
     '1 MB16AC?,eDP-1 Alt+1 Alt+Shift+1' \
@@ -131,7 +130,6 @@ grep -Fq 'WorkspaceOnOutput("MB16AC", 1),' "${unused_group_output}" \
 grep -Fq 'WorkspaceOnOutput("MB16AC", 2),' "${unused_group_output}" \
     || fail 'unused-only query must keep its own group rows on the same monitor'
 
-# ... and yields to a monitor that already won a different fallback list's rows.
 claimed_group="${TMPDIR}/claimed-group.conf"
 printf '%s\n' \
     '1 MB16AC Alt+1 Alt+Shift+1' \
@@ -154,7 +152,6 @@ if "${GENERATOR}" --check --monitors "${SINGLE_MONITORS}" --conf "${bare_marker}
     fail 'a bare ? query must fail'
 fi
 
-# A '!ABSENT' query matches only while no connected monitor matches ABSENT.
 absent_conf="${TMPDIR}/absent.conf"
 printf '%s\n' '1 MB16AC!InnoView,eDP-1 Alt+1 Alt+Shift+1' > "${absent_conf}"
 "${GENERATOR}" --check --monitors "${PORTABLE_MONITORS}" --conf "${absent_conf}" \
@@ -174,8 +171,6 @@ if "${GENERATOR}" --check --monitors "${PORTABLE_MONITORS}" --conf "${empty_abse
     fail 'an empty absent-condition between two others must fail'
 fi
 
-# An EDID serial query follows the physical monitor when a dock renumbers ports, and
-# emits the current connector because the compositor cannot match serials.
 serial_conf="${TMPDIR}/serial.conf"
 printf '%s\n' \
     '1 LEFTSN Alt+1 Alt+Shift+1' \
@@ -214,7 +209,6 @@ grep -Fq '(modifiers: [Super, Alt], key: "1", description: Some("WS11 — MB16AC
 grep -Fq '(modifiers: [Super, Alt], key: "5", description: Some("WS15 — eDP-1 (5)")): WorkspaceOnOutput("eDP-1", 5),' "${portable_output}" \
     || fail 'workspace 15 must finish the laptop local index sequence'
 
-# Hybrid kit with the LG ULTRAWIDE on DP-2: 1-3 claim it, so DP-2? passes 4-6 to the laptop.
 hybrid_output="${TMPDIR}/hybrid-custom"
 "${GENERATOR}" --check --monitors "${HYBRID_MONITORS}" > "${hybrid_output}"
 grep -Fq '(modifiers: [Alt], key: "3", description: Some("WS3 — ULTRAWIDE (3)")): WorkspaceOnOutput("ULTRAWIDE", 3),' "${hybrid_output}" \
@@ -226,7 +220,6 @@ grep -Fq '(modifiers: [Alt], key: "7", description: Some("WS7 — InnoView (1)")
 grep -Fq '(modifiers: [Alt], key: "0", description: Some("WS10 — MB16AC (2)")): WorkspaceOnOutput("MB16AC", 2),' "${hybrid_output}" \
     || fail 'hybrid workspace 10 must resolve to the right ASUS portrait'
 
-# The Dell office ultrawide on DP-2 still takes 4-6, by model, after 1-3.
 dell_monitors="${TMPDIR}/dell.monitors"
 printf '%s\n' 'eDP-1' 'DP-2 DELL P3425WE' > "${dell_monitors}"
 dell_output="${TMPDIR}/dell-custom"
@@ -234,8 +227,6 @@ dell_output="${TMPDIR}/dell-custom"
 grep -Fq '(modifiers: [Alt], key: "4", description: Some("WS4 — P3425WE (4)")): WorkspaceOnOutput("P3425WE", 4),' "${dell_output}" \
     || fail 'Dell office workspace 4 must stay on the ultrawide as local 4'
 
-# LG-ultrawide desk with the Dell as left portrait (HDMI-A-1) and the InnoView in the
-# bottom row: the Dell takes 7-8 and the InnoView falls to 11-13.
 desk_output="${TMPDIR}/desk-dell-left-custom"
 "${GENERATOR}" --check --monitors "${DESK_DELL_LEFT_MONITORS}" > "${desk_output}"
 grep -Fq '(modifiers: [Alt], key: "7", description: Some("WS7 — HDMI-A-1 (1)")): WorkspaceOnOutput("HDMI-A-1", 1),' "${desk_output}" \
@@ -245,8 +236,6 @@ grep -Fq '(modifiers: [Alt], key: "0", description: Some("WS10 — MB16AC (2)"))
 grep -Fq '(modifiers: [Super, Alt], key: "1", description: Some("WS11 — DP-1 (1)")): WorkspaceOnOutput("DP-1", 1),' "${desk_output}" \
     || fail 'desk workspace 11 must resolve to the bottom-row InnoView'
 
-# Permanent office desk: LG WQHD ultrawide, twin U3225QE portraits by serial, and the
-# ASUS. The ultrawide keeps 1-3 only; the ASUS takes 4-6 ahead of it.
 office_output="${TMPDIR}/office-wqhd-twins-custom"
 "${GENERATOR}" --check --monitors "${OFFICE_WQHD_TWINS_MONITORS}" > "${office_output}"
 grep -Fq '(modifiers: [Alt], key: "3", description: Some("WS3 — WQHD (3)")): WorkspaceOnOutput("WQHD", 3),' "${office_output}" \
@@ -264,8 +253,6 @@ grep -Fq '(modifiers: [Alt], key: "9", description: Some("WS9 — DP-4 (1)")): W
 grep -Fq '(modifiers: [Super, Alt], key: "1", description: Some("WS11 — eDP-1 (1)")): WorkspaceOnOutput("eDP-1", 1),' "${office_output}" \
     || fail 'office workspace 11 must fall through to the laptop'
 
-# Home desk: LG ULTRAWIDE, BenQ left portrait by serial, Samsung right portrait. No top
-# screen, so 4-6 and the bottom row fall to the laptop.
 home_output="${TMPDIR}/home-benq-custom"
 "${GENERATOR}" --check --monitors "${HOME_BENQ_MONITORS}" > "${home_output}"
 grep -Fq '(modifiers: [Alt], key: "3", description: Some("WS3 — ULTRAWIDE (3)")): WorkspaceOnOutput("ULTRAWIDE", 3),' "${home_output}" \
@@ -279,8 +266,6 @@ grep -Fq '(modifiers: [Alt], key: "0", description: Some("WS10 — U32J59x (2)")
 grep -Fq '(modifiers: [Super, Alt], key: "1", description: Some("WS11 — eDP-1 (4)")): WorkspaceOnOutput("eDP-1", 4),' "${home_output}" \
     || fail 'home workspace 11 must continue the laptop local sequence'
 
-# Home desk with the ASUS under the ultrawide: it takes 4-6 and nothing else, so the
-# bottom row stays on the laptop.
 home_asus_output="${TMPDIR}/home-benq-asus-custom"
 "${GENERATOR}" --check --monitors "${HOME_BENQ_ASUS_MONITORS}" > "${home_asus_output}"
 grep -Fq '(modifiers: [Alt], key: "6", description: Some("WS6 — MB16AC (3)")): WorkspaceOnOutput("MB16AC", 3),' "${home_asus_output}" \

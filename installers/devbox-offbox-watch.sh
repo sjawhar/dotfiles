@@ -1,13 +1,4 @@
 #!/bin/bash
-# Arm the 5-minute off-box watch of sami-devbox (scripts/devbox-offbox-watch).
-#
-# Standalone installer (like omp-root-hang-watch.sh) — not sourced by install.sh. Run it on a
-# machine that is NOT the one being watched; today that is sami-rocqperf.
-#
-# Why this exists: on 2026-11-04 sami-devbox stalled from about 16:40Z and needed a cloud reset at
-# 18:05:53Z. Every session, every in-session loop and every watcher ON it died together, and
-# nothing off the box noticed for an hour and a half (dispatch://INFRA-993/ask/d13b86a5). A watch
-# of a machine has to run somewhere else, so this one refuses to arm on the machine it watches.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -27,13 +18,10 @@ fi
     echo "$name: no envoy.json; the watch has no listener to send its alerts through" >&2
     exit 1
 }
-# Everything it does on the watched machine goes over ssh, with no password and no prompt.
 if ! ssh -o BatchMode=yes -o ConnectTimeout=20 "$host" true 2>/dev/null; then
     echo "$name: ssh -o BatchMode=yes $host does not work from here; fix that first" >&2
     exit 1
 fi
-# The alerts about a dead sami-devbox must not travel through sami-devbox. Envoy's hub is a
-# tailnet node of its own; say which one, so a later move of the hub onto the devbox is noticed.
 hub="$(python3 - <<'EOF'
 import json, os, pathlib, urllib.parse
 path = os.environ.get("ENVOY_CONFIG_FILE") or str(

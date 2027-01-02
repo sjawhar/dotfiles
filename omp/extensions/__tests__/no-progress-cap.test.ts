@@ -1,0 +1,245 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
+
+mock.module("@oh-my-pi/pi-natives", () => ({ editInspect: () => ({ paths: [] }) }));
+mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
+mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
+mock.module("@oh-my-pi/pi-coding-agent/tools/settings", () => ({ cfgLaunchPersist: { clearOverride() {} } }));
+mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
+mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
+process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
+const { default: runningScriptGuard } = await import("../running-script-guard");
+const { default: experiments } = await import("../experiments/index");
+const { NO_PROGRESS_LIMIT, NO_PROGRESS_MESSAGE } = await import("../no-progress-cap");
+
+type Handler = (event: unknown, ctx: unknown) => unknown;
+type Extension = (pi: never) => void;
+type Call = { toolName: string; input: Record<string, unknown> };
+type Reply = { text?: string; calls: Call[]; steer?: boolean };
+type Message = { role: string; content: unknown; toolCallId?: string; steering?: boolean };
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
+let sessions = 0;
+
+async function session(extensions: Extension[], opts: { id?: string; file?: string; cwd?: string } = {}) {
+	const id = opts.id ?? `session-${++sessions}`;
+	const handlers = new Map<string, Handler[]>();
+	const notices: string[] = [];
+	const queued: Array<{ message: { customType: string; content: string }; options: { deliverAs?: string } }> = [];
+	const entries: unknown[] = [];
+	let aborted = false;
+	const ctx = {
+		cwd: opts.cwd ?? "/work",
+		agent: { kind: "main", id: "main" },
+		hasUI: false,
+		ui: { notify: (message: string) => void notices.push(message) },
+		abort: () => {
+			aborted = true;
+		},
+		sessionManager: {
+			getSessionId: () => id,
+			getSessionFile: () => opts.file ?? `/s/-work/2026-12-18T00-00-00-000Z_${id}.jsonl`,
+			getEntries: () => entries,
+			getBranch: () => [],
+		},
+	};
+	for (const bind of extensions) {
+		bind({
+			on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+			logger: { debug() {}, warn() {}, error() {} },
+			appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+			sendMessage: async (message: (typeof queued)[number]["message"], options: (typeof queued)[number]["options"]) => void queued.push({ message, options }),
+			typebox: { Type: {} },
+			pi: { settings: {} },
+			getActiveTools: () => ["bash", "read", "grep", "glob", "edit", "write"],
+		} as never);
+	}
+	const emit = async (event: string, payload: unknown) => {
+		for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+	};
+	const toolCall = async (event: unknown) => {
+		for (const handler of handlers.get("tool_call") ?? []) {
+			const verdict = (await handler(event, ctx)) as { block?: boolean; reason?: string } | undefined;
+			if (verdict?.block) return verdict;
+		}
+		return undefined;
+	};
+	await emit("session_start", { type: "session_start" });
+	let ids = 0;
+	return {
+		notices,
+		queued,
+		async run(replies: Reply[]) {
+			const messages: Message[] = [{ role: "user", content: "go" }];
+			const results: string[] = [];
+			let requests = 0;
+			for (;;) {
+				await emit("context", { type: "context", messages: [...messages] });
+				if (aborted) break;
+				const reply = replies[requests++] ?? { text: "Done.", calls: [] };
+				const calls = reply.calls.map(call => ({ ...call, toolCallId: `${id}-call-${++ids}` }));
+				const content = [
+					...(reply.text === undefined ? [] : [{ type: "text", text: reply.text }]),
+					...calls.map(call => ({ type: "toolCall", id: call.toolCallId, name: call.toolName, arguments: call.input })),
+				];
+				messages.push({ role: "assistant", content });
+				if (calls.length === 0) break;
+				const verdicts = [];
+				for (const call of calls) verdicts.push(await toolCall({ type: "tool_call", ...call }));
+				for (const [index, call] of calls.entries()) {
+					const verdict = verdicts[index];
+					let text = `ran ${call.toolName}`;
+					if (verdict?.block) text = verdict.reason ?? "";
+					else await emit("tool_result", { type: "tool_result", ...call, content: [{ type: "text", text }], isError: false });
+					results.push(verdict?.block ? "refused" : "ran");
+					messages.push({ role: "toolResult", toolCallId: call.toolCallId, content: [{ type: "text", text }] });
+				}
+				if (reply.steer) messages.push({ role: "user", content: "a message from outside", steering: true });
+			}
+			return { requests, aborted, results };
+		},
+	};
+}
+
+const repeat = (n: number, reply: (place: number) => Reply): Reply[] => Array.from({ length: n }, (_, place) => reply(place));
+
+function scratch(): string {
+	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "no-progress-cap-")));
+	cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+async function runningScript(dir: string): Promise<string> {
+	const script = path.join(dir, "victim.sh");
+	fs.writeFileSync(script, `#!/bin/bash\necho started\nread -r _ < "$1"\necho done\n`);
+	const fifo = path.join(dir, "go.fifo");
+	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+	const env: Record<string, string | undefined> = { ...process.env };
+	delete env.OMPCODE;
+	const proc = Bun.spawn(["bash", "victim.sh", fifo], { cwd: dir, env, stdout: "pipe" });
+	cleanups.push(() => proc.kill());
+	const reader = proc.stdout.getReader();
+	let out = "";
+	while (!out.includes("started\n")) {
+		const { value, done } = await reader.read();
+		if (done) throw new Error(`victim exited early: ${out}`);
+		out += new TextDecoder().decode(value);
+	}
+	return script;
+}
+
+function bashGate(): Extension {
+	const saved = { ...process.env };
+	return pi => {
+		process.env.OMP_EXPERIMENT_JUDGE_LOG = "off";
+		try {
+			experiments(pi);
+		} finally {
+			for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
+			Object.assign(process.env, saved);
+		}
+	};
+}
+
+const REFUSED: Call = { toolName: "bash", input: { command: "cat notes.txt" } };
+const RUNS: Call = { toolName: "bash", input: { command: "echo ok" } };
+
+type Case = { name: string; setup(): Promise<{ extensions: Extension[]; call: Call; shown: string; opts?: Parameters<typeof session>[1] }> };
+const CASES: Case[] = [
+	{
+		name: "running-script guard",
+		async setup() {
+			const dir = scratch();
+			const script = await runningScript(dir);
+			return { extensions: [runningScriptGuard], call: { toolName: "write", input: { path: script, content: "echo new\n" } }, shown: `write \`${script}\``, opts: { cwd: dir } };
+		},
+	},
+	{
+		name: "bash gate",
+		async setup() {
+			return { extensions: [bashGate()], call: REFUSED, shown: "bash `cat notes.txt`" };
+		},
+	},
+];
+
+describe("30 replies in a row whose one call an extension refuses", () => {
+	test.each(CASES.map(c => [c.name, c] as const))(
+		"%s: the model is asked 8 times, then the turn ends with a warning naming the extension and the call",
+		async (name, c) => {
+			const { extensions, call, shown, opts } = await c.setup();
+			const s = await session(extensions, opts);
+			const run = await s.run(repeat(30, () => ({ calls: [call] })));
+			expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: NO_PROGRESS_LIMIT, aborted: true });
+			expect(run.results).toEqual(Array(NO_PROGRESS_LIMIT).fill("refused"));
+			expect(s.notices).toEqual([expect.stringContaining(`the ${name} refused ${shown}, the ${NO_PROGRESS_LIMIT}th reply in a row`)]);
+			expect(s.queued).toEqual([{ message: expect.objectContaining({ customType: NO_PROGRESS_MESSAGE, content: expect.stringContaining(`the ${name} refused ${shown}`) }), options: { deliverAs: "nextTurn" } }]);
+		},
+		120_000,
+	);
+});
+
+describe("what keeps the run going", () => {
+	test("a single refusal still lets the model try again: the corrected call runs", async () => {
+		const s = await session([bashGate()]);
+		const run = await s.run([{ calls: [REFUSED] }, { calls: [RUNS] }]);
+		expect(run).toEqual({ requests: 3, aborted: false, results: ["refused", "ran"] });
+	});
+
+	test("7 refusals in a row change nothing: the 8th reply is asked for, and its call runs", async () => {
+		const s = await session([bashGate()]);
+		const run = await s.run([...repeat(NO_PROGRESS_LIMIT - 1, () => ({ calls: [REFUSED] })), { calls: [RUNS] }]);
+		expect(run).toEqual({ requests: NO_PROGRESS_LIMIT + 1, aborted: false, results: [...Array(NO_PROGRESS_LIMIT - 1).fill("refused"), "ran"] });
+		expect(s.notices).toEqual([]);
+	});
+
+	test("a tool that runs between refusals starts the count again: 30 replies, a call that runs after every 7 refused, never stop", async () => {
+		const s = await session([bashGate()]);
+		const run = await s.run(repeat(30, place => ({ calls: [place % NO_PROGRESS_LIMIT === NO_PROGRESS_LIMIT - 1 ? RUNS : REFUSED] })));
+		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: 31, aborted: false });
+	});
+
+	test("a call that runs beside a refused one in the same reply is progress", async () => {
+		const s = await session([bashGate()]);
+		const run = await s.run(repeat(30, () => ({ calls: [REFUSED, RUNS] })));
+		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: 31, aborted: false });
+	});
+
+	test("visible text in each reply is progress; zero-width text is not", async () => {
+		const shown = await (await session([bashGate()])).run(repeat(30, () => ({ text: "The read was refused; trying again.", calls: [REFUSED] })));
+		expect({ requests: shown.requests, aborted: shown.aborted }).toEqual({ requests: 31, aborted: false });
+		const hidden = await (await session([bashGate()])).run(repeat(30, () => ({ text: "\u200b \n", calls: [REFUSED] })));
+		expect({ requests: hidden.requests, aborted: hidden.aborted }).toEqual({ requests: NO_PROGRESS_LIMIT, aborted: true });
+	});
+
+	test("a message from outside after every 7 refused replies starts the count again", async () => {
+		const s = await session([bashGate()]);
+		const run = await s.run(repeat(30, place => ({ calls: [REFUSED], steer: place % NO_PROGRESS_LIMIT === NO_PROGRESS_LIMIT - 2 })));
+		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: 31, aborted: false });
+	});
+});
+
+describe("one count per session", () => {
+	test("refusals by different extensions in turn are one run, and the warning names the last", async () => {
+		const dir = scratch();
+		const script = await runningScript(dir);
+		const write: Call = { toolName: "write", input: { path: script, content: "echo new\n" } };
+		const s = await session([runningScriptGuard, bashGate()], { cwd: dir });
+		const run = await s.run(repeat(30, place => ({ calls: [place % 2 === 0 ? write : REFUSED] })));
+		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: NO_PROGRESS_LIMIT, aborted: true });
+		expect(s.notices).toEqual([expect.stringContaining("the bash gate refused bash `cat notes.txt`")]);
+	});
+
+	test("another session's refusals do not count toward this session's", async () => {
+		const first = await session([bashGate()]);
+		expect(await first.run(repeat(NO_PROGRESS_LIMIT - 1, () => ({ calls: [REFUSED] })))).toMatchObject({ requests: NO_PROGRESS_LIMIT, aborted: false });
+		const second = await session([bashGate()]);
+		expect(await second.run([{ calls: [REFUSED] }, { calls: [RUNS] }])).toEqual({ requests: 3, aborted: false, results: ["refused", "ran"] });
+	});
+});

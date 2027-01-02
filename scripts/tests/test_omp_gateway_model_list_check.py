@@ -27,10 +27,6 @@ i = args.index('env')
 os.execvp('env', args[i:])
 '''
 
-# provider_id namespace and authoritative flag are read from the environment so a
-# test can plant a row the checker's guard must reject (wrong namespace, or not
-# authoritative). Online the fake lists CACHE_ROSTER; behind a proxy it returns the
-# cached roster and records the stored updated_at it read.
 FAKE_OMP = '''#!/usr/bin/env python3
 import json, os, pathlib, sqlite3, time
 agent = pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])
@@ -76,7 +72,7 @@ class Gateway(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, format, *args):  # noqa: A002 - matches BaseHTTPRequestHandler
+    def log_message(self, format, *args):  # noqa: A002
         pass
 
 
@@ -102,8 +98,6 @@ def prepare(tmp_path, served=('served-model',)):
 
 
 def run_check(models, omp, gateway, env, trace, *extra, fake=None):
-    # The checker runs the fake under `env -i`, so the fake's variables (TRACE and its
-    # CACHE_* controls) must travel as the checker's own `--env` flags, not in this process.
     passed = {'TRACE': str(trace), **(fake or {})}
     env_flags = [flag for key, value in passed.items() for flag in ('--env', f'{key}={value}')]
     return subprocess.run([sys.executable, str(CHECK), '--provider', 'openai', '--omp', str(omp),
@@ -123,18 +117,14 @@ def test_restart_reuses_the_warm_home_and_ages_the_cache_before_blocking_discove
     assert report['warm_not_restarted'] == [] and report['restarted_not_warm'] == []
     assert report['listed_not_served'] == [] and report['served_not_listed'] == []
     warm, offline = [json.loads(line) for line in trace.read_text().splitlines()]
-    # Same HOME and agent dir across the two runs.
     assert warm['agent'] == offline['agent']
     assert not warm['proxy'] and offline['proxy'].startswith('http://127.0.0.1:')
-    # The restart saw a cache aged past omp's 30-minute TTL, so it would attempt a refresh.
     assert offline['seen_updated_at'] is not None
     assert offline['seen_updated_at'] < int(time.time() * 1000) - 30 * 60 * 1000
 
 
 def test_restart_that_drops_a_warm_row_fails_even_when_listed_equals_served(tmp_path):
     server, gateway, models, omp, trace, env = prepare(tmp_path)
-    # Online lists two ids; the cached/restart roster drops one. The gateway serves only the kept
-    # one, so listed == served on the restart leg even though the cached roster was lost.
     fake = {'ONLINE_ROSTER': json.dumps(['served-model', 'extra-model']),
             'CACHE_ROSTER': json.dumps(['served-model'])}
     try:
@@ -162,7 +152,6 @@ def test_restart_without_authoritative_cache_is_unknown(tmp_path):
 
 def test_restart_with_a_wrong_namespace_cache_row_is_unknown(tmp_path):
     server, gateway, models, omp, trace, env = prepare(tmp_path)
-    # An authoritative row for some other endpoint must not satisfy this provider's guard.
     try:
         run = run_check(models, omp, gateway, env, trace, '--no-discovery',
                         fake={'CACHE_NS': 'openai:models-v1:other'})
@@ -175,7 +164,6 @@ def test_restart_with_a_wrong_namespace_cache_row_is_unknown(tmp_path):
 
 def test_restart_with_a_non_authoritative_cache_row_is_unknown(tmp_path):
     server, gateway, models, omp, trace, env = prepare(tmp_path)
-    # A non-authoritative roster is not one the endpoint committed to; it must not pass.
     try:
         run = run_check(models, omp, gateway, env, trace, '--no-discovery', fake={'CACHE_AUTH': '0'})
     finally:

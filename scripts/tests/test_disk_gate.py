@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from non_utf8_name import NAME, READ_AS, process_named  # noqa: E402 - found through the path above
+from non_utf8_name import NAME, READ_AS, process_named  # noqa: E402
 
 
 def fs_type(path: Path) -> str:
@@ -62,8 +62,6 @@ class ProbeReading(unittest.TestCase):
             self.assertEqual(probe["scope_of"](4242), f"{READ_AS}.scope")
 
 
-# The filesystem's size answers `--output=size` (the gate scales /mnt/nvme's floor by it); any
-# other call is the free space.
 FAKE_DF = """#!/usr/bin/env bash
 if [[ " $* " == *" --output=size "* ]]; then
     echo 1B-blocks
@@ -74,7 +72,6 @@ echo Avail
 awk -v g="$FAKE_FREE_GIB" 'BEGIN {printf "%d\\n", g * 1073741824}'
 """
 
-# The holders when LANE-C was refused at 16:21Z; /mnt/nvme's floor is 78 GiB.
 HOLDERS_1621 = [
     ("FR15Grade", 25),
     ("o16-gt2f91-build", 40),
@@ -129,6 +126,17 @@ class DiskGateAccountingTest(unittest.TestCase):
         self.assertIn("your 7 GiB would leave 77.8 GiB, under the 78 GiB floor", refused.stdout)
         self.assertNotIn("lanec-check", self.rows())
 
+    def test_the_default_mount_is_disk_gate_mount_where_it_is_set(self) -> None:
+        """A machine with no /mnt/nvme names its disk once, and every call with no --mount uses it."""
+        self.env["DISK_GATE_MOUNT"] = "/work"
+        self.assertEqual(
+            self.status_line(),
+            "/work: 156.8 GiB free, 0 GiB reserved, 20 GiB floor, 136.8 GiB available to reserve.",
+        )
+        self.assertEqual(self.gate("reserve", "7", "pod-build").returncode, 0)
+        self.assertTrue((self.state / "_work.tsv").is_file())
+        self.assertFalse(self.ledger.exists())
+
     def test_written_bytes_are_not_counted_twice(self) -> None:
         """LANE-C's 16:21Z case: the 40 GiB build has written 30 GiB, which df already shows."""
         self.seed(HOLDERS_1621)
@@ -149,7 +157,6 @@ class DiskGateAccountingTest(unittest.TestCase):
         self.seed(HOLDERS_1621)
         self.assertEqual(self.gate("renew", "o16-gt2f91-build", "--written", "40").returncode, 0)
         self.assertIn("32 GiB reserved", self.status_line())
-        # Writing past the reservation does not make the others' count go negative.
         self.assertEqual(self.gate("renew", "o16-gt2f91-build", "--written", "55").returncode, 0)
         self.assertIn("32 GiB reserved, 78 GiB floor, 46.8 GiB available", self.status_line())
 
@@ -170,7 +177,6 @@ class DiskGateAccountingTest(unittest.TestCase):
 
     def test_downward_renewal_is_never_refused(self) -> None:
         self.seed(HOLDERS_1621)
-        # 90 GiB free is under what the holders need: any growth would be refused.
         down = self.gate("renew", "o16-gt2f91-build", "15", free=90)
         self.assertEqual(down.returncode, 0, down.stdout + down.stderr)
         self.assertIn("RENEWED. o16-gt2f91-build on /mnt/nvme counts 15 GiB", down.stdout)
@@ -183,12 +189,10 @@ class DiskGateAccountingTest(unittest.TestCase):
     def test_floor_still_refuses_new_and_upward_reservations(self) -> None:
         self.seed(HOLDERS_1621)
         self.gate("renew", "o16-gt2f91-build", "--written", "30")
-        # 36.8 GiB is available: 37 must be refused, 36 granted.
         refused = self.gate("reserve", "37", "big-lane")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("42 GiB is reserved by other lanes and not yet written", refused.stdout)
         self.assertNotIn("big-lane", self.rows())
-        # An upward renewal is checked as a new reservation, and a refusal keeps the old row.
         up = self.gate("reserve", "70", "FR15Grade")
         self.assertEqual(up.returncode, 1)
         self.assertIn("you keep your 25 GiB reservation as it was", up.stdout)
@@ -196,7 +200,6 @@ class DiskGateAccountingTest(unittest.TestCase):
         up_renew = self.gate("renew", "FR15Grade", "70")
         self.assertEqual(up_renew.returncode, 1)
         self.assertEqual(self.rows()["FR15Grade"][0], "25")
-        # Reporting less written raises the cost, so it is checked too.
         less = self.gate("renew", "o16-gt2f91-build", "--written", "0", free=100)
         self.assertEqual(less.returncode, 1)
         self.assertEqual(self.rows()["o16-gt2f91-build"][2], "30")
@@ -226,10 +229,8 @@ class DiskGateAccountingTest(unittest.TestCase):
         self.assertEqual(self.gate("reserve", "7", "lane", "--written", "lots").returncode, 2)
 
     def test_nvme_floor_scales_with_a_disk_larger_than_rocqperfs(self) -> None:
-        # sami-rocqperf's 3,464 GiB array keeps 78 GiB; a smaller disk keeps 78 GiB too.
         self.assertIn("78 GiB floor", self.gate("status", size=3464).stdout)
         self.assertIn("78 GiB floor", self.gate("status", size=500).stdout)
-        # sami-devbox's 16,383 GiB state disk keeps 2.25% of itself, rounded up: 369 GiB.
         status = self.gate("status", free=9061, size=16383)
         self.assertIn("9061.0 GiB free, 0 GiB reserved, 369 GiB floor, 8692.0 GiB available", status.stdout)
         refused = self.gate("reserve", "8693", "too-big", free=9061, size=16383)
@@ -241,7 +242,7 @@ class DiskGateAccountingTest(unittest.TestCase):
 class DiskGateMeasurementTest(unittest.TestCase):
     """A lane that never reports `--written` is discounted by what its process tree wrote."""
 
-    MIB = 512  # what the holder writes: 0.5 GiB
+    MIB = 512
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -251,7 +252,6 @@ class DiskGateMeasurementTest(unittest.TestCase):
             self.skipTest(f"{root} is {fs_type(root)}, which /proc/<pid>/io write_bytes does not count")
         self.state = root / "state"
         self.state.mkdir()
-        # The reservation's mount is this directory: the fake df reports FAKE_FREE_GIB for it.
         self.mount = root / "disk"
         self.mount.mkdir()
         bin_dir = root / "bin"
@@ -338,10 +338,8 @@ class DiskGateMeasurementTest(unittest.TestCase):
         self.assertIn("99.5 GiB free, 0.5 GiB reserved", status)
         self.assertIn(f"pid {holder.pid} ", status)
         self.assertIn(f"wrote 0.5 GiB on {self.mount}, 0.5 GiB still counted", status)
-        # The discount never exceeds how far free space fell since the reservation.
         self.assertIn("100.0 GiB free, 1 GiB reserved", self.status(self.mount, free=100))
         self.assertIn("99.8 GiB free, 0.8 GiB reserved", self.status(self.mount, free=99.8))
-        # --written stays the precise override.
         renewed = self.gate("renew", "auto-lane", "--written", "0.25", "--mount", str(self.mount), free=99.5)
         self.assertEqual(renewed.returncode, 0, renewed.stdout + renewed.stderr)
         self.assertIn("0.25 GiB written, 0.75 GiB still counted", self.status(self.mount, free=99.5))
@@ -404,10 +402,8 @@ class DiskGateMeasurementTest(unittest.TestCase):
         self.assertIn("gone and nothing reported, counted in full", status)
 
     def test_the_floor_still_refuses_with_a_measured_discount(self) -> None:
-        # A mount the gate does not know has a 20 GiB floor.
         holder = self.holder(self.mount, self.mount, 'head -c "$N" /dev/zero > out', free=21.5)
         self.write(holder)
-        # 21 GiB free, 0.5 GiB of the holder's still counted: 0.5 GiB is available.
         self.assertIn("21.0 GiB free, 0.5 GiB reserved, 20 GiB floor, 0.5 GiB available", self.status(self.mount, free=21))
         refused = self.gate("reserve", "0.6", "next-lane", "--mount", str(self.mount), free=21)
         self.assertEqual(refused.returncode, 1, refused.stdout)
