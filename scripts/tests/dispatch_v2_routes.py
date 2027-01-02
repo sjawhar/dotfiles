@@ -234,11 +234,12 @@ def cut_refusal(code: str) -> dict:
     """Dispatch's 400 answer with CODE to a later page's `as_of`, after which a whole-list reader reads the list again
     at the present: QUERY_KEY_UNKNOWN, production's answer naming `as_of` in its `key`
     (dispatch_v2/query-key-unknown-as-of.json), as a pod of a release that does not declare `as_of` answers it during a
-    rolling release; AS_OF_NOT_SERVED or INVALID_AS_OF, a body of `code` and `error`
-    only, as production's error body is."""
+    rolling release; INVALID_INPUT, a body that names `as_of` in its `input`; AS_OF_NOT_SERVED or INVALID_AS_OF, a
+    body of `code` and `error` only, as production's error body is."""
     if code == "QUERY_KEY_UNKNOWN":
         return json.loads((DATA / "query-key-unknown-as-of.json").read_text())
-    return {"code": code, "error": f"fake: this list cannot answer the as_of it was sent ({code})"}
+    named = {"input": "as_of"} if code == "INVALID_INPUT" else {}
+    return {"code": code, "error": f"fake: this list cannot answer the as_of it was sent ({code})", **named}
 
 
 def page(route: str, rows: list, query: dict) -> dict:
