@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Moves the pi-* plugin pins to their newest releases through one pull request, and merges it
+once its head is approved and every check of that head passed.
+
+The plugins: @sjawhar/pi-envoy and @sjawhar/pi-dispatch (exact npm versions in
+omp/plugins/package.json, with omp-plugins.lock.json), @sjawhar/pi-legion (its GitHub release
+tarball in package.json), and @sjawhar/claude-envoy (.claude/settings.json). A pin only moves up, to
+npm's `latest` (pi-legion: the newest stable GitHub release that holds its tarball); a prerelease is
+never taken.
+
+`pass` is what .github/workflows/plugin-pins-follow.yml runs every 15 minutes, in a checkout of main:
+  1. The open pull request from the branch plugin-pins/follow, if there is one and it changes only
+     the pin files: when a code owner's latest review approves its current head and every check of
+     that head passed, it is merged (squash, at that head) and the pass ends. When every check passed
+     and no code owner approved the head, the pass starts plugin-pins-ready.yml once for that head; the run's title
+     names the pull request and the head, and the owner's proxy reads its end on Envoy
+     (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks the
+     pull request and approves it.
+  2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
+     install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
+     (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease, unless that
+     branch already holds the same pin files. It opens the pull request if none is open, and starts
+     each check workflow that has no run at the branch head (a push by GitHub Actions starts none).
+Changes only the pin files means: one commit on a commit of main, which modifies only the four pin
+files (mode 100644), and in them only the pins of the four plugins; in bun.lock a package a moved
+plugin newly needs or no longer needs may come or go. The four check workflows must each have a
+successful workflow_dispatch run on the branch at the head.
+`check` (plugin-pins-ready.yml) judges a pull request and head as step 1 does, and exits 0 only when
+the owner's proxy may approve it.
+
+Exit status: 0 done, 3 not ready (check), 1 error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+API = "https://api.github.com"
+NPM = "https://registry.npmjs.org"
+BRANCH = "plugin-pins/follow"
+NPM_PLUGINS = ("@sjawhar/pi-envoy", "@sjawhar/pi-dispatch")
+LEGION = "@sjawhar/pi-legion"
+LEGION_URL = "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v{v}/sjawhar-pi-legion-{v}.tgz"
+LEGION_SPEC = re.compile(r"/pi-legion-v(\d+\.\d+\.\d+)/sjawhar-pi-legion-\1\.tgz$")
+CLAUDE = "@sjawhar/claude-envoy"
+KNIVES = "@sjawhar/opencode-knives"
+PACKAGE = Path("omp/plugins/package.json")
+LOCK = Path("omp/plugins/omp-plugins.lock.json")
+BUN_LOCK = Path("omp/plugins/bun.lock")
+SETTINGS = Path(".claude/settings.json")
+PIN_FILES = {str(PACKAGE), str(LOCK), str(BUN_LOCK), str(SETTINGS)}
+# The checks a push by GitHub Actions does not start; each has a workflow_dispatch trigger.
+CI_WORKFLOWS = ("omp-plugins-install.yml", "omp-extensions-test.yml", "scripts-tests.yml", "shims-tests.yml")
+REQUIRED_CHECK = "install"  # omp-plugins-install.yml: bun install --frozen-lockfile and the lock comparison
+PASSING = {"success", "skipped", "neutral"}
+READY_WORKFLOW = "plugin-pins-ready.yml"
+VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse(version: str) -> tuple[int, int, int] | None:
+    match = VERSION.match(version or "")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def current_pins(root: Path) -> dict[str, str]:
+    deps = json.loads((root / PACKAGE).read_text())["dependencies"]
+    pins = {name: deps[name] for name in NPM_PLUGINS}
+    legion = LEGION_SPEC.search(deps[LEGION])
+    if not legion:
+        raise ValueError(f"{PACKAGE} pins {LEGION} as {deps[LEGION]!r}, not a release tarball")
+    pins[LEGION] = legion.group(1)
+    pins[CLAUDE] = claude_version(json.loads((root / SETTINGS).read_text()))
+    return pins
+
+
+def claude_version(settings: dict[str, Any]) -> str:
+    found = [
+        plugin["source"]["version"]
+        for market in settings.get("extraKnownMarketplaces", {}).values()
+        for plugin in market.get("source", {}).get("plugins", [])
+        if plugin.get("source", {}).get("package") == CLAUDE
+    ]
+    if len(found) != 1:
+        raise ValueError(f"{SETTINGS} pins {CLAUDE} {len(found)} times, not once")
+    return found[0]
+
+
+def moves(current: dict[str, str], latest: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """The pins to move: each to a newer stable release, never down."""
+    out = {}
+    for name, old in current.items():
+        new = latest.get(name, "")
+        newer, older = parse(new), parse(old)
+        if newer and older and newer > older:
+            out[name] = (old, new)
+    return out
+
+
+def dump_like(text: str, value: Any) -> str:
+    """value as JSON in the format of text (indent and final newline), so a pin move is its own lines."""
+    for tail in ("\n", ""):
+        if json.dumps(json.loads(text), indent=2, ensure_ascii=False) + tail == text:
+            return json.dumps(value, indent=2, ensure_ascii=False) + tail
+    raise ValueError("a JSON file is not in the 2-space format this script writes")
+
+
+def apply_moves(root: Path, move: dict[str, tuple[str, str]]) -> None:
+    package_text = (root / PACKAGE).read_text()
+    package = json.loads(package_text)
+    lock_text = (root / LOCK).read_text()
+    lock = json.loads(lock_text)
+    for name, (_, new) in move.items():
+        if name == CLAUDE:
+            continue
+        package["dependencies"][name] = LEGION_URL.format(v=new) if name == LEGION else new
+        if name in lock.get("plugins", {}):
+            lock["plugins"][name]["version"] = new
+    (root / PACKAGE).write_text(dump_like(package_text, package))
+    (root / LOCK).write_text(dump_like(lock_text, lock))
+    if CLAUDE in move:
+        old, new = move[CLAUDE]
+        text = (root / SETTINGS).read_text()
+        pattern = re.compile(r'("package":\s*"' + re.escape(CLAUDE) + r'",\s*"version":\s*)"' + re.escape(old) + '"')
+        text, count = pattern.subn(lambda m: m.group(1) + f'"{new}"', text)
+        if count != 1:
+            raise ValueError(f"{SETTINGS}: {count} places pin {CLAUDE} {old}, not one")
+        (root / SETTINGS).write_text(text)
+
+
+def keep_knives_sha(old_lock: str, new_lock: str) -> str:
+    """Puts back bun.lock's line for knives, with its full sha, which bun writes as 7 characters."""
+    start = f'    "{KNIVES}": ['
+    old = [line for line in old_lock.splitlines() if line.startswith(start)]
+    if len(old) != 1:
+        return new_lock
+    return "\n".join(old[0] if line.startswith(start) else line for line in new_lock.split("\n"))
+
+
+def install(root: Path) -> None:
+    """bun install, which writes bun.lock; this script never moves knives, so its line from main stays.
+    No package's install script runs, and bun gets no GitHub token: the new releases are not yet
+    reviewed, and this job can push."""
+    env = {k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    old_lock = (root / BUN_LOCK).read_text()
+    subprocess.run(["bun", "install", "--ignore-scripts"], cwd=root / PACKAGE.parent, check=True, env=env)
+    (root / BUN_LOCK).write_text(keep_knives_sha(old_lock, (root / BUN_LOCK).read_text()))
+    subprocess.run(["bun", "install", "--frozen-lockfile", "--ignore-scripts"], cwd=root / PACKAGE.parent, check=True, env=env)
+
+
+def http(method: str, url: str, body: dict[str, Any] | None = None, token: str | None = None, raw: bool = False) -> Any:
+    headers = {"Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, method=method, headers=headers,
+                                     data=None if body is None else json.dumps(body).encode())
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = response.read()
+    if raw:
+        return data
+    return json.loads(data) if data else None
+
+
+LEGION_TAG = re.compile(r"^pi-legion-v(\d+\.\d+\.\d+)$")
+
+
+def legion_release(token: str | None) -> str | None:
+    """The highest pi-legion version with a published, stable cybermonklabs/legion release that holds
+    its tarball. An HTTP failure raises, so a lost answer moves no pin."""
+    best: tuple[int, int, int] | None = None
+    for page in (1, 2, 3):
+        releases = http("GET", f"{API}/repos/cybermonklabs/legion/releases?per_page=100&page={page}", token=token)
+        for release in releases:
+            match = LEGION_TAG.match(release.get("tag_name", ""))
+            if not match or release.get("draft") or release.get("prerelease"):
+                continue
+            version = match.group(1)
+            if f"sjawhar-pi-legion-{version}.tgz" not in {a.get("name") for a in release.get("assets", [])}:
+                continue
+            parsed = parse(version)
+            if parsed and (best is None or parsed > best):
+                best = parsed
+        if len(releases) < 100:
+            break
+    return ".".join(map(str, best)) if best else None
+
+
+def latest_releases(token: str | None = None) -> dict[str, str]:
+    """npm's `latest` of the npm plugins; pi-legion's newest stable GitHub release with its tarball."""
+    out = {name: http("GET", f"{NPM}/{name.replace('/', '%2f')}")["dist-tags"]["latest"] for name in (*NPM_PLUGINS, CLAUDE)}
+    if legion := legion_release(token):
+        out[LEGION] = legion
+    return out
+
+
+class GitHub:
+    def __init__(self, repo: str, token: str):
+        self.repo, self.token = repo, token
+
+    def call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        return http(method, f"{API}/repos/{self.repo}{path}", body, self.token)
+
+    def blob(self, path: str, ref: str) -> str:
+        return http("GET", f"{API}/repos/{self.repo}/contents/{path}?ref={ref}", token=self.token, raw=True).decode()
+
+    def mode(self, path: str, ref: str) -> str:
+        tree = self.call("GET", f"/git/trees/{ref}?recursive=1")
+        return next((e["mode"] for e in tree.get("tree", []) if e.get("path") == path), "")
+
+    def compare(self, head: str) -> dict[str, Any]:
+        return self.call("GET", f"/compare/main...{head}")
+
+    def dispatched(self, workflow: str, sha: str) -> list[dict[str, Any]]:
+        """The workflow_dispatch runs of workflow on BRANCH at sha."""
+        runs = self.call("GET", f"/actions/workflows/{workflow}/runs?head_sha={sha}&event=workflow_dispatch&per_page=20")["workflow_runs"]
+        return [r for r in runs if r.get("head_branch") == BRANCH and r.get("event") == "workflow_dispatch"]
+
+    def pages(self, path: str, key: str | None = None) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            answer = self.call("GET", f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+            batch = answer[key] if key else answer
+            items += batch
+            if len(batch) < 100:
+                return items
+            page += 1
+
+    def open_pull(self) -> dict[str, Any] | None:
+        """The open pull request from BRANCH into main. Any other open pull request from BRANCH raises:
+        then nothing here may change BRANCH or close a pull request."""
+        owner = self.repo.split("/")[0]
+        found = self.call("GET", f"/pulls?state=open&head={owner}:{BRANCH}")
+        if any(p["base"]["ref"] != "main" for p in found) or len(found) > 1:
+            raise ValueError(f"{BRANCH} has open pull requests {[p['html_url'] for p in found]}, not one into main")
+        return found[0] if found else None
+
+    def pull(self, number: int) -> dict[str, Any]:
+        return self.call("GET", f"/pulls/{number}")
+
+    def check_runs(self, sha: str) -> list[dict[str, Any]]:
+        return self.pages(f"/commits/{sha}/check-runs", "check_runs")
+
+    def status(self, sha: str) -> dict[str, Any]:
+        return self.call("GET", f"/commits/{sha}/status")
+
+    def reviews(self, number: int) -> list[dict[str, Any]]:
+        return self.pages(f"/pulls/{number}/reviews")
+
+    def signaled(self, number: int, sha: str) -> bool:
+        """Whether a run of main already told the owner's proxy about this pull request at sha."""
+        title = f"plugin pins ready: https://github.com/{self.repo}/pull/{number} at {sha}"
+        runs = self.pages(f"/actions/workflows/{READY_WORKFLOW}/runs?branch=main&event=workflow_dispatch", "workflow_runs")
+        return any(r.get("display_title") == title and r.get("head_branch") == "main" and r.get("event") == "workflow_dispatch"
+                   and r.get("conclusion") in (None, "success") for r in runs)
+
+    def dispatch(self, workflow: str, ref: str, inputs: dict[str, Any] | None = None) -> None:
+        self.call("POST", f"/actions/workflows/{workflow}/dispatches", {"ref": ref, "inputs": inputs or {}})
+
+    def merge(self, number: int, sha: str, title: str) -> None:
+        self.call("PUT", f"/pulls/{number}/merge", {"sha": sha, "merge_method": "squash", "commit_title": title})
+
+    def create_pull(self, title: str, body: str) -> dict[str, Any]:
+        return self.call("POST", "/pulls", {"title": title, "body": body, "head": BRANCH, "base": "main"})
+
+    def edit_pull(self, number: int, title: str, body: str) -> None:
+        self.call("PATCH", f"/pulls/{number}", {"title": title, "body": body})
+
+    def close_pull(self, number: int) -> None:
+        self.call("PATCH", f"/pulls/{number}", {"state": "closed"})
+
+
+def code_owners(text: str) -> set[str]:
+    """The user logins of the CODEOWNERS rule for every file (`*`); team owners are not read."""
+    owners: set[str] = set()
+    for line in text.splitlines():
+        fields = line.split("#", 1)[0].split()
+        if fields and fields[0] == "*":
+            owners = {f[1:].lower() for f in fields[1:] if f.startswith("@") and "/" not in f}
+    return owners
+
+
+def approved(reviews: list[dict[str, Any]], head: str, owners: set[str]) -> bool:
+    """Whether a code owner's latest review approves head (a later review by the same owner replaces it)."""
+    latest: dict[str, dict[str, Any]] = {}
+    for review in reviews:
+        login = ((review.get("user") or {}).get("login") or "").lower()
+        if login in owners and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            latest[login] = review
+    return any(r.get("state") == "APPROVED" and r.get("commit_id") == head for r in latest.values())
+
+
+MOVED = (*NPM_PLUGINS, LEGION)
+
+
+def without_pins(path: str, text: str) -> Any:
+    """The file with the moving pins blanked, to compare a change against the pins alone."""
+    if path == str(BUN_LOCK):
+        return [line for line in text.splitlines() if not any(f'"{name}' in line for name in MOVED)]
+    value = json.loads(text)
+    if path == str(PACKAGE):
+        for name in MOVED:
+            value.get("dependencies", {}).pop(name, None)
+    elif path == str(LOCK):
+        for name in MOVED:
+            value.get("plugins", {}).get(name, {}).pop("version", None)
+    elif path == str(SETTINGS):
+        for market in value.get("extraKnownMarketplaces", {}).values():
+            for plugin in market.get("source", {}).get("plugins", []):
+                if plugin.get("source", {}).get("package") == CLAUDE:
+                    plugin["source"].pop("version", None)
+    return value
+
+
+def bun_packages(text: str) -> dict[str, str]:
+    """bun.lock's package lines by key; a key is a package name, or a path for a nested copy."""
+    out = {}
+    for line in text.splitlines():
+        match = re.match(r'^    "([^"]+)": \[', line)
+        if match:
+            out[match.group(1)] = line
+    return out
+
+
+def pins_only(path: str, old: str, new: str) -> str | None:
+    """Why the change of a pin file is more than the pins, or None. In bun.lock a package that a moved
+    plugin newly needs, or no longer needs, may come or go; any other package line must stay."""
+    if path == str(BUN_LOCK):
+        before, after = bun_packages(old), bun_packages(new)
+        owned = tuple(f"{name}/" for name in MOVED)  # a moved plugin's own nested copies
+        changed = [k for k in before.keys() & after.keys() if before[k] != after[k] and k not in MOVED and not k.startswith(owned)]
+        if changed:
+            return f"{path} changes the packages {sorted(changed)[:5]}, not only the moved plugins"
+        strip = lambda text: [l for l in without_pins(path, text) if not re.match(r'^    "([^"]+)": \[', l)]
+        if strip(old) != strip(new):
+            return f"{path} changes lines besides the moved plugins"
+        return None
+    try:
+        if without_pins(path, old) != without_pins(path, new):
+            return f"{path} changes more than the plugin pins"
+        before, after = pin_values(path, old), pin_values(path, new)
+    except (ValueError, AttributeError, KeyError, TypeError) as error:
+        return f"{path} is not the JSON this script writes: {error}"
+    for name, version in before.items():
+        new_version, old_version = parse(after.get(name, "")), parse(version)
+        if not new_version or not old_version or new_version < old_version:
+            return f"{path} pins {name} at {after.get(name)!r}, not a release at or above {version}"
+    return None
+
+
+def pin_values(path: str, text: str) -> dict[str, str]:
+    """The versions the pin file pins. A pin that is not a release version, or a pi-legion tarball
+    that is not its release URL, raises."""
+    value = json.loads(text)
+    if path == str(SETTINGS):
+        return {CLAUDE: claude_version(value)}
+    if path == str(LOCK):
+        return {name: value["plugins"][name]["version"] for name in MOVED if name in value.get("plugins", {})}
+    deps = value["dependencies"]
+    pins = {name: deps[name] for name in NPM_PLUGINS}
+    legion = LEGION_SPEC.search(deps[LEGION])
+    if not legion or deps[LEGION] != LEGION_URL.format(v=legion.group(1)):
+        raise ValueError(f"{LEGION} is {deps[LEGION]!r}, not its release tarball")
+    pins[LEGION] = legion.group(1)
+    return pins
+
+
+def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> tuple[str | None, bool]:
+    """(why the pull request is not green at its head, or None; whether a code owner approved that head)."""
+    head = pr["head"]["sha"]
+    url = pr["html_url"]
+    if pr.get("state") != "open" or pr.get("draft") or pr["head"]["ref"] != BRANCH or pr["base"]["ref"] != "main" \
+            or pr["head"]["repo"]["full_name"] != gh.repo:
+        return f"{url} is not an open pull request from {BRANCH} of this repository into main", False
+    compare = gh.compare(head)
+    commits = compare.get("commits", [])
+    base = compare["merge_base_commit"]["sha"]
+    # One commit on a commit of main: a squash then applies exactly the change judged here, where main moves.
+    if compare.get("total_commits") != 1 or len(commits) != 1 or [p["sha"] for p in commits[0].get("parents", [])] != [base]:
+        return f"{url} is not one commit on a commit of main", False
+    files = compare.get("files", [])
+    names = {f.get("filename") for f in files}
+    if not files or names - PIN_FILES or any(f.get("status") != "modified" or f.get("previous_filename") for f in files):
+        return f"{url} changes {sorted(n for n in names if n not in PIN_FILES) or 'files in other ways'} besides the pin lines", False
+    for name in sorted(names):
+        if reason := pins_only(name, gh.blob(name, base), gh.blob(name, head)):
+            return f"{url}: {reason}", False
+        if (gh.mode(name, base), gh.mode(name, head)) != ("100644", "100644"):
+            return f"{url}: {name} is not mode 100644 at both commits", False
+    superseded: set[int] = set()  # the check suites of earlier runs a later run of the same workflow replaced
+    for workflow in CI_WORKFLOWS:
+        dispatched = sorted(gh.dispatched(workflow, head), key=lambda r: (r.get("run_number", 0), r.get("id", 0)))
+        if not dispatched or dispatched[-1].get("conclusion") != "success":
+            return f"the latest {workflow} run on {BRANCH} at {head} did not succeed", False
+        superseded |= {r["check_suite_id"] for r in dispatched[:-1] if r.get("check_suite_id")}
+    runs = [r for r in gh.check_runs(head) if (r.get("check_suite") or {}).get("id") not in superseded]
+    if not any(r.get("name") == REQUIRED_CHECK and r.get("conclusion") == "success"
+               and (r.get("app") or {}).get("slug") == "github-actions" for r in runs):
+        return f"no `{REQUIRED_CHECK}` check run succeeded at {head}", False
+    for run in runs:
+        if run.get("status") != "completed" or run.get("conclusion") not in PASSING:
+            return f"check run `{run.get('name')}` is {run.get('status')} {run.get('conclusion')} at {head}", False
+    status = gh.status(head)
+    if status.get("total_count", 0) and status.get("state") != "success":
+        return f"the commit statuses of {head} are {status.get('state')}", False
+    return None, approved(gh.reviews(pr["number"]), head, owners)
+
+
+def describe(move: dict[str, tuple[str, str]]) -> tuple[str, str]:
+    names = ", ".join(f"{name.split('/')[-1]} {new}" for name, (_, new) in sorted(move.items()))
+    lines = "\n".join(f"- `{name}`: {old} → {new}" for name, (old, new) in sorted(move.items()))
+    body = (f"The newest releases of the plugins this repository pins:\n\n{lines}\n\n"
+            "Made by `scripts/plugin-pins-follow` (`.github/workflows/plugin-pins-follow.yml`). When every "
+            "check of the head passes, `plugin-pins-ready.yml` tells the owner's proxy; once the proxy "
+            "approves the head, the next pass merges this pull request. A newer release replaces the head, "
+            "and the approval must then be of the new head.\n\nRollback: revert the merge commit.\n")
+    return f"plugins: {names} (plugin-pins-follow)", body
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+
+BOT = "github-actions[bot]"
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+
+
+def publish(root: Path, title: str) -> tuple[str, bool]:
+    """Commits the pin files on BRANCH from main and pushes it, and returns (BRANCH's head, whether
+    it is new). When BRANCH already holds the same pin files it stays, with its approval: a newer main
+    alone does not replace it. A BRANCH head that this script did not make is never replaced."""
+    pins = sorted(PIN_FILES)
+    git(root, "add", "--", *pins)
+    tip = ""
+    remote = subprocess.run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{BRANCH}"], cwd=root,
+                            capture_output=True, text=True)
+    if remote.returncode == 0:
+        tip = remote.stdout.split()[0]
+        git(root, "fetch", "-q", "origin", tip)
+        if subprocess.run(["git", "diff", "--cached", "--quiet", tip, "--", *pins], cwd=root).returncode == 0:
+            return tip, False
+        if git(root, "log", "-1", "--format=%ae", tip) != BOT_EMAIL:
+            raise ValueError(f"{BRANCH} is at {tip}, a commit this script did not make: it stays")
+    git(root, "-c", f"user.name={BOT}", "-c", f"user.email={BOT_EMAIL}", "commit", "-q", "-m", title, "--", *pins)
+    token = base64.b64encode(f"x-access-token:{os.environ['GH_TOKEN']}".encode()).decode()
+    # The credential goes to git by its environment, never its arguments, which an error prints.
+    env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+               GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {token}")
+    push = subprocess.run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{tip}", "origin",
+                           f"HEAD:refs/heads/{BRANCH}"], cwd=root, env=env, capture_output=True, text=True)
+    if push.returncode:
+        raise ValueError(f"git push of {BRANCH} failed with exit status {push.returncode}")
+    return git(root, "rev-parse", "HEAD"), True
+
+
+RETRIED = {"cancelled", "startup_failure"}  # runs that ended before they judged anything
+
+
+def start_checks(gh: GitHub, head: str) -> list[str]:
+    """Starts each check workflow that has no run on BRANCH at head, or whose runs at head all ended
+    as cancelled or failed to start (3 runs at most). A real failure stays, for a person to read."""
+    started = []
+    for workflow in CI_WORKFLOWS:
+        runs = gh.dispatched(workflow, head)
+        if not runs or (len(runs) < 3 and all(r.get("conclusion") in RETRIED for r in runs)):
+            gh.dispatch(workflow, BRANCH)
+            started.append(workflow)
+    return started
+
+
+def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install, publish_fn=publish,
+             dry_run: bool = False) -> int:
+    owners = code_owners((root / ".github/CODEOWNERS").read_text())
+    pr = gh.open_pull()
+    if pr and not dry_run:
+        reason, is_approved = judge(gh, pr, owners)
+        head = pr["head"]["sha"]
+        if reason:
+            print(reason)
+        elif is_approved:
+            gh.merge(pr["number"], head, pr["title"])
+            print(f"merged {pr['html_url']} at {head}")
+            return 0
+        elif not gh.signaled(pr["number"], head):
+            gh.dispatch(READY_WORKFLOW, "main", {"pull_request": str(pr["number"]), "head": head})
+            print(f"started {READY_WORKFLOW} for {pr['html_url']} at {head}")
+    move = moves(current_pins(root), latest)
+    if not move:
+        if pr and not dry_run:
+            gh.close_pull(pr["number"])
+            print(f"closed {pr['html_url']}: main already pins the newest releases")
+        else:
+            print("every pin is at its newest release")
+        return 0
+    apply_moves(root, move)
+    install_fn(root)
+    title, body = describe(move)
+    if dry_run:
+        print(f"dry run: would push {BRANCH}: {title}")
+        return 0
+    head, pushed = publish_fn(root, title)
+    if pr and pushed:
+        gh.edit_pull(pr["number"], title, body)
+    elif not pr:
+        pr = gh.create_pull(title, body)
+    started = start_checks(gh, head)
+    print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {pr['html_url']}: {title}; started {started or 'no checks'}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("mode", choices=["pass", "check", "plan"])
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "sjawhar/dotfiles"))
+    parser.add_argument("--pr", type=int)
+    parser.add_argument("--head")
+    parser.add_argument("--dry-run", action="store_true", help="pass: move and install, but push, open and merge nothing")
+    args = parser.parse_args(argv)
+    root = Path.cwd()
+    try:
+        if args.mode == "plan":
+            print(json.dumps(moves(current_pins(root), latest_releases(os.environ.get("GH_TOKEN") or None)), indent=2))
+            return 0
+        gh = GitHub(args.repo, os.environ.get("GH_TOKEN", ""))
+        if args.mode == "check":
+            pr = gh.pull(args.pr)
+            if pr["head"]["sha"] != args.head:
+                print(f"{pr['html_url']} is at {pr['head']['sha']}, not {args.head}")
+                return 3
+            reason, is_approved = judge(gh, pr, code_owners((root / ".github/CODEOWNERS").read_text()))
+            if reason or is_approved:
+                print(reason or f"a review already approved {args.head}")
+                return 3
+            print(f"{pr['html_url']} at {args.head} changes only the plugin pins and every check passed")
+            return 0
+        return run_pass(gh, root, latest_releases(gh.token or None), dry_run=args.dry_run)
+    except (urllib.error.URLError, subprocess.CalledProcessError, KeyError, ValueError) as error:
+        print(f"plugin-pins-follow: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,6 +1,8 @@
 name: shims-tests
 
 on:
+  # plugin-pins-follow starts it on plugin-pins/follow: a push by GitHub Actions starts no workflow.
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
