@@ -5,8 +5,8 @@ Read for any change to what executes: infrastructure, task data, agent or harnes
 ## Evidence rules
 
 - The proof is `opening-a-pr`'s step 4 (its `proof.md`). The queue adds:
-- CI, unit tests, an internal helper or testing after merge do not replace the proof.
-- A build, unit suite, import or low-level probe is groundwork, not the scenario. A green pipeline does not prove that it scheduled the changed path.
+- A test or CI run is proof only as `proof.md`'s `RAN` allows: it drives the shipped path of the affected behaviour, with a control. An internal helper, a test of a mock, or testing after merge does not replace the proof.
+- A build, an unrelated suite, an import or a low-level probe is groundwork, not the scenario. A green pipeline does not prove that it scheduled the changed path.
 - Each required scenario row records the behavior or contract, the consuming component with its revision or config, the environment, the entry point and exact command, run ID, outcome, duration and evidence link. A row that claims two commits have the same tree names both SHAs and the tree hash.
 - An unrun scenario is a `BLOCKED` row, never a missing row, and it stops readiness.
 - Return infrastructure, tooling and skill gaps to the owner to fix before merge. Never run their acceptance or invent a waiver.
