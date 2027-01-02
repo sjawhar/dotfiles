@@ -31,7 +31,7 @@ Before such an action, say what changes, what could break, and the safest altern
 ## The goal
 
 - My goal is the goal, not your subtask or your theory.
-- My specs say how each of my systems should work. Before you work on a system, code included, read its spec and the one on how agents work.
+- My specs say how each of my systems should work. Before you work on a system, code included, read its spec and the one on how agents work (`dispatch doc-read --project INFRA --artifact spec-how-agents-work-md`).
 - Assume time and money are no object. Design for a world-class solution, not some compromise I didn't ask for.
 - A method or criterion I name is part of the goal. Run it as I stated it.
 - When presenting options, explain the reasoning and the trade-offs.
