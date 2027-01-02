@@ -16,8 +16,15 @@ esac
     exit 1
 }
 
+proxy_unit="$HOME/.config/systemd/user/cloud-sql-proxy-agents-postgres.service"
+if [[ -L "$proxy_unit" || ! -f "$proxy_unit" ]]; then
+    echo "omp-session-dsn: $proxy_unit is missing or a link; agent-infra omp-session-sql/install.sh writes it." >&2
+    echo "  Run that install.sh, then this installer again." >&2
+    exit 1
+fi
+
 mkdir -p "$HOME/.config/systemd/user"
-for unit in cloud-sql-proxy-agents-postgres.service omp-session-dsn.service omp-session-dsn.timer; do
+for unit in omp-session-dsn.service omp-session-dsn.timer; do
     ensure_link "$HOME/.dotfiles/omp/$unit" "$HOME/.config/systemd/user/$unit"
 done
 systemctl --user daemon-reload
