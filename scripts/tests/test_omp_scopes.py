@@ -162,8 +162,7 @@ class OmpScopes(BoundedTestCase):
             result = self.scratch.run(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
         for profile in (None, "theorem"):
-            for name in ("AGENTS.md", "RULES.md"):
-                self.assertTrue((self.agent(profile) / name).exists())
+            self.assertTrue((self.agent(profile) / "RULES.md").exists())
         before = links.record(self.scratch.omp)
 
         other = links.dotfiles_tree(self.root / "other")
@@ -261,8 +260,7 @@ class OmpScopes(BoundedTestCase):
                           OMP_CONTEXT=box["OMP_CONTEXT"])
         self.assertEqual(box["OMP_CONTEXT"], "theorem")
         self.assert_context(fields, "theorem")
-        for name in ("AGENTS.md", "RULES.md"):
-            self.assertEqual((self.agent() / name).readlink(), host / ".claude" / "CLAUDE.md")
+        self.assertEqual((self.agent() / "RULES.md").readlink(), host / ".claude" / "CLAUDE.md")
         self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.theorem.json").read_bytes())
 
     def test_default_mcp_link_becomes_a_copy_and_local_edits_win(self) -> None:
@@ -298,23 +296,21 @@ class OmpScopes(BoundedTestCase):
 
     def test_one_launch_links_rules_and_managed_profiles_drop_claude_config_dir(self) -> None:
         """Most machines take a change through scripts/dotfiles-follow, which never runs
-        installers/omp.sh, so the shim links AGENTS.md and RULES.md of ~/.omp/agent to
-        .claude/CLAUDE.md itself before it drops CLAUDE_CONFIG_DIR. A mirrored profile then holds a
-        copy of each and a profile with models.overlay.yml a link to it."""
+        installers/omp.sh, so the shim links ~/.omp/agent/RULES.md to .claude/CLAUDE.md itself before
+        it drops CLAUDE_CONFIG_DIR. A mirrored profile then holds a copy of it and a profile with
+        models.overlay.yml a link to it."""
         claude = str(self.root / "claude")
-        made = [self.agent() / name for name in ("AGENTS.md", "RULES.md")]
-        self.assertFalse(any(os.path.lexists(link) for link in made))
+        link = self.agent() / "RULES.md"
+        self.assertFalse(os.path.lexists(link))
         self.assertEqual(self.omp("--profile", "theorem", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
-        for link in made:
-            self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
-            copy = self.agent("theorem") / link.name
-            self.assertFalse(copy.is_symlink())
-            self.assertEqual(copy.read_bytes(), link.read_bytes())
+        self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
+        theorem_rules = self.agent("theorem") / "RULES.md"
+        self.assertFalse(theorem_rules.is_symlink())
+        self.assertEqual(theorem_rules.read_bytes(), link.read_bytes())
         self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         _ = links.shared_profile(self.scratch, "shared")
         self.assertEqual(self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
-        for link in made:
-            self.assertEqual((self.agent("shared") / link.name).readlink(), link)
+        self.assertEqual((self.agent("shared") / "RULES.md").readlink(), link)
 
     def test_a_launch_without_a_readable_claude_md_says_so_once(self) -> None:
         (self.scratch.dotfiles / ".claude").unlink()
@@ -327,18 +323,15 @@ class OmpScopes(BoundedTestCase):
                 self.assertEqual(result.stderr.count("without the global CLAUDE.md"), 1, result.stderr)
 
     def test_a_rules_file_someone_put_there_stays_and_a_stale_link_moves(self) -> None:
-        for name in ("AGENTS.md", "RULES.md"):
-            with self.subTest(name=name):
-                link = self.agent() / name
-                link.unlink(missing_ok=True)
-                _ = link.write_text("# Own rules\n", encoding="utf-8")
-                self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=str(self.root / "claude"))["CLAUDE"], "unset")
-                self.assertFalse(link.is_symlink())
-                self.assertEqual(link.read_text(encoding="utf-8"), "# Own rules\n")
-                link.unlink()
-                link.symlink_to(self.root / "old-checkout" / ".claude" / "CLAUDE.md")
-                _ = self.omp()
-                self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
+        link = self.agent() / "RULES.md"
+        _ = link.write_text("# Own rules\n", encoding="utf-8")
+        self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=str(self.root / "claude"))["CLAUDE"], "unset")
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(encoding="utf-8"), "# Own rules\n")
+        link.unlink()
+        link.symlink_to(self.root / "old-checkout" / ".claude" / "CLAUDE.md")
+        _ = self.omp()
+        self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
 
     def test_scope_selection_does_not_need_yq(self) -> None:
         links.write_stub(self.scratch.stubs, "yq", "exit 1")
