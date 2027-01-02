@@ -27,6 +27,7 @@ sys.path.insert(0, str(SHIMS.parent / "scripts" / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gce_metadata_stub import MetadataStub, id_token  # noqa: E402
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
+from bounded_launch import BoundedTestCase  # noqa: E402
 
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
@@ -313,6 +314,87 @@ class AzShimNonInteractiveSsh(unittest.TestCase):
         result = self.az({**self.agent, "SSH_CONNECTION": SSH_CONNECTION}, "account", "show")
         self.assertEqual(result.stdout, f"config={self.box} args=account show\n")
         self.assertNotIn(self.NOTICE, result.stderr)
+
+
+class AzShimInAProjectMiseDoesNotTrust(BoundedTestCase):
+    """On 2026-12-24 an agent's az on a Google VM stopped at the sign-in as the Azure service principal, with `mise
+    ERROR ... mise.toml are not trusted`: the az the shim took from PATH was mise's own shim, which reads the mise.toml
+    of the directory it runs in. This class holds the agent's sign-in; test_shims_in_an_untrusted_project.py holds a
+    person's call, the call with no pinned install and the mise the shim asks, for shims/az, shims/secrets and
+    shims/pulumi.
+
+    Technique: this machine's mise, a mise data dir whose shims/az links to it and whose pipx:azure-cli install is
+    FEDERATED_STUB, and a HOME whose ~/.config/mise/config.toml, mise's default global configuration, pins that install
+    with paranoid on. MISE_SYSTEM_CONFIG_DIR names an empty dir, so the machine's own system configuration plays no
+    part. The project's mise.toml sets AZURE_CONFIG_DIR, which the stub prints, so a shim that applied it would show it.
+    The case sees mise refuse that mise.toml before and after the shim runs, so a fixture mise trusts, or a shim that
+    trusts the file, fails the case. AZURE_AGENT_TENANT_ID is set for a shim that takes the tenant from it."""
+
+    AZ_PIN = "2.0.0"
+    logins = AzShim.logins
+    mise_shim: Path = Path()
+    project: Path = Path()
+    box: Path = Path()
+    login_log: Path = Path()
+    env: dict[str, str] = {}
+
+    def setUp(self) -> None:
+        super().setUp()
+        mise = shutil.which("mise") or str(SHIMS.parent / "bin" / "mise")
+        if not os.access(mise, os.X_OK):
+            self.skipTest(f"no mise on PATH or at {mise}")
+        self.home = self.root / "home"
+        config = self.home / ".config" / "mise" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(f'[settings]\nparanoid = true\n\n[tools]\n"pipx:azure-cli" = "{self.AZ_PIN}"\n',
+                          encoding="utf-8")
+        data = self.root / "mise-data"
+        self.mise_shim = data / "shims" / "az"
+        self.mise_shim.parent.mkdir(parents=True)
+        self.mise_shim.symlink_to(mise)
+        install = data / "installs" / "pipx-azure-cli"
+        write_stub(install / self.AZ_PIN / "bin", "az", FEDERATED_STUB)
+        system = self.root / "mise-system"
+        system.mkdir()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        (self.project / "mise.toml").write_text(f'[env]\nAZURE_CONFIG_DIR = "{self.project / "azure"}"\n',
+                                                encoding="utf-8")
+        stub = MetadataStub.start()
+        self.addCleanup(stub.stop)
+        self.box = self.home / ".azure-box-identity"
+        self.login_log = self.root / "login.log"
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": f"{SHIMS}{os.pathsep}{self.mise_shim.parent}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "MISE_DATA_DIR": str(data),
+            "MISE_SYSTEM_CONFIG_DIR": str(system),
+            "GCE_METADATA_HOST": stub.host,
+            "AGENT_AZURE_CLIENT_ID": CLIENT_ID,
+            "AZURE_AGENT_TENANT_ID": TENANT,
+            "LOGIN_LOG": str(self.login_log),
+            "SP_PROFILE": SP_PROFILE,
+        }
+        self.assert_mise_refuses_the_project()
+        self.addCleanup(self.assert_mise_refuses_the_project)
+
+    def assert_mise_refuses_the_project(self) -> None:
+        refused = self.launch([str(self.mise_shim), "account", "show"], cwd=self.project, env=self.env)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""), refused.stderr)
+        self.assertIn("not trusted", refused.stderr)
+
+    def az(self, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return self.launch([str(SHIMS / "az"), "account", "show"], cwd=cwd, env=env)
+
+    def test_an_agent_signs_in_and_runs_az_there(self) -> None:
+        agent = {**self.env, "OMP_SESSION_ID": SESSION}
+        for call in ("sign-in", "later"):
+            with self.subTest(call=call):
+                result = self.az(self.project, agent)
+                self.assertEqual((result.returncode, result.stdout), (0, f"config={self.box} args=account show\n"),
+                                 result.stderr)
+        self.assertEqual(len(self.logins()), 1)
+        self.assertEqual((self.box / "azureProfile.json").read_text(encoding="utf-8"), SP_PROFILE)
 
 
 def real_az_python() -> str | None:

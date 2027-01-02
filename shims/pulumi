@@ -90,15 +90,39 @@ is_mise_shim() {
     [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
 }
 
-if [ -z "$real" ] || { is_mise_shim "$real" && [ "$_mise_config" != "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ]; }; then
+if [ -z "$real" ] || is_mise_shim "$real"; then
     mise_paths
-    found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which pulumi 2>/dev/null)" \
-        || found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / pulumi 2>/dev/null)" || found=""
+    # A mise shim on PATH names the mise to ask: a link to mise is that mise, and with MISE_DATA_DIR unset, the data
+    # dir whose shims dir holds it is the data dir to ask.
+    ask_mise="$_mise_bin" ask_data="$_mise_data"
+    if [ -n "$real" ]; then
+        resolved="$(command -p readlink -f -- "$real")" || resolved=""
+        if [[ "$resolved" == */mise && -f "$resolved" && -x "$resolved" ]]; then ask_mise="$resolved"; fi
+        if [ -z "${MISE_DATA_DIR:-}" ]; then
+            for data in ${_mise_datas[@]+"${_mise_datas[@]}"}; do
+                if [ "${real%/*}" -ef "$data/shims" ]; then
+                    ask_data="$data"
+                    break
+                fi
+            done
+        fi
+    fi
+    # MISE_GLOBAL_CONFIG_FILE, even at mise's default path, stops mise reading the conf.d/*.toml and
+    # config.local.toml beside that file, so it is named only when the config is somewhere else.
+    # A trusted project's pin first, then the global one. Under CI or MISE_YES, mise 2026.8.12 trusts and records
+    # the caller's mise.toml to answer, paranoid or not, so the project lookup runs with both off.
+    # No comment inside the $( ): bash 3.2, macOS's /bin/bash, reads an apostrophe there as a quote.
+    found="$(
+        [ "$_mise_config" = "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ] || export MISE_GLOBAL_CONFIG_FILE="$_mise_config"
+        export MISE_DATA_DIR="$ask_data"
+        CI=false MISE_YES=0 "$ask_mise" which pulumi 2>/dev/null || "$ask_mise" which -C / pulumi 2>/dev/null
+    )" || found=""
+    real=""
     if [ -n "$found" ] && [ -x "$found" ] && [ "$(command -p readlink -f -- "$found")" != "$self" ]; then
         real="$found"
     fi
 fi
-[ -n "$real" ] || { echo "shims/pulumi: no real pulumi on PATH ($PATH), and $_mise_bin, given $_mise_config and the data dir $_mise_data, names none" >&2; exit 127; }
+[ -n "$real" ] || { echo "shims/pulumi: no real pulumi on PATH ($PATH), and $ask_mise, given $_mise_config and the data dir $ask_data, names none" >&2; exit 127; }
 
 export PULUMI_SKIP_UPDATE_CHECK=true
 
