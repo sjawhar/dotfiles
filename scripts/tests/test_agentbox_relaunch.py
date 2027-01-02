@@ -19,7 +19,7 @@ import pytest
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SID = "01daaaaa-0000-7000-8000-" + os.urandom(6).hex()
-PODS = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
+PODS = "01dbbbbb-0000-7000-8000-" + os.urandom(6).hex()
 FAKE = r'''
 import ctypes, json, os, signal, subprocess, sys, time, tty
 from pathlib import Path
@@ -277,7 +277,7 @@ class Harness:
             "HOME": str(self.home), "PI_CODING_AGENT_DIR": str(self.home / ".omp"),
             "XDG_RUNTIME_DIR": str(self.runtime), "TMPDIR": str(root),
             "TMUX_TMPDIR": str(root.parent), "PATH": "/usr/bin:/bin:/usr/local/bin",
-            "ATTENTION": str(DOTFILES / "scripts/tmux-attention"),
+            "ATTENTION": str(DOTFILES / "scripts/tmux-attention"), "OMP_RELAUNCH_LAST_SESSION": PODS,
         }
         self.tmux_bin = tmux
         self.socket = "p2" + hashlib.sha256(os.fsencode(root)).hexdigest()[:7]
@@ -409,10 +409,23 @@ def h(tmp_path: Path) -> Iterator[Harness]:
     tmux = shutil.which("tmux", path="/usr/bin:/bin:/usr/local/bin")
     assert tmux is not None
     harness = Harness(tmp_path, tmux)
+    # This child runs tmux kill-server on the private server. The finally writes it a line and closes its stdin, and
+    # it kills the server at once. When pytest is killed, this finally never runs and the kernel closes the pipe with
+    # no line: the child then waits 10 s first, the time Harness.tmux gives a command, so that a tmux command pytest
+    # started just before it died has time to start its server. The server stays a daemon: under pytest, its panes
+    # would sit below any omp that runs pytest, and the script skips an omp with an omp ancestor.
+    reaper = subprocess.Popen(["sh", "-c", 'read -r _ || sleep 10; exec "$0" -L "$1" -f /dev/null kill-server', tmux,
+                               harness.socket], env=harness.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         yield harness
     finally:
-        _ = harness.tmux("kill-server", check=False)
+        try:
+            _ = reaper.communicate(b"\n", timeout=10)
+        except subprocess.TimeoutExpired:
+            reaper.kill()
+            _ = reaper.wait()
+            raise
 
 
 def test_busy_request_relaunches_only_after_idle(h: Harness) -> None:

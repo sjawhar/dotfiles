@@ -28,7 +28,7 @@ from urllib.parse import unquote, urlsplit
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 FILE_ID = re.compile(r"_(" + ID.pattern + r")\.jsonl$")
 PROC = Path("/proc")
-PODS = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
+PODS = os.environ.get("OMP_RELAUNCH_LAST_SESSION") or "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
 LIMIT = 50_000_000
 SCRIPTS = Path(__file__).resolve().parent
 JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
@@ -1070,7 +1070,8 @@ def main() -> int:
         epilog=(
             "Set OMP_RELAUNCH_MAX_BYTES to override the 50,000,000-byte limit "
             "on the transcript and its subagents. Requests and the relaunch log live "
-            "in $XDG_RUNTIME_DIR/omp-relaunch. In --all, the PODS session goes last. "
+            "in $XDG_RUNTIME_DIR/omp-relaunch. In --all, the PODS session goes last; to name "
+            "another, set OMP_RELAUNCH_LAST_SESSION for this command and for the omp panes, where the attention hook runs. "
             "The final idle check and SIGHUP cannot be atomic. The launcher uses "
             "--restore to recover a newly interrupted turn; it cannot guarantee "
             "exactly-once execution of a tool interrupted by the signal."
