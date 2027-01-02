@@ -22,7 +22,7 @@ Report what you ran, what you saw, and every defect.
 - When the real path is hard to drive, build the test tooling, and any skill or driver the scenario needs. It is in scope.
 - Trigger code that runs only after merge before the merge, from a test or a dev stack. For behaviour that only the deployment shows, name in `## Verification` the post-deployment check, its expected result and the job that runs it, and read its result after the deploy (`post-merge`).
 - A step you must run by hand that the shipped product should run itself means the proof does not cover the product. Record that gap on the work's issue in Dispatch, the issue tracker the `dispatch` command writes to (`dispatch comment`), not as a GitHub issue nobody asked for, and name it in `## Verification` beside the scenario that needed the step.
-- A page or workflow: as each affected role, check each interaction the change affects and read what a user reads. Grep the e2e and spec suites for locators the change breaks, and update them.
+- A page or workflow: as each affected role, signed in as a test account of that role that you create, check each interaction the change affects and read what a user reads. Grep the e2e and spec suites for locators the change breaks, and update them.
 - Fix the findings in this change.
 
 ## Scenarios
