@@ -569,9 +569,31 @@ describe("the session file of a box", () => {
 			GH_CONFIG_DIR: path.join(home, "gh"),
 			OMP_AGENTBOX_SESSION_MS: String(intervalMs),
 		};
-		for (const key of ["OMP_SESSION_ID", "PI_COMMIT_TRAILERS", "AGENTBOX_RUNNER_PID", "XDG_CONFIG_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS"]) {
+		for (const key of [
+			"OMP_SESSION_ID",
+			"PI_COMMIT_TRAILERS",
+			"AGENTBOX_RUNNER_PID",
+			"XDG_CONFIG_HOME",
+			"CLOUDSDK_CONFIG",
+			"GOOGLE_APPLICATION_CREDENTIALS",
+			"AGENT_SECRETS_HELPER_SOCK",
+			"DOTFILES_AGENT_SECRETS_URL",
+			"DOTFILES_DIR",
+		]) {
 			delete env[key];
 		}
+		// A switch ends the left session's broker grants through agent-secrets/broker-url.sh. A stand-in that holds no
+		// broker identity keeps that off the caller's broker, and the fixture address keeps the script from refusing
+		// for want of the private overlay.
+		const bin = path.join(home, "bin");
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(
+			path.join(bin, "agent-secrets"),
+			`#!/bin/sh\nprintf '%s\\n' "$*" >> '${path.join(home, "agent-secrets.calls")}'\necho 'agent-secrets: no broker identity' >&2\nexit 1\n`,
+			{ mode: 0o755 },
+		);
+		env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+		env.AGENT_SECRETS_URL = "https://broker.example.invalid";
 		if (runner !== "none") env.AGENTBOX_RUNNER_PID = String(process.pid);
 		const driver = [process.execPath, path.join(import.meta.dir, "session-env-file-driver.ts"), JSON.stringify(script)];
 		const argv = runner === "grandparent" ? ["sh", "-c", '"$@"; exit $?', "sh", ...driver] : driver;
@@ -618,6 +640,8 @@ describe("the session file of a box", () => {
 		expect(snapshots[5]?.ino).not.toBe(snapshots[3]?.ino);
 		expect(seen).toContain(`agentbox-session.${pid}.tmp`);
 		expect(readdirSync(runtime)).toEqual(["agentbox-session"]);
+		// The switch's grant cleanup asked the stand-in, not the caller's broker.
+		expect(readFileSync(path.join(home, "agent-secrets.calls"), "utf8")).toContain("identity --source");
 	}, 30_000);
 
 	const everyTrigger = (agent: Agent, manager: string): Step[] =>
