@@ -63,7 +63,21 @@ test("a switch's notices show in a widget that the next switch replaces and the 
 		console.log(JSON.stringify({ notified, shown }));
 	`;
 	const env: Record<string, string | undefined> = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH ?? ""}`, XDG_RUNTIME_DIR: path.join(home, "run") };
-	for (const key of ["OMP_SESSION_ID", "JJ_CONFIG", "AGENT_SECRETS_HELPER_SOCK", "AGENTBOX_BOX", "AGENTBOX_RUNNER_PID", "DOTFILES_AGENT_SECRETS_POD_DIR"]) delete env[key];
+	for (const key of [
+		"OMP_SESSION_ID",
+		"PI_COMMIT_TRAILERS",
+		"JJ_CONFIG",
+		"GH_CONFIG_DIR",
+		"XDG_CONFIG_HOME",
+		"CLOUDSDK_CONFIG",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"AGENT_SECRETS_HELPER_SOCK",
+		"AGENTBOX_BOX",
+		"AGENTBOX_RUNNER_PID",
+		"DOTFILES_AGENT_SECRETS_POD_DIR",
+	]) {
+		delete env[key];
+	}
 	const child = Bun.spawn([process.execPath, "-e", driver], { env, stdout: "pipe", stderr: "pipe" });
 	const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
 	expect({ code, err }).toEqual({ code: 0, err: "" });
