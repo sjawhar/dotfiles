@@ -1,0 +1,86 @@
+# Runs the rule tests in omp/rules/ with the Oh My Pi release that mise.toml pins: each case runs
+# `omp ttsr test` on one rule. Its own workflow, because the suite takes minutes and reads none of
+# the files that start omp-extensions-test.
+name: omp-rules-test
+
+on:
+  # scripts/tests/test_workflow_paths.py checks both lists against the files the tests read.
+  push:
+    branches: [main]
+    paths:
+      - "omp/rules/**"
+      - "mise.toml"
+      - "bunfig.toml"
+      - "package.json"
+      - "omp/package.json"
+      - "tsconfig.json"
+      - "jsconfig.json"
+      - "omp/tsconfig.json"
+      - "omp/jsconfig.json"
+      - ".env"
+      - ".env.test"
+      - ".env.test.local"
+      - ".gitattributes"
+      - "omp/.gitattributes"
+      - ".github/workflows/omp-rules-test.yml"
+  pull_request:
+    paths:
+      # The rules, their tests, and the omp pin in mise.toml.
+      - "omp/rules/**"
+      - "mise.toml"
+      # bun test reads these when they exist: its configuration, the TypeScript configuration its
+      # resolver reads, and the .env files whose variables the tests see.
+      - "bunfig.toml"
+      - "package.json"
+      - "omp/package.json"
+      - "tsconfig.json"
+      - "jsconfig.json"
+      - "omp/tsconfig.json"
+      - "omp/jsconfig.json"
+      - ".env"
+      - ".env.test"
+      - ".env.test.local"
+      # The checkout applies these to every file the tests read (line endings, encoding).
+      - ".gitattributes"
+      - "omp/.gitattributes"
+      - ".github/workflows/omp-rules-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - name: The Oh My Pi release mise.toml pins
+        run: |
+          set -euo pipefail
+          # The pin is a version, one table, or one table per OS, each with an os list.
+          version="$(python3 -I - <<'PY'
+          import tomllib
+          pin = tomllib.load(open("mise.toml", "rb"))["tools"]["github:sjawhar/oh-my-pi"]
+          rows = [row if isinstance(row, dict) else {"version": row} for row in (pin if isinstance(pin, list) else [pin])]
+          print(next(row["version"] for row in rows if "linux" in row.get("os", ["linux"])))
+          PY
+          )"
+          asset="omp-v${version}-linux-x64.tar.gz"
+          url="https://github.com/sjawhar/oh-my-pi/releases/download/v${version}/${asset}"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$asset" "$url"
+          curl -fsSL --retry 3 -o "$asset.sha256" "$url.sha256"
+          sha256sum -c --quiet "$asset.sha256"
+          tar -xzf "$asset"
+          rm "$asset"
+          bin="$RUNNER_TEMP/omp-v${version}-linux-x64/bin/omp"
+          [[ "$("$bin" --version)" == "omp/$version" ]] || { echo "$bin is not omp $version" >&2; exit 1; }
+          echo "OMP_BIN=$bin" >> "$GITHUB_ENV"
+      # The ./ makes bun read a path: without it, bun runs each test file whose path contains the text.
+      - name: bun test
+        run: bun test ./omp/rules/

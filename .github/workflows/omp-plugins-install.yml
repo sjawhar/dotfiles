@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
   # Everything bun install reads: omp/plugins/ (package.json, bun.lock, omp-plugins.lock.json, and
   # .npmrc, bunfig.toml and patches when they exist); a package.json above it, which can make a
-  # workspace root, and that root's bun.lock; and the .gitattributes files the checkout applies.
-  # scripts/tests/test_workflow_paths.py checks both lists.
+  # workspace root, and that root's bun.lock; and the .gitattributes files the checkout applies to
+  # them. scripts/tests/test_workflow_paths.py checks both lists.
   push:
     branches: [main]
     paths:
@@ -16,7 +16,7 @@ on:
       - "omp/bun.lock"
       - "bun.lock"
       - ".gitattributes"
-      - "**/.gitattributes"
+      - "omp/.gitattributes"
       - ".github/workflows/omp-plugins-install.yml"
   pull_request:
     paths:
@@ -26,7 +26,7 @@ on:
       - "omp/bun.lock"
       - "bun.lock"
       - ".gitattributes"
-      - "**/.gitattributes"
+      - "omp/.gitattributes"
       - ".github/workflows/omp-plugins-install.yml"
 
 permissions:

@@ -21,11 +21,22 @@ on:
       - "bunfig.toml"
       - "package.json"
       - "omp/package.json"
+      - "tsconfig.json"
+      - "jsconfig.json"
+      - "omp/tsconfig.json"
+      - "omp/jsconfig.json"
       - ".env"
       - ".env.test"
       - ".env.test.local"
       - ".gitattributes"
-      - "**/.gitattributes"
+      - "agent-secrets/.gitattributes"
+      - "omp/.gitattributes"
+      - "omp/plugins/.gitattributes"
+      - "plugins/.gitattributes"
+      - "plugins/sjawhar/.gitattributes"
+      - "plugins/sjawhar/skills/.gitattributes"
+      - "plugins/sjawhar/skills/sdd/.gitattributes"
+      - "scripts/.gitattributes"
       - ".github/workflows/omp-extensions-test.yml"
   pull_request:
     paths:
@@ -41,17 +52,30 @@ on:
       # session-env.ts runs the broker client through these two.
       - "agent-secrets/broker-url.sh"
       - "agent-secrets/broker.env"
-      # bun test reads these when they exist: its configuration, and the .env files whose variables
-      # the tests see.
+      # bun test reads these when they exist: its configuration, the TypeScript configuration its
+      # resolver reads (jsconfig.json where a directory has no tsconfig.json), and the .env files
+      # whose variables the tests see.
       - "bunfig.toml"
       - "package.json"
       - "omp/package.json"
+      - "tsconfig.json"
+      - "jsconfig.json"
+      - "omp/tsconfig.json"
+      - "omp/jsconfig.json"
       - ".env"
       - ".env.test"
       - ".env.test.local"
-      # The checkout applies these to every file the tests read (line endings, encoding).
+      # The checkout applies these to every file the tests read (line endings, encoding): those of
+      # each directory above a file the tests read.
       - ".gitattributes"
-      - "**/.gitattributes"
+      - "agent-secrets/.gitattributes"
+      - "omp/.gitattributes"
+      - "omp/plugins/.gitattributes"
+      - "plugins/.gitattributes"
+      - "plugins/sjawhar/.gitattributes"
+      - "plugins/sjawhar/skills/.gitattributes"
+      - "plugins/sjawhar/skills/sdd/.gitattributes"
+      - "scripts/.gitattributes"
       - ".github/workflows/omp-extensions-test.yml"
 
 permissions:

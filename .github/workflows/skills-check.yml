@@ -4,10 +4,10 @@ on:
   # A push to main runs the check with no path filter.
   push:
     branches: [main]
-  # A pull request runs it when it changes a file the check or the skills' tests read (measured with
-  # strace). scripts/tests/test_workflow_paths.py, which scripts-tests runs on every pull request, fails
-  # when a file here is missing, or when this list misses a file outside the skills that a SKILL.md
-  # links or a symbolic link in the skills points at.
+  # A pull request runs it when it changes a file the check or the skills' tests read.
+  # scripts/tests/test_workflow_paths.py, which scripts-tests runs on every pull request, fails when
+  # this list misses a file the steps name, a file pytest collects or imports from the test directory,
+  # a file of a skill the check is given or a path its SKILL.md links.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -17,10 +17,12 @@ on:
       - "scripts/agent-session"
       - "scripts/cld"
       - "scripts/ste-lint"
-      # The steps: the uv pin in mise.toml, the pytest action and the skip-list guard it runs.
+      # The steps: the uv pin in mise.toml, the pytest action and the scripts it names (the skip-list
+      # guard; pytest-shard runs only for a sharded suite).
       - "mise.toml"
       - ".github/actions/pytest-guarded/**"
       - "scripts/pytest-expected-skips"
+      - "scripts/pytest-shard"
       - ".github/workflows/skills-check.yml"
       # The pytest and uv configuration files, which they read when they exist: in the checkout root,
       # plugins/ and plugins/sjawhar/.
@@ -41,12 +43,14 @@ on:
       - "plugins/.*"
       - "plugins/sjawhar/*"
       - "plugins/sjawhar/.*"
-      # The checkout applies these to every file the check reads (line endings, encoding). The two
-      # literal .github entries do not depend on whether ** matches a directory that starts with a dot.
+      # The checkout applies these to every file the check reads (line endings, encoding): those of
+      # each directory above a file outside the skills that the check reads.
       - ".gitattributes"
-      - "**/.gitattributes"
       - ".github/.gitattributes"
       - ".github/actions/.gitattributes"
+      - "docs/.gitattributes"
+      - "docs/plans/.gitattributes"
+      - "scripts/.gitattributes"
 
 permissions:
   contents: read
