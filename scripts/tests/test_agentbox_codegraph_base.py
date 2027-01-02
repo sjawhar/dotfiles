@@ -11,7 +11,8 @@ removes it. The box image keeps the launcher and CodeGraph's own CLI, so a box b
 The host's copy of the release and its store (installers/codegraph-base.sh, shims/codegraph) stay out of a box as
 well: agentbox/mounts binds neither them, nor a directory that holds them, nor a directory inside them, in any spelling
 of the path. scripts/agentbox binds `readlink -f "$HOME/<entry>"` for each entry, so the check joins each entry to a
-HOME the same way (a leading slash, `.` and `..` included). A symlink on a host that aliases another path to the copy
+HOME the same way (a leading slash, `.` and `..` included). An entry that leaves HOME counts as binding them, since it
+can name the same home by another path (`../<user>/.cache`). A symlink on a host that aliases another path to the copy
 or the store is out of this check's sight; no committed entry names one.
 
 Technique: the Dockerfile's RUN instructions that name /opt/codegraph are carried out as docker would, on a stand-in
@@ -43,10 +44,11 @@ HOME = "/home/user"
 
 
 def binds_into(bound: str, host_only: str) -> bool:
-    """True when a bind of the entry BOUND puts ~/HOST_ONLY, a directory that holds it, or a directory inside it in a
-    box. The bind's source is "$HOME/BOUND" as scripts/agentbox writes it, with its `.` and `..` resolved."""
+    """True when a bind of the entry BOUND may put ~/HOST_ONLY, a directory that holds it, or a directory inside it in a
+    box. The bind's source is "$HOME/BOUND" as scripts/agentbox writes it, with its `.` and `..` resolved; a source
+    that is HOME itself or outside it may hold the copy or the store by another name."""
     bind, path = posixpath.normpath(f"{HOME}/{bound}"), posixpath.normpath(f"{HOME}/{host_only}")
-    return bind in ("/", path) or path.startswith(bind + "/") or bind.startswith(path + "/")
+    return not bind.startswith(HOME + "/") or bind == path or path.startswith(bind + "/") or bind.startswith(path + "/")
 
 
 def instructions(dockerfile: Path) -> list[tuple[str, str]]:
@@ -102,9 +104,10 @@ class AgentBoxImageHasNoCodegraphBase(unittest.TestCase):
         passes over the binds beside them."""
         caught = (".local/share/./codegraph-base", ".cache/codegraph-shared/bases", ".local/share/codegraph-base/",
                   ".local/share", ".cache/", "./.cache", ".local/../.local/share", ".", "/.cache/codegraph-shared",
-                  "..", "../user/.cache", ".cache/../.cache/codegraph-shared", "//.local/share")
+                  "..", "../user/.cache", ".cache/../.cache/codegraph-shared", "//.local/share",
+                  "../sami/.cache/codegraph-shared", "../other-user/.cache", "../../home")
         passed = (".cache/omp", ".local/share/uv", ".local/bin", ".cache/codegraph-shared-other",
-                  ".local/share/codegraph", "/.cache/omp", "../other-user/.cache")
+                  ".local/share/codegraph", "/.cache/omp")
         for bound in caught:
             with self.subTest(bound=bound):
                 self.assertTrue(any(binds_into(bound, h) for h in HOST_ONLY), f"a bind of {bound} was not caught")

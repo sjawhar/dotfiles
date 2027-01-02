@@ -62,12 +62,31 @@ NODE = """#!/bin/sh
 [ -f "$1" ] || { echo "Error: Cannot find module '$1'" >&2; exit 1; }
 [ "$2" = --version ] && printf '%s\\n' "$FAKE_VERSION"
 """
-# The Legion launcher: `init` in a checkout of legion runs the pod step, which loads codegraph-base's lib/intercept.mjs
-# and, with no base in the buckets, says base-missing and exits 3. The stand-in refuses a check that could reach the
-# real buckets, the metadata server or a real store.
+# codegraph-base: it reads its config.json beside itself, or CODEGRAPH_BASE_CONFIG; classify says listed (0) for a
+# checkout whose origin is legion, unlisted (10) otherwise, and error (2) with no config.
+CODEGRAPH_BASE = """#!/bin/sh
+d="$(cd "$(dirname "$0")" && pwd -P)"
+[ -f "${CODEGRAPH_BASE_CONFIG:-$d/config.json}" ] || { echo '{"state":"error"}'; exit 2; }
+[ "$1" = classify ] || exit 2
+if [ "$(git -C "$2" remote get-url origin 2> /dev/null)" = https://github.com/cybermonklabs/legion.git ]; then
+    echo '{"state":"listed"}'; exit 0
+fi
+echo '{"state":"unlisted"}'; exit 10
+"""
+# The Legion launcher: `init` in a checkout of legion runs the pod step, which takes the build lock under HOME, notes
+# itself in CODEGRAPH_BUILD_CHILD_FILE, loads codegraph-base's lib/intercept.mjs and, with no base in the buckets, says
+# base-missing and exits 3. Without codegraph-base's config it runs stock init, a full build, which sends telemetry
+# unless DO_NOT_TRACK=1. The stand-in refuses a check that could reach the real buckets, the metadata server or a real
+# store.
 LAUNCHER = """#!/bin/sh
 d="$(cd "$(dirname "$0")/.." && pwd -P)"
 if [ "$1" = init ]; then
+    if [ ! -f "${CODEGRAPH_BASE_CONFIG:-$d/libexec/codegraph-base/config.json}" ]; then
+        [ "${DO_NOT_TRACK:-}" = 1 ] || : > "$HOME/telemetry-sent"
+        echo "Indexed 1 files"; exit 0
+    fi
+    mkdir -p "$HOME/.local/state/codegraph" && : > "$HOME/.local/state/codegraph/build.lock"
+    [ -z "${CODEGRAPH_BUILD_CHILD_FILE:-}" ] || echo "$$" >> "$CODEGRAPH_BUILD_CHILD_FILE"
     if [ "${CODEGRAPH_BASES_METADATA:-}" != off ] || [ -z "${CODEGRAPH_BASES_STORE:-}" ] \\
         || [ "${CODEGRAPH_BASES_BACKEND#file://}" = "${CODEGRAPH_BASES_BACKEND:-}" ]; then
         echo "stand-in launcher: this init could reach the buckets or a real store" >&2; exit 90
@@ -110,7 +129,7 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.data = self.home / ".local" / "share" / "codegraph-base"
 
     def image(self, digest: str, *, with_base: bool = True, with_cli: bool = True, with_intercept: bool = True,
-              version: str = "1.6.4", present: bool = False) -> None:
+              with_config: bool = True, version: str = "1.6.4", present: bool = False) -> None:
         """A stand-in legion-worker image: /opt/codegraph as worker.Dockerfile lays it out, and /opt/node."""
         opt = self.images / digest / "opt"
         cg = opt / "codegraph"
@@ -123,9 +142,10 @@ class CodegraphBaseInstaller(unittest.TestCase):
             (cg / "lib" / "dist").mkdir(parents=True)
         (cg / "node").symlink_to("/opt/node/bin/node")
         if with_base:
-            executable(cg / "libexec" / "codegraph-base" / "codegraph-base",
-                       '#!/bin/sh\n[ "$1" = classify ] && exit 10\nexit 2\n')
+            executable(cg / "libexec" / "codegraph-base" / "codegraph-base", CODEGRAPH_BASE)
             executable(cg / "libexec" / "codegraph-base" / "intercept", "#!/bin/sh\nexit 2\n")
+            if with_config:
+                _ = (cg / "libexec" / "codegraph-base" / "config.json").write_text("{}\n", encoding="utf-8")
             if with_intercept:
                 (cg / "libexec" / "codegraph-base" / "lib").mkdir(parents=True)
                 _ = (cg / "libexec" / "codegraph-base" / "lib" / "intercept.mjs").write_text("// pod step\n",
@@ -317,11 +337,51 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.assertNotIn("keep the codegraph on PATH", result.stdout)
         self.assertIn(DIGEST_B, result.stdout)
         self.assertEqual((self.calls(), os.readlink(self.data / "current")), ([], DIGEST_B))
-        shutil.rmtree(self.data / DIGEST_B)
-        gone = self.install("")
-        self.assertEqual(gone.returncode, 0, gone.stderr)
-        self.assertNotIn("which host sessions run", gone.stdout)
-        self.assertIn("keep the codegraph on PATH", gone.stdout)
+        for name, gone_copy in (("copy removed", lambda: shutil.rmtree(self.data / DIGEST_B)),
+                                ("launcher a directory", lambda: (self.data / DIGEST_B / "codegraph" / "bin" /
+                                                                  "codegraph").mkdir(parents=True))):
+            with self.subTest(name):
+                gone_copy()
+                gone = self.install("")
+                self.assertEqual(gone.returncode, 0, gone.stderr)
+                self.assertNotIn("which host sessions run", gone.stdout)
+                self.assertIn("keep the codegraph on PATH", gone.stdout)
+
+    def test_the_checks_ignore_the_callers_git_build_and_codegraph_settings(self) -> None:
+        """The checks run with an environment of their own: a caller's GIT_DIR gets no commit and no origin, the
+        build lock stays out of HOME, and a caller's CODEGRAPH_BUILD_CHILD_FILE gets nothing."""
+        self.image(DIGEST_A)
+        repository = self.root / "callers-repository"
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        _ = subprocess.run(["git", "-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "mine"], check=True)
+        head = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout
+        child = self.root / "build-child"
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", GIT_DIR=str(repository / ".git"),
+                              CODEGRAPH_BUILD_CHILD_FILE=str(child))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], capture_output=True, text=True,
+                               check=True).stdout
+        remotes = subprocess.run(["git", "-C", str(repository), "remote"], capture_output=True, text=True,
+                                 check=True).stdout
+        self.assertEqual((after, remotes), (head, ""), "the check committed to, or added an origin to, GIT_DIR")
+        self.assertFalse(child.exists(), "the check wrote the caller's CODEGRAPH_BUILD_CHILD_FILE")
+        self.assertFalse((self.home / ".local" / "state").exists(), "the check took the build lock under HOME")
+
+    def test_a_bundle_without_its_config_is_refused_whatever_codegraph_base_config_says_and_builds_nothing(
+            self) -> None:
+        """Without its config.json, the launcher would run stock init, a full build that sends telemetry. A caller's
+        CODEGRAPH_BASE_CONFIG does not stand in for the bundle's own, and the check builds nothing."""
+        self.image(DIGEST_A, with_config=False)
+        config = self.root / "config.json"
+        _ = config.write_text("{}\n", encoding="utf-8")
+        for env in ({}, {"CODEGRAPH_BASE_CONFIG": str(config)}):
+            with self.subTest(env=env):
+                result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", None, **env)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(self.data.exists() and "current" in [p.name for p in self.data.iterdir()])
+                self.assertFalse((self.home / "telemetry-sent").exists(), "the check ran a full build")
 
     def test_the_copy_goes_under_home_whatever_xdg_data_home_says(self) -> None:
         """shims/codegraph looks under HOME only, so a run from a pane with another XDG_DATA_HOME serves every
