@@ -51,6 +51,6 @@ Rule 1 binds your own calls too whenever your cwd is not the tree you edit: chec
 2. Treat an empty, malformed or all-empty result, a refusal, a quota failure, or a verdict that cites no file, line or command as an unexecuted task. Re-dispatch with what is known. A terse report that shows its work is a report.
 3. Before you repeat a claimed blocker, run the command that failed and read the record that showed it (an issue, a CI run, a log), and name both. If the command now succeeds, or the record shows the blocker is gone, drop the blocker and continue.
 4. For a follow-up, a fix or "also do X", message the same subagent (`write agent://<id>`): it keeps what it learned. Dispatch fresh, with a summary, only for a wedged lane.
-5. When you need nothing more from a lane, remove its checkouts with `agent-workspace rm <tree>` and its scratch copies with `rm -r`, unless one holds the only copy of something.
+5. Once a lane's work is pushed and checked, remove its checkouts (`agent-workspace rm`) and scratch copies before you report, unless one holds the only copy of something: nobody else will.
 
 Read `references/waiting.md` when a lane is silent, before you kill it or stop work to wait on an event, or when a report comes back truncated or answers an instruction you have since changed.
