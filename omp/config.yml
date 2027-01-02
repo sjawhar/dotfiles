@@ -239,9 +239,6 @@ pty:
   notify: "off"
 features:
   yieldToAsk: "off"
-contextFiles:
-  extra:
-    - SAMI-RULES.md
 skills:
   customDirectories:
     - ~/src/dojo/skills
