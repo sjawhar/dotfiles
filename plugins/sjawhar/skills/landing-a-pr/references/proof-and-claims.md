@@ -8,9 +8,9 @@ What a change must prove, and the fields each `## Verification` row records, are
 
 A static check, a preview, an unrelated green deployment or a unit suite that does not drive the affected path is groundwork, not this proof. A focused test or CI job that drives it, with a control, is proof.
 
-A blocked or skipped required scenario has one exception: a named blocker the person who owns the work explicitly waived. Cite that decision and its scope, report the scenario as unverified, and meet every other requirement. Do not ask them for a waiver to avoid work you can reach. An author, a reviewer or green CI cannot grant an exemption.
+A blocked or skipped required scenario that can run before the merge has one exception: a named blocker the person who owns the work explicitly waived. Cite that decision and its scope, report the scenario as unverified, and meet every other requirement. Do not ask them for a waiver to avoid work you can reach. An author, a reviewer or green CI cannot grant an exemption.
 
-Prove a change that deploys at the smallest place where its fault shows: a focused test or CI job that drives the affected path, else an isolated development stack or a recorded throwaway probe, never in production. For behaviour only the deployment shows, name the post-deployment check, its expected result and the job that runs it, as `opening-a-pr/references/proof.md` says. Infrastructure reaches production only from main after the merge; a branch may go to a development stack at any time.
+Prove a change that deploys at the smallest place where its fault shows: a focused test or CI job that drives the affected path, else an isolated development stack or a recorded throwaway probe, never in production. For behaviour only the deployment shows, name the post-deployment check, its expected result and the job that runs it, as `opening-a-pr/references/proof.md` says; that scenario needs no waiver and does not block readiness, and `post-merge` reads its result. Infrastructure reaches production only from main after the merge; a branch may go to a development stack at any time.
 
 ## Match the instrument to the claim
 

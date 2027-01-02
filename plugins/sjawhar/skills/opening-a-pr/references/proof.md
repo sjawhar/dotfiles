@@ -8,8 +8,9 @@ Dispatch a fresh `deep` agent with this text:
 You did not write this code. Run the shipped code path of each behaviour the change affects: the
 real command, handler or page, not a mock of the thing that changed. A focused test or CI run
 counts when it drives that path and shows the expected result. For each check, show a control:
-put the fault back and see the check fail. Use staging or production only when the fault needs
-a condition a lower level lacks: identity, data, deploy order, or a required service or runtime.
+put the fault back and see the check fail. Use staging only when the fault needs a condition a
+lower level lacks: identity, data, deploy order, or a required service or runtime. Never prove
+it in production.
 Report what you ran, what you saw, and every defect.
 ```
 
@@ -18,7 +19,7 @@ Report what you ran, what you saw, and every defect.
 - Follow the repository's workflow for the kind of change (application, infrastructure, task authoring, task queueing). One kind's checklist is not proof for another. Exercise every boundary the change crosses.
 - Every artifact has a consumer; prove it through that consumer. A skill or prompt: a fresh agent walks it. Config: apply it and observe the service. CI: trigger it. A doc: a person who did not read the diff follows it literally.
 - Use the user's own access path, not a privileged shortcut: a minted cookie is not the SSO login.
-- Test at the smallest place where the change's fault can show: a focused test or CI job that runs the shipped path, then a local or dev stack. Use staging or production only when the fault needs a condition a lower level lacks: identity, data, deploy order, or a required service or runtime.
+- Test at the smallest place where the change's fault can show: a focused test or CI job that runs the shipped path, then a local or dev stack. Use staging only when the fault needs a condition a lower level lacks: identity, data, deploy order, or a required service or runtime. Never prove it in production.
 - When the real path is hard to drive, build the test tooling, and any skill or driver the scenario needs. It is in scope.
 - Trigger code that runs only after merge before the merge, from a test or a dev stack. For behaviour that only the deployment shows, name in `## Verification` the post-deployment check, its expected result and the job that runs it, and read its result after the deploy (`post-merge`).
 - A step you must run by hand that the shipped product should run itself means the proof does not cover the product. Record that gap on the work's issue in Dispatch, the issue tracker the `dispatch` command writes to (`dispatch comment`), not as a GitHub issue nobody asked for, and name it in `## Verification` beside the scenario that needed the step.

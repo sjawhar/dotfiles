@@ -57,7 +57,7 @@ CI:
 ## 5. Report readiness
 
 1. Reread the live PR, checks, reviews, mergeability and deploy claims.
-2. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario has neither passed nor been waived by the person who owns the work. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
+2. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario that can run before the merge has neither passed nor been waived by the person who owns the work. A scenario only the deployment shows does not block once the PR names its post-deployment check, expected result and job. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
 3. Write the report as `references/readiness-report.md` says.
 4. Once ready, enable auto-merge (or merge a migration by hand). Then change the head only for a failed check or review.
 
