@@ -391,7 +391,7 @@ describe("the identity a session exports", () => {
 		expect(exported).toMatchObject({
 			id: ROOT,
 			trailers: `Omp-Session: ${ROOT}`,
-			jjConfig: `/u/config.toml:${overlayOf(ROOT)}`,
+			jjConfig: `/dev/null:/u/config.toml:${overlayOf(ROOT)}`,
 		});
 		expect(await Bun.file(overlayOf(ROOT)).text()).toContain(`commit_trailers = '"Omp-Session: ${ROOT}"'`);
 		expect(JSON.stringify(exported)).not.toContain(SUBAGENT_HEADER);
@@ -399,7 +399,7 @@ describe("the identity a session exports", () => {
 
 	test("a subagent transcript resumed from a clean pane is attributed to its session", async () => {
 		const exported = await start({ kind: "main", file: path.join(bucket, OWNER, "Probe.jsonl") });
-		expect(exported).toMatchObject({ id: ROOT, jjConfig: `/u/default.toml:${overlayOf(ROOT)}` });
+		expect(exported).toMatchObject({ id: ROOT, jjConfig: `/dev/null:/u/default.toml:${overlayOf(ROOT)}` });
 	});
 
 	test("a launcher chain of nothing but its overlay is replaced by the user chain, not kept", async () => {
@@ -407,12 +407,12 @@ describe("the identity a session exports", () => {
 			{ kind: "main", file: path.join(bucket, OWNER, "Probe.jsonl") },
 			{ id: LAUNCHER, jjConfig: overlayOf(LAUNCHER) },
 		);
-		expect(exported.jjConfig).toBe(`/u/default.toml:${overlayOf(ROOT)}`);
+		expect(exported.jjConfig).toBe(`/dev/null:/u/default.toml:${overlayOf(ROOT)}`);
 	});
 
 	test("a subagent running inside its parent's process keeps the parent's identity", async () => {
 		const exported = await start({ kind: "sub", file: path.join(bucket, OWNER, "Probe.jsonl") }, fromLauncher());
-		expect(exported).toMatchObject({ id: LAUNCHER, trailers: `Omp-Session: ${LAUNCHER}`, jjConfig: fromLauncher().jjConfig });
+		expect(exported).toMatchObject({ id: LAUNCHER, trailers: `Omp-Session: ${LAUNCHER}`, jjConfig: `/dev/null:${fromLauncher().jjConfig}` });
 	});
 
 	test.each([
@@ -429,14 +429,14 @@ describe("the identity a session exports", () => {
 		["names no session (TUI)", true, () => path.join(home, "notes", "handmade.jsonl")],
 	])("a session whose transcript %s drops the inherited identity and says so", async (_name, hasUI, file) => {
 		const exported = await start({ kind: "main", file: file(), hasUI }, fromLauncher());
-		expect(exported).toMatchObject({ id: "", trailers: "", jjConfig: "/u/config.toml" });
+		expect(exported).toMatchObject({ id: "", trailers: "", jjConfig: "/dev/null:/u/config.toml" });
 		expect(exported.said).toContain(file());
 		expect(exported.said).toContain("no Omp-Session trailer");
 	});
 
 	test("an unattributed session whose inherited chain is only the launcher's overlay keeps no overlay", async () => {
 		const exported = await start({ kind: "main", file: path.join(home, "notes", "handmade.jsonl") }, { id: LAUNCHER, jjConfig: overlayOf(LAUNCHER) });
-		expect(exported).toMatchObject({ id: "", trailers: "", jjConfig: "/u/default.toml" });
+		expect(exported).toMatchObject({ id: "", trailers: "", jjConfig: "/dev/null:/u/default.toml" });
 	});
 
 	test("a session that inherits no chain gets jj's user config files in .bashrc's order", async () => {
@@ -445,7 +445,20 @@ describe("the identity a session exports", () => {
 		const exported = await start({ kind: "main", file: path.join(home, "notes", "handmade.jsonl") }, undefined, {
 			FAKE_JJ_PATHS: `${shared}:${machine}`,
 		});
-		expect(exported).toMatchObject({ id: "", jjConfig: `${machine}:${shared}` });
+		expect(exported).toMatchObject({ id: "", jjConfig: `/dev/null:${machine}:${shared}` });
+	});
+
+	test("a session with no transcript, an inherited id and no inherited chain keeps jj's own order, the machine's file last", async () => {
+		const shared = path.join(home, ".jjconfig.toml");
+		const machine = path.join(home, ".config", "jj", "config.toml");
+		const exported = await start({ kind: "main" }, undefined, { OMP_SESSION_ID: LAUNCHER, FAKE_JJ_PATHS: `${shared}:${machine}` });
+		expect(exported).toMatchObject({ id: LAUNCHER, jjConfig: `/dev/null:${shared}:${machine}` });
+	});
+
+	test("with jj unable to name the user config and no inherited chain, a session reads jj's default files, conf.d included, in jj's order", async () => {
+		const own = path.join(home, ".config", "jj");
+		const exported = await start({ kind: "main" }, undefined, { OMP_SESSION_ID: LAUNCHER, FAKE_JJ_FAIL: "1" });
+		expect(exported.jjConfig).toBe(`/dev/null:${path.join(home, ".jjconfig.toml")}:${path.join(own, "config.toml")}:${path.join(own, "conf.d")}`);
 	});
 
 	test("with jj unable to name the user config, an unattributed session gets jj's default files in .bashrc's order, not the launcher's chain", async () => {
@@ -456,7 +469,7 @@ describe("the identity a session exports", () => {
 		);
 		expect(exported).toMatchObject({
 			id: "",
-			jjConfig: `${path.join(home, ".config", "jj", "config.toml")}:${path.join(home, ".jjconfig.toml")}`,
+			jjConfig: `/dev/null:${path.join(home, ".config", "jj", "config.toml")}:${path.join(home, ".config", "jj", "conf.d")}:${path.join(home, ".jjconfig.toml")}`,
 		});
 	});
 
@@ -466,7 +479,22 @@ describe("the identity a session exports", () => {
 			{ id: LAUNCHER, jjConfig: overlayOf(LAUNCHER) },
 			{ FAKE_JJ_FAIL: "1" },
 		);
-		expect(exported.jjConfig).toBe(`${path.join(home, ".config", "jj", "config.toml")}:${path.join(home, ".jjconfig.toml")}:${overlayOf(ROOT)}`);
+		expect(exported.jjConfig).toBe(`/dev/null:${path.join(home, ".config", "jj", "config.toml")}:${path.join(home, ".config", "jj", "conf.d")}:${path.join(home, ".jjconfig.toml")}:${overlayOf(ROOT)}`);
+	});
+
+	test("a jj given a temporary HOME cannot write the person's jj config through the session's chain", async () => {
+		if (process.getuid?.() === 0) throw new Error("as root, jj config set would replace /dev/null: run this test as a normal user");
+		const own = path.join(home, ".config", "jj", "config.toml");
+		mkdirSync(path.dirname(own), { recursive: true });
+		writeFileSync(own, '[user]\nname = "Owner"\n');
+		const exported = await start({ kind: "main", file: path.join(bucket, `${OWNER}.jsonl`) }, { id: LAUNCHER, jjConfig: own });
+		const sandbox = mkdtempSync(path.join(os.tmpdir(), "session-env-sandbox-"));
+		dirs.push(sandbox);
+		const env = { PATH: process.env.PATH ?? "", HOME: sandbox, JJ_CONFIG: exported.jjConfig ?? "" };
+		const jj = (...args: string[]) => Bun.spawnSync(["jj", ...args], { cwd: sandbox, env, stdout: "pipe", stderr: "pipe" });
+		expect(jj("config", "set", "--user", "user.name", "p").exitCode).not.toBe(0);
+		expect(readFileSync(own, "utf8")).toBe('[user]\nname = "Owner"\n');
+		expect(jj("config", "get", "user.name").stdout.toString().trim()).toBe("Owner");
 	});
 });
 

@@ -14,6 +14,7 @@ on:
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "omp/plugins/package.json"
       - ".github/workflows/omp-extensions-test.yml"
+      - ".github/actions/dev-box-tools/**"
   pull_request:
     paths:
       - "omp/extensions/**"
@@ -26,6 +27,7 @@ on:
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "omp/plugins/package.json"
       - ".github/workflows/omp-extensions-test.yml"
+      - ".github/actions/dev-box-tools/**"
 
 permissions:
   contents: read
@@ -35,6 +37,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-box-tools
+        with:
+          tools: github:sjawhar/jj
+          binaries: jj
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"

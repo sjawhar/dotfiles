@@ -347,6 +347,21 @@ class JjShimInARepository(BoundedTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.description(repository, False, "@-"), "clean\n")
 
+    def test_jj_config_edit_user_behind_dev_null_opens_no_editor_and_lists_the_files(self) -> None:
+        opened = self.root / "opened"
+        editor = self.root / "editor"
+        editor.write_text(f'#!/bin/sh\necho "$1" >> "{opened}"\n', encoding="utf-8")
+        editor.chmod(0o755)
+        conf_d = self.root / "conf.d"
+        chain = {"JJ_CONFIG": os.pathsep.join(("/dev/null", str(self.config), str(conf_d))), "EDITOR": str(editor)}
+        for edit in ("edit", "e"):
+            result = self.jj(self.root, "config", edit, "--user", agent=False, extra=chain)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"in order: {self.config}, {conf_d}", result.stderr)
+        self.assertFalse(opened.exists(), "an editor was opened")
+        result = self.jj(self.root, "config", "edit", "--user", "--help", agent=False, extra=chain)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

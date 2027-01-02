@@ -247,7 +247,8 @@ export async function userConfigChain(
 
 function defaultUserConfigChain(env: NodeJS.ProcessEnv = process.env): string {
 	const home = env.HOME || homedir();
-	return [path.join(home, ".jjconfig.toml"), path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "jj", "config.toml")].join(":");
+	const own = path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "jj");
+	return [path.join(home, ".jjconfig.toml"), path.join(own, "config.toml"), path.join(own, "conf.d")].join(":");
 }
 
 export function sharedConfigLast(chain: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -364,6 +365,11 @@ export default function (pi: ExtensionAPI) {
 	const onSession = async (event: unknown, ctx: SessionContext) => {
 		await reportBox(ctx, true);
 		await set(event, ctx);
+		// jj writes `config set --user` into the first existing file JJ_CONFIG names, whatever HOME is. With /dev/null
+		// first, that write fails and reads are unchanged: with no JJ_CONFIG yet, the chain is the files jj itself
+		// reads, in its own order. The jj shim stops `jj config edit --user`.
+		const chain = process.env.JJ_CONFIG ?? ((await userConfigChain()) || defaultUserConfigChain());
+		process.env.JJ_CONFIG = ["/dev/null", ...chain.split(":").filter(entry => entry && entry !== "/dev/null")].join(":");
 		current = ctx.sessionManager?.getSessionId?.();
 	};
 	const onSwitch = async (event: unknown, ctx: SessionContext) => {

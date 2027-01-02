@@ -60,8 +60,8 @@ The ownership and descendant checks in SKILL.md, section 3, apply to every rewri
 jj refuses to push a commit with no author or committer. If none is configured, get the user's authorization for the identity, then set it before the first commit:
 
 ```bash
-jj config set --user user.name "Your Name"   # or --repo
-jj config set --user user.email "you@example.com"
+jj config set --repo user.name "Your Name"   # this repository only
+jj config set --repo user.email "you@example.com"
 JJ_USER="Your Name" JJ_EMAIL="you@example.com" jj new -m "message"   # one command
 ```
 
@@ -81,4 +81,4 @@ JJ_USER="Your Name" JJ_EMAIL="you@example.com" jj new -m "message"   # one comma
 - `jj-agent-status`: where you are, other agents' work and the changes that need attention, in one view. Run it at session start and for triage. Without it: `jj status`, `jj log`, `jj workspace list`.
 - `jj agent-log [-r <revset>]`: one JSON object per commit. Without it: `jj log --no-graph`. Show the user `jj log` or `jj log -T builtin_log_compact`, not this JSON.
 - `jj tug` moves the closest bookmark below `@` up to `@`. Without it: `jj bookmark move <name> --to @`.
-- `JJ_CONFIG= jj ...` ignores this machine's config, for a test repository. `XDG_CONFIG_HOME` does not hide `~/.jjconfig.toml`.
+- `JJ_CONFIG= jj ...` ignores this machine's config, for a test repository. `XDG_CONFIG_HOME` does not hide `~/.jjconfig.toml`. In an omp session `jj config set --user` and `jj config edit --user` fail: `JJ_CONFIG` starts with `/dev/null`, so that a jj with another `HOME` cannot write your own config. Edit that file directly; the edit error names it.

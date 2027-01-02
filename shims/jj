@@ -820,6 +820,16 @@ if [[ ":${JJ_CONFIG:-}:" == *"/omp-attribution-"* ]]; then
             ;;
     esac
 fi
+if [[ "${_pargs[_pi]:-}" == config && "${JJ_CONFIG:-}:" == /dev/null:* ]]; then
+    command_index "$((_pi + 1))"
+    _jj_rest=" ${_pargs[*]:_pi+1} "
+    if [[ "${_pargs[_pi]:-}" =~ ^(edit|e)$ && "$_jj_rest" == *" --user "* && "$_jj_rest" != *" --help "* && "$_jj_rest" != *" -h "* ]]; then
+        _jj_files=${JJ_CONFIG#/dev/null:}
+        echo "jj shim: this session's JJ_CONFIG starts with /dev/null, so jj config edit --user would edit /dev/null and lose the edit. Nothing was opened. Edit the file you want directly; this session's jj reads, in order: ${_jj_files//:/, }" >&2
+        exit 1
+    fi
+    command_index
+fi
 
 if ((_jj_opens_editor)) && [[ -n "${_jj_reauthor_fd:-}" ]]; then
     exec {_jj_reauthor_fd}>&-
