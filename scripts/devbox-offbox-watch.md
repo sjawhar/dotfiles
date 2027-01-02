@@ -199,7 +199,8 @@ journalctl --user -u devbox-offbox-watch --since -1d -g fleet-alerts
 
 - **The box is down or stalled:** look at the machine first. The watch restarts no session while the
   box is down or its disks stall.
-- **A session was not restarted:** the text says why. First run
+- **A session was not restarted:** the text says why. When its box is starting again by itself, wait:
+  the session looks dead until it is back. Else first run
   `~/.dotfiles/scripts/omp-session-live <session-id>; echo $?` on the watched box: the watch also
   refuses when it cannot tell whether the session runs, and a resume then makes a second copy. Only
   the status 1 says that the session is dead. Then repair what the text names, or resume the session
@@ -214,16 +215,18 @@ as program `devbox-offbox-watch`. dispatch://INFRA-7300's approved R2 has alerts
 through Slack, and no alert route names a fan's role; `superfans/alert-areas.yaml` in
 theorem-labs/agent-infra gives the program its fan. The alert sink posts the first 200 characters of
 the message with a link to "When a notice comes", one line per key and UTC day. The key is
-`devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about sessions:
-the session's id for a notice about one (its restart, a refusal of it alone, its after message
+`devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about one process
+of the train or about sessions: the process, the session's id for a notice about one (its restart, a refusal of it alone, its after message
 sent), and for a notice about several (`refuse-untestable`, `refuse-stall`, `refuse-limit`,
 `refuse-box-restart`) their set, the one id or `<n>-sessions-<digest of the sorted ids>`, so an
 episode for other sessions the same day is a post of its own. `report-only` and `defer-budget`,
 which speak every pass, take the run's UTC stamp instead, `run-<YYYYmmddTHHMMSSZ>`, so every pass
 posts. An end goes out as `cleared` under the key of the notice that it ends, so the sink closes that
-post, and the next one is new: `box-up` ends `box-down`, `stall-over` ends `stall`, `train-gate-back`
-ends `train-gate-gone`, and `train-procs-back` ends `train-procs-gone`. A restart and its after
-message ask nobody for anything, so they go out as `record`: the sink counts them and posts nothing.
+post: `box-up` ends `box-down`, `stall-over` ends `stall`, `train-gate-back` ends `train-gate-gone`,
+and `train-proc-back/<process>` ends `train-proc-gone/<process>`. The same fault later that day opens
+the post again, with a reply. An end comes only for a notice that #fleet-alerts took, and only on a
+reading: a pass that could not read the fact changes nothing. A restart and its after message ask
+nobody for anything, so they go out as `record`: the sink counts them and posts nothing.
 
 The route is fleet-alert's own default, so the machine the watch runs on needs nothing installed
 for it beyond `gcloud`, `jq` and `timeout`; `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the
@@ -246,7 +249,8 @@ Envoy's hub runs on a node of its own, off sami-devbox, so an alert about a dead
 goes out; the installer prints which host the hub is and warns if it ever becomes sami-devbox. A
 post fleet-alert could not make, and a message Envoy refuses, is written to
 `~/.local/state/devbox-offbox-watch/undelivered/<time>-<kind>.txt` on sami-rocqperf, and the
-journal says so.
+journal says so. A notice that #fleet-alerts did not take counts as not said: while its cause holds,
+the next pass says it again.
 
 A role is read before it is told: `envoy role --json <role>`, Envoy's own role record, as the fan
 watch reads it. A holder whose `holder_state` is `live` hears the notice. A role that no live

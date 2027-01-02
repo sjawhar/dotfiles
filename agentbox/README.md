@@ -192,7 +192,9 @@ was on. On that machine, read the whole text and the log of the move:
 grep -h <session-id> ~/.cache/omp/agentbox/move-to/*.log | tail -n 20
 ```
 
-- **The session is DOWN:** the move did not leave exactly one running copy. The text says why. Run
+- **The session is DOWN:** the move did not leave exactly one running copy. The text says why. When it says that the
+  other machine may still start the session, end that start first: the file `starting/<session-id>` in its directory
+  `/mnt/nvme/<user>/cutover` holds the pid. Run
   `~/.dotfiles/scripts/omp-session-live <session-id>; echo $?` on both machines first. Only when both give the status
   1, which means dead, resume the session, and on one machine only. When two processes hold it, end the older one.
 - **The move did NOT start:** the session still runs where it was. Repair what the text names, then start the move again.

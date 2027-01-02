@@ -213,8 +213,8 @@ All of one run's news is one line of at most 200 characters:
   journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>: <timer> EXPECTED TIMER
   MISSING - <timer> (owner <who>) is in <list> but this user manager has no such timer`.
 
-The line's link opens "When a notice comes" above. The log has each item of the run,
-`condition: <item>`, and names its report, `report: <path>`.
+The line's link opens "When a notice comes" above. The log has each item of a run
+that posts, `condition: <item>`, and names the run's report, `report: <path>`.
 
 A run that only clears posts nothing: one post can hold several conditions, so the end of one of
 them is not the end of the post, and a clear posted alone in #fleet-alerts reads as a new alert
