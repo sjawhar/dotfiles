@@ -87,6 +87,7 @@ if [[ -n "${STUB_OTHER_LISTENER:-}" ]]; then line udp UNCONN "$STUB_GATEWAY" dns
 elif [[ -n "$loaded" ]]; then line udp UNCONN "$loaded" systemd-resolve 9; fi
 if [[ -n "${STUB_OTHER_TCP_LISTENER:-}" ]]; then line tcp LISTEN "$STUB_GATEWAY" dnsmasq 7
 elif [[ -n "$loaded" ]]; then line tcp LISTEN "$loaded" systemd-resolve 9; fi
+[[ -z "${STUB_IFACE_LISTENER:-}" ]] || line udp UNCONN "$STUB_GATEWAY%br-box" dnsmasq 7
 exit 0
 """
 NO_HOST = (
@@ -226,7 +227,7 @@ class AgentboxDns(unittest.TestCase):
         self.assertEqual(self.resolver_calls(self.systemctl_args), ["restart systemd-resolved"] * 2)
 
     def test_no_box_starts_when_another_program_listens_on_the_gateway(self) -> None:
-        for listener in ("STUB_OTHER_LISTENER", "STUB_OTHER_TCP_LISTENER"):
+        for listener in ("STUB_OTHER_LISTENER", "STUB_OTHER_TCP_LISTENER", "STUB_IFACE_LISTENER"):
             with self.subTest(listener=listener):
                 result = self.launch(**{listener: "1"})
                 self.assertNotEqual(result.returncode, 0)
