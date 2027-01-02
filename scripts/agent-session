@@ -146,8 +146,6 @@ export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 
 export OMP_CONTEXT=theorem
 
-export SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN
-
 session_env="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
 if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$session_env" ]]; then
     if [[ -n "$(find "$session_env" -perm /022 -print -quit 2> /dev/null)" ]]; then
@@ -157,6 +155,12 @@ if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$sessi
         source "$session_env"
     fi
 fi
+
+# Envoy's slack_post posts with the secrets broker's Slack bot token that this variable names. Outside Legion's own
+# pods no session names one (dispatch://INFRA-9191): a person approves each grant of Theorem Bot's token, and the
+# Legion app's token is for Legion alone. So this launcher passes on neither the caller's value nor one the file above
+# sets.
+unset SLACK_POST_SECRET_NAME
 fi
 
 if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; then
