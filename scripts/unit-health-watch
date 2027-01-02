@@ -364,8 +364,8 @@ def dead_sessions(
     a `no` means "do not bring me back", not "do not tell anyone I am gone", and a session that
     will not come back by itself is exactly the one whose promises are most likely to be
     inherited by nobody. His near-case that day: a build-trial session died about 11:28Z with
-    one of Sami's measured reruns due at 18:00. `auto_restart` decides only whether anything
-    would restart it, and the message says which it was.
+    one of Sami's measured reruns due at 18:00. Nothing restarts a session now,
+    and the message gives the value of `auto_restart`.
 
     One dict per gone session: its id, title, owner_note, its own role, the `lead=` its entry
     names, its transcript and its last write. The cheap test (the file's mtime) runs before the
@@ -415,14 +415,6 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     The owner_note is the promise that is about to be inherited by nobody. fleet-alert posts the
     first 200 characters, which say who is gone, and the log keeps the whole text.
     """
-    restart = (
-        "The registry says auto_restart=yes, so devbox-offbox-watch (on sami-rocqperf, every"
-        " 5 min) should bring it back; if it has not within about 10 minutes, its refusal says"
-        " why -- a flap window, the restart rate limit, or a box mid-relaunch"
-        if item["auto_restart"] == "yes"
-        else f"The registry says auto_restart={item['auto_restart']}, so nothing would have"
-        " brought it back in any case"
-    )
     who = item["title"]
     if item["role"]:
         who += f", role {item['role']}"
@@ -431,7 +423,8 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     return (
         f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']} ({who})."
         f" Last transcript write {iso(item['written'])}; no process holds it open."
-        f" {restart} (dispatch://INFRA-993). It stays down until a person resumes it:"
+        f" Nothing restarts sessions now, whatever the registry says (auto_restart={item['auto_restart']}),"
+        f" so it stays down until a person resumes it:"
         f" {registry}/{item['session']}.entry has the resume command. What it had promised:"
         f" {item['note'] or 'the entry records no owner_note.'}"
     )

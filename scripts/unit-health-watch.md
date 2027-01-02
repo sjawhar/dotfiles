@@ -338,8 +338,8 @@ A registered session is gone when both hold:
   01a1a292, 01a1a688 and 01a170e0). The mtime test runs first, so a box with 78 registered
   sessions makes a handful of `fuser` calls, not 78.
 
-`auto_restart` decides nothing here; it decides only whether anything would restart the
-session, and the message says which it was.
+`auto_restart` decides nothing here, and nothing restarts a session now. The message gives its
+value.
 
 Each newly gone id is **one notice naming its id, title, its own role and the `lead=` its entry
 names, its last transcript write and its `owner_note`** — the promise about to be inherited by

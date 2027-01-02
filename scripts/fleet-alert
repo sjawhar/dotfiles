@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-usage() { printf 'usage: fleet-alert --program NAME --key KEY --url URL --message-file PATH|- [--level notification|record] [--state firing|cleared]\n' >&2; exit 2; }
-program='' key='' url='' message_file='' level=notification state=firing
+usage() { printf 'usage: fleet-alert --program NAME --key KEY --url URL --message-file PATH|-\n' >&2; exit 2; }
+program='' key='' url='' message_file=''
 while (($#)); do
   (($# >= 2)) || usage
   case $1 in
@@ -10,14 +10,11 @@ while (($#)); do
     --key) key=$2 ;;
     --url) url=$2 ;;
     --message-file) message_file=$2 ;;
-    --level) level=$2 ;;
-    --state) state=$2 ;;
     *) usage ;;
   esac
   shift 2
 done
 [[ -n $program && -n $key && -n $url && -n $message_file ]] || usage
-[[ $level == @(notification|record) && $state == @(firing|cleared) ]] || usage
 
 refusals=${FLEET_ALERT_REFUSALS:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/fleet-alert/refusals.log}
 not_posted() {
@@ -55,8 +52,8 @@ subject=$(printf '%s' "$message" | jq -rRs 'gsub("[\\s\u00a0\u2000-\u200b\u2028\
   ltrimstr(" ") | rtrimstr(" ") | if length > 200 then (.[0:199] | sub(" [^ ]*$"; "")) + "…" else . end') ||
   not_posted "jq could not read the message"
 [[ -n $subject ]] || not_posted "the message is empty"
-payload=$(jq -cn --arg program "$program" --arg key "$key" --arg state "$state" --arg level "$level" \
-  --arg subject "$subject" --arg url "$url" '{origin: "agent-infra", $program, $key, $state, $level, $subject, $url}') ||
+payload=$(jq -cn --arg program "$program" --arg key "$key" --arg subject "$subject" --arg url "$url" \
+  '{origin: "agent-infra", $program, $key, state: "firing", level: "notification", $subject, $url}') ||
   not_posted "jq could not build the notification"
 
 # /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.
