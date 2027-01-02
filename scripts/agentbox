@@ -92,6 +92,9 @@ declare -A CLONE_SPARSE=([agent-c]='/* !/tasks/ /tasks/*/basic_info.json')
 APP_GIT=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path "GIT_CONFIG_VALUE_0=$DOTFILES_DIR/gh-app-routes.gitconfig" git)
 RUNTIME=sysbox-runc
 NETWORK=agentbox
+BOX_DNS_ARGS=(--dns 100.100.100.100 --dns 1.1.1.1)
+BOX_DNS_DROP_IN="${AGENTBOX_DNS_DROP_IN:-/etc/systemd/resolved.conf.d/agentbox-dns.conf}"
+HOST_RESOLV_CONF="${AGENTBOX_RESOLV_CONF:-/etc/resolv.conf}"
 box_mem_total_kb="$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
 box_default_g=$(( ${box_mem_total_kb:-0} / 20 >> 20 ))
 (( box_default_g >= 24 )) || box_default_g=24
@@ -1217,6 +1220,51 @@ ensure_network() {
     NETWORK_GATEWAY="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$NETWORK")"
     NETWORK_SUBNET="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NETWORK")"
     [[ -n "$NETWORK_GATEWAY" && -n "$NETWORK_SUBNET" ]] || die "network $NETWORK has no IPv4 gateway/subnet"
+    ensure_box_dns
+}
+
+ensure_box_dns() {
+    "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null || return 0
+    [[ "$(awk '$1 == "nameserver" { print $2 }' "$HOST_RESOLV_CONF" 2>/dev/null)" == 127.0.0.53 ]] || return 0
+    local lock restarted="" want="[Resolve]
+DNSStubListenerExtra=$NETWORK_GATEWAY"
+    mkdir -p "$RUN_BASE"
+    exec {lock}>>"$RUN_BASE/box-dns.lock" || die "cannot open $RUN_BASE/box-dns.lock; no box was started"
+    flock -w 120 "$lock" || die "another launch held $RUN_BASE/box-dns.lock for 120 s; no box was started"
+    if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]] || ! resolved_answers_on_gateway; then
+        if [[ "$(cat "$BOX_DNS_DROP_IN" 2>/dev/null)" != "$want" ]]; then
+            # shellcheck disable=SC2016
+            printf '%s\n' "$want" \
+                | sudo -n sh -c 'umask 022 && mkdir -p "${1%/*}" && t="$(mktemp "$1.XXXXXX")" && cat >"$t" && chmod 0644 "$t" && mv -f "$t" "$1"' sh "$BOX_DNS_DROP_IN" \
+                || die "could not write $BOX_DNS_DROP_IN with 'sudo -n', so systemd-resolved cannot answer boxes on $NETWORK_GATEWAY; no box was started"
+        fi
+        sudo -n systemctl restart systemd-resolved \
+            || die "systemd-resolved did not restart to load $BOX_DNS_DROP_IN (journalctl -u systemd-resolved); no box was started"
+        restarted=1
+    fi
+    exec {lock}>&-
+    wait_for resolved_answers_on_gateway \
+        || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53 alone, which $BOX_DNS_DROP_IN asks of it: it must listen there on UDP and TCP, and no other program on port 53 but on loopback (sudo ss -Hlnutp 'sport = :53'; journalctl -u systemd-resolved); no box was started"
+    [[ -z "$restarted" ]] || echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
+    BOX_DNS_ARGS=(--dns "$NETWORK_GATEWAY")
+}
+
+resolved_answers_on_gateway() {
+    local sockets
+    sockets="$(sudo -n ss -Hlnutp 'sport = :53' 2>/dev/null)" || return 1
+    awk -v g="$NETWORK_GATEWAY" '
+        function resolved_alone(line,   n) {
+            while (match(line, /\("[^"]*",/)) {
+                if (substr(line, RSTART, RLENGTH) != "(\"systemd-resolve\",") return 0
+                n++
+                line = substr(line, RSTART + RLENGTH)
+            }
+            return n > 0
+        }
+        resolved_alone($0) { if ($5 == g ":53") held[$1] = 1; next }
+        $5 !~ /^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\])(%lo)?:53$/ { other = 1 }
+        END { exit !(held["udp"] && held["tcp"] && !other) }
+    ' <<<"$sockets"
 }
 
 start_unit() {
@@ -2826,7 +2874,7 @@ cmd_new() {
     local labels=()
     $NO_HOST_WRITES && labels=(--label agentbox.no-host-writes=1)
     box_run "$box" "$use_broker" "$1" docker run --init --runtime "$RUNTIME" --name "$box" --hostname "$box" --log-driver none \
-        --network "$NETWORK" --dns 100.100.100.100 --dns 1.1.1.1 \
+        --network "$NETWORK" "${BOX_DNS_ARGS[@]}" \
         "${RESOURCE_ARGS[@]}" ${labels[@]+"${labels[@]}"} \
         -w "$workdir" "${tty[@]}" ${add_hosts[@]+"${add_hosts[@]}"} \
         "${mounts[@]}" "${env[@]}" "${user_env[@]}" "$tag" "${cmd[@]}"
@@ -9130,7 +9178,7 @@ cmd_doctor() {
     env_out="$(session_env "$box")" || die "doctor: the box's environment could not be built (above)"
     mapfile -t env <<<"$env_out"
     set_resource_args
-    if docker run -d --init --runtime "$RUNTIME" --name "$box" --network "$NETWORK" --dns 100.100.100.100 --dns 1.1.1.1 \
+    if docker run -d --init --runtime "$RUNTIME" --name "$box" --network "$NETWORK" "${BOX_DNS_ARGS[@]}" \
         "${RESOURCE_ARGS[@]}" \
         -w "$ws" "${mounts[@]}" "${env[@]}" "$tag" sleep 1800 >/dev/null; then
         until docker exec "$box" pgrep -x sleep >/dev/null 2>&1 || (( --tries == 0 )); do sleep 1; done
