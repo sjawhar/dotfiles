@@ -22,11 +22,6 @@ if [[ -L "$proxy_unit" || ! -f "$proxy_unit" ]]; then
     echo "  Run that install.sh, then this installer again." >&2
     exit 1
 fi
-if ! grep -q -e ' --psc ' "$proxy_unit"; then
-    echo "omp-session-dsn: $proxy_unit has no --psc, so it is the old unit, which needs the subnet routes that INFRA-7414 turns off." >&2
-    echo "  Run agent-infra omp-session-sql/install.sh from main, which writes --psc on a Google VM, then this installer again." >&2
-    exit 1
-fi
 
 mkdir -p "$HOME/.config/systemd/user"
 for unit in omp-session-dsn.service omp-session-dsn.timer; do
