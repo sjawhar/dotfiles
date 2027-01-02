@@ -131,7 +131,7 @@ in_box() {
     timeout 5 bash -c "exec 3<>/dev/tcp/envoy-hub.$TAILNET/4222" 2>/dev/null && ok "Envoy NATS envoy-hub.$TAILNET:4222 reachable" || fail "Envoy NATS envoy-hub.$TAILNET:4222 unreachable"
 
     got="$(DISPATCH_HOST="${DISPATCH_HOST:-omp}" DISPATCH_SESSION_ID="${DISPATCH_SESSION_ID:-$(cat /proc/sys/kernel/random/uuid)}" \
-        "$DOTFILES_DIR/omp/plugins/node_modules/@sjawhar/pi-envoy/bin/dispatch" read --issue INFRA-993 2>&1 | head -1)"
+        "$DOTFILES_DIR/omp/plugins/node_modules/@sjawhar/pi-dispatch/bin/dispatch" read --issue INFRA-993 2>&1 | head -1)"
     [[ "$got" == "Title: sami-devbox"* ]] && ok "Dispatch: dispatch read --issue INFRA-993 -> ${got:0:60}" || fail "Dispatch: dispatch read --issue INFRA-993 -> $got"
     dispatch_cli_check "in the box"
 

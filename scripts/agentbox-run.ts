@@ -351,7 +351,7 @@ export function dispatchEnv(argv: string[], env: Record<string, string | undefin
 		}
 		if (!out.DISPATCH_SESSION_ID && continueTarget) out.DISPATCH_SESSION_ID = continueTarget;
 	}
-	const bin = `${dotfiles}/omp/plugins/node_modules/@sjawhar/pi-envoy/bin`;
+	const bin = `${dotfiles}/omp/plugins/node_modules/@sjawhar/pi-dispatch/bin`;
 	const path = env.PATH ?? "";
 	if (fs.existsSync(`${bin}/dispatch`) && !path.split(":").includes(bin)) out.PATH = path ? `${bin}:${path}` : bin;
 	return out;
