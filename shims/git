@@ -531,6 +531,34 @@ if [[ "${args[i]:-}" == fetch ]]; then
     exec "$_real" "${args[@]:0:end}" --no-prune "${args[@]:end}"
 fi
 
+# A clone's stash is one list in its common directory, shared by every worktree of the clone, so in a clone with
+# linked worktrees one session's `git stash pop` or `drop` takes or deletes another session's entry. There an agent's
+# `git stash` is refused, except `list`, `show`, the help, and `create`, which writes a commit object and no entry.
+# Each linked worktree has a directory under <common>/worktrees; the check reads that directory's entries, never the
+# registrations themselves (`git worktree list` reads every one, thousands in a shared clone), and refuses when the
+# directory is there but cannot be read. The `.` after rev-parse keeps a path's own trailing newlines.
+if [[ "${args[i]:-}" == stash ]]; then
+    case "${args[i + 1]:-}" in
+        list | show | create | -h | --help) exec "$_real" "$@" ;;
+    esac
+    stash_common="$("$_real" "${args[@]:0:i}" rev-parse --path-format=absolute --git-common-dir 2> /dev/null && echo .)" ||
+        exec "$_real" "$@"
+    stash_common="${stash_common%$'\n.'}"
+    [[ -e "$stash_common/worktrees" ]] || exec "$_real" "$@"
+    if stash_linked="$(find -L "$stash_common/worktrees" -mindepth 1 -maxdepth 1 -type d -print -quit 2> /dev/null)"; then
+        [[ -n "$stash_linked" ]] || exec "$_real" "$@"
+    fi
+    cat >&2 << EOF
+git shim: \`git stash\` is refused in an agent session in a clone with linked worktrees.
+The stash lives in $stash_common and is one list shared by every worktree of this clone,
+so another session's \`git stash pop\` or \`drop\` takes or deletes your entry.
+Commit your changes to your own branch instead. A patch keeps tracked changes only: from the
+worktree's top directory, \`p=\$(mktemp) && git diff --binary HEAD > "\$p"\`, and later \`git apply "\$p"\`.
+\`git stash list\`, \`git stash show\` and \`git stash create\` still run.
+EOF
+    exit 1
+fi
+
 [[ "${args[i]:-}" == worktree || "${args[i]:-}" == push ]] || exec "$_real" "$@"
 
 person_branch_gate() {

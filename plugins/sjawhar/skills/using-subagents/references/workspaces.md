@@ -24,7 +24,7 @@ Put three questions in every lane's output contract: any write outside its own w
 
 ## `isolated: true`
 
-An isolated task's patch is applied to the head your checkout sits on. Commit or stash your own changes first, so your working copy (jj: `@`) is empty, and read `git status --short | wc -l` before the next command. In a jj checkout, commit (`jj describe`, then `jj new`): there `git stash` destroys `@`'s work. Read the result's `Applied patches:` line.
+An isolated task's patch is applied to the head your checkout sits on. Commit your own changes first, so your working copy (jj: `@`) is empty, and read `git status --short | wc -l` before the next command. In a jj checkout, commit with `jj describe`, then `jj new`. Do not `git stash` them: every worktree of a clone shares one stash list, where another session's pop or drop takes your entry (the git shim refuses an agent's stash in a clone with linked worktrees), and in a jj checkout `git stash` destroys `@`'s work. Read the result's `Applied patches:` line.
 
 ## Sizing a lane's copy of the tree
 
