@@ -73,6 +73,7 @@ TOOL = r"""#!/bin/bash
   printf 'token_file_mode %s\n' "$(stat -c %a "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'token %s\n' "$(cat "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'config %s\n' "${CLOUDSDK_CONFIG:-}"
+  printf 'rsync_lists %s\n' "$(cd "${CLOUDSDK_STORAGE_RSYNC_FILES_DIRECTORY:-/nonexistent}" 2>/dev/null && pwd)"
   printf 'prompts %s\n' "${CLOUDSDK_CORE_DISABLE_PROMPTS:-}"
   printf 'impersonate %s\n' "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
   printf 'env_metadata %s\n' "${METADATA_READ:-}"
@@ -98,6 +99,11 @@ TOOL = r"""#!/bin/bash
   printf 'aws_shared_credentials_size %s\n' "$(stat -c %s "${AWS_SHARED_CREDENTIALS_FILE:-/nonexistent}" 2>/dev/null)"
   printf 'aws_credentials_set %s\n' "$(for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE; do [[ ! -v $v ]] || printf '%s ' "$v"; done)"
 } >> "$LOG/tool.log"
+"""
+
+MKTEMP = r"""#!/bin/bash
+set -o pipefail
+PATH=/usr/bin:/bin mktemp "$@" | tee -a "$LOG/mktemp.made"
 """
 
 CURL = r"""#!/bin/bash
@@ -254,7 +260,7 @@ class Fixture:
         self.tmpdir = root / "tmp"
         for d in (self.bin, self.log, self.tmpdir):
             d.mkdir()
-        for name, body in (("agent-secrets", AGENT_SECRETS), ("gcloud", TOOL), ("bq", TOOL), ("gsutil", TOOL), ("aws", TOOL), ("curl", CURL)):
+        for name, body in (("agent-secrets", AGENT_SECRETS), ("gcloud", TOOL), ("bq", TOOL), ("gsutil", TOOL), ("aws", TOOL), ("curl", CURL), ("mktemp", MKTEMP)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -305,7 +311,10 @@ class Fixture:
         return dict(line.split(" ", 1) if " " in line else (line, "") for line in path.read_text().splitlines())
 
     def leftovers(self) -> list[str]:
-        return [p.name for p in self.tmpdir.iterdir() if p.name.startswith("gcloud-reader.")]
+        """The directories gcloud-reader made and left. A run that made none proves nothing, so it fails."""
+        made = (self.log / "mktemp.made").read_text().splitlines()
+        assert made, "gcloud-reader made no directory"
+        return [d for d in made if Path(d).exists()]
 
 
 class GcloudReaderTest(unittest.TestCase):
@@ -421,9 +430,14 @@ class GcloudReaderTest(unittest.TestCase):
             log = f.tool_log()
             self.assertEqual(log["token"], TOKEN, "the released token is written as it is, with no newline")
             self.assertEqual(log["token_file_mode"], "600")
-            self.assertEqual(Path(log["bigqueryrc"]).parent, Path(log["token_file"]).parent, "the bigqueryrc is not in the removed directory")
+            directory = Path(log["token_file"]).parent
+            in_memory = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
+            self.assertEqual(directory.parent, Path("/dev/shm") if in_memory else f.tmpdir)
+            self.assertEqual(Path(log["bigqueryrc"]).parent, directory, "the bigqueryrc is not in the removed directory")
             self.assertEqual(log["bigqueryrc_mode"], "600")
-            self.assertTrue(log["config"].startswith(str(f.tmpdir) + "/gcloud-reader."), log["config"])
+            self.assertEqual(Path(log["config"]).parent, directory)
+            self.assertEqual(Path(log["rsync_lists"]).parent, f.tmpdir.resolve(), "rsync's lists can fill /dev/shm")
+            self.assertEqual(f.leftovers(), [])
             self.assertEqual(log["prompts"], "1")
             self.assertEqual(log["impersonate"], "")
             self.assertEqual(log["env_metadata"], "", "the command still holds METADATA_READ")
