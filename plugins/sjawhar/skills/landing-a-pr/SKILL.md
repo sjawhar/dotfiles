@@ -2,7 +2,8 @@
 name: landing-a-pr
 description: >-
   Use when any PR is open, from `gh pr create` on: after any push to it, before you watch CI
-  (`gh pr checks`, `gh run watch`, sleep loops), on a check result, a bot or human review, a merge
+  (`gh pr checks`, `gh run watch`, sleep loops), on a check result or a Dispatch CI-result
+  message, a bot or human review, a merge
   conflict or silence with nothing running, and when its owner approves it or says to merge or
   consolidate PRs.
 ---
