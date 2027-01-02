@@ -180,13 +180,7 @@ compaction:
     anthropic/claude-opus-4-6*: f167000
     anthropic/claude-sonnet-4-6*: f167000
     openai/*: f244800
-    openai/gpt-6.2-sol*: f450000
-    openai/gpt-6.1-sol*: f450000
-    openai/gpt-6.1-terra*: f450000
     openai-codex/*: f244800
-    openai-codex/gpt-6.2-sol*: f450000
-    openai-codex/gpt-6.1-sol*: f450000
-    openai-codex/gpt-6.1-terra*: f450000
   idleEnabled: true
   idleThresholdTokens: 200000
   idleTimeoutSeconds: 3600
