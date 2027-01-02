@@ -121,7 +121,7 @@ platforms.linux-x64   = { asset_pattern = "forward-x86_64-unknown-linux-musl.tar
 platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.tar.gz" }
 
 [tools.secrets]
-version = "3.9.1"
+version = "3.9.3"
 platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz" }
 
 [tools.agent-secrets]
