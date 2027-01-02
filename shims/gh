@@ -47,51 +47,910 @@ gh_shim_refuse() {
 # GitHub does not know. Keep both the same as there.
 _gh_placeholder_user=no-user-login-in-agent-sessions
 _gh_placeholder_token=agent-session-placeholder-not-a-token.gh-must-run-through-dotfiles-shims-gh
-gh_shim_origin_slug() {
-    local remote
-    remote="$(git remote get-url origin 2> /dev/null || true)"
-    _slug=""
-    case "$remote" in
-        *github.com[:/]*) _slug="${remote#*github.com[:/]}"; _slug="${_slug%/}"; _slug="${_slug%.git}" ;;
-    esac
-    [[ "$_slug" =~ ^[^/]+/[^/]+$ ]] || _slug=""
-}
-gh_shim_target_owner() {
-    local a prev="" repo="" path=""
-    for a in "$@"; do
-        case "$prev" in -R | --repo) repo="$a" ;; esac
-        case "$a" in
-            --repo=*) repo="${a#--repo=}" ;;
-            -R?*) repo="${a#-R}" ;;
-        esac
-        [[ "${1:-}" == api && -z "$path" && "$a" =~ ^/?repos/([^/?]+)/ ]] && path="${BASH_REMATCH[1]}"
-        prev="$a"
+# The endpoint and host of a gh api call. The endpoint is found as knives gh finds it: the first word after api that is
+# neither a flag nor a flag's value (a lone - counts as a word), or the word after --. -F -f -H -X -q -t -p, their long
+# forms, --input, --cache and --hostname take the next word as their value when no value is attached (--jq=.x and -q.x
+# attach one); a cluster of short flags takes it when its first value letter is its last (-it takes it, -ti takes "i").
+# Returns 1 where there is no endpoint. Sets _api_endpoint, and _api_hostname to the last --hostname value, the one
+# pflag keeps.
+gh_shim_api_args() {
+    local word letters head i found=1
+    _api_endpoint="" _api_hostname=""
+    [[ "${1:-}" == api ]] || return 1
+    shift
+    while (($#)); do
+        word="$1"
+        shift
+        if [[ "$word" == -- ]]; then
+            ((found == 0 || $# == 0)) || { _api_endpoint="$1" && found=0; }
+            break
+        elif [[ "$word" == - || "$word" != -* ]]; then
+            ((found == 0)) || { _api_endpoint="$word" && found=0; }
+        elif [[ "$word" == --* ]]; then
+            case "$word" in
+                --hostname=*) _api_hostname="${word#--hostname=}" ;;
+                --field | --raw-field | --header | --method | --jq | --template | --preview | --input | --cache | --hostname)
+                    (($#)) || break
+                    [[ "$word" != --hostname ]] || _api_hostname="$1"
+                    shift
+                    ;;
+            esac
+        else
+            # What follows the cluster's first value letter or = is that letter's value; the cluster takes the next
+            # word only when nothing follows a value letter.
+            letters="${word#-}"
+            head="${letters%%[=FfHXqtp]*}"
+            if [[ "${letters:${#head}}" == [FfHXqtp] ]]; then
+                (($#)) || break
+                shift
+            fi
+        fi
     done
-    [[ -n "$repo" ]] || repo="${GH_REPO:-}"
-    repo="${repo#https://}"
-    repo="${repo#github.com/}"
-    _owner="${repo%%/*}"
-    [[ -n "$_owner" ]] || _owner="$path"
-    if [[ -z "$_owner" ]]; then
-        gh_shim_origin_slug
-        _owner="${_slug%%/*}"
-    fi
-    [[ -n "$_owner" ]] || _owner=theorem-labs
+    return "$found"
 }
-# gh's command words, found as cobra finds them past the options ahead of them (its stripFlags): -- ends the search;
-# --x=v, --help, --version, -h and a cluster such as -abc are one word each; any other --x or -x takes the next word
-# as its value (gh --help=false api …, gh -R o/r pr view). _words gets the first two command words.
+# The owner a gh api endpoint names, as knives gh reads it: the segment after repos/, orgs/ or users/ of the path given
+# alone, or of the path of a full https URL of GitHub's API hosts (api.github.com or uploads.github.com, in any case,
+# with no user, port or trailing dot), with its query and fragment cut and each %XX escape of a letter, a digit or
+# -._~ decoded, as GitHub reads it. gh fills {owner} and :owner from GH_REPO or the checkout, so neither names one.
+# Returns 1 where the endpoint names no owner, and 2 where knives mints no token for it: an owner that is no GitHub
+# login (repos/a:b/x), or a full URL that is not https or whose host is not one of GitHub's API hosts as written.
+# knives refuses plain http, and gh sends GH_TOKEN to every host under github.com and to *.ghe.com, so a token for
+# such a URL could reach a host that is no GitHub API. Reads bytes as C does, so no locale folds I to a dotless i or
+# takes é for a letter. Sets _api_owner, and _api_path to the path it read the owner from.
+gh_shim_api_owner() {
+    local LC_ALL=C
+    local word="$1" authority rest decoded="" hex code prefix owner
+    if [[ "$word" == *://* ]]; then
+        [[ "${word%%://*}" == [Hh][Tt][Tt][Pp][Ss] ]] || return 2
+        word="${word#*://}"
+        authority="${word%%[/?#]*}"
+        [[ "${authority,,}" == api.github.com || "${authority,,}" == uploads.github.com ]] || return 2
+        word="${word#"$authority"}"
+        word="${word#/}"
+    fi
+    rest="${word%%[?#]*}"
+    while [[ "$rest" == *%* ]]; do
+        decoded+="${rest%%\%*}"
+        rest="${rest#*%}"
+        hex="${rest:0:2}"
+        if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+            code=$((16#$hex))
+            if ((code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 ||
+                code == 45 || code == 46 || code == 95 || code == 126)); then
+                printf -v hex '%b' "\\x$hex"
+                decoded+="$hex"
+                rest="${rest:2}"
+                continue
+            fi
+        fi
+        decoded+="%"
+    done
+    word="${decoded}${rest}"
+    word="${word#/}"
+    _api_path="$word"
+    for prefix in repos orgs users; do
+        [[ "$word" == "$prefix"/* ]] || continue
+        owner="${word#"$prefix"/}"
+        owner="${owner%%/*}"
+        [[ -n "$owner" && "$owner" != "{owner}" && "$owner" != :owner ]] || return 1
+        [[ "$owner" =~ ^[A-Za-z0-9._-]+$ ]] || return 2
+        _api_owner="$owner"
+        return 0
+    done
+    return 1
+}
+# The owner knives gh 7.9.5 names for a gh api graphql call (src/commands/gh.rs owner_from_api_args), ported byte for
+# byte. Reads bytes as C does; every character knives treats specially is ASCII, so bytes decide as its chars do.
+
+# The owner a gh api graphql call names, as knives gh reads it. $@ is the call from the word api; the caller has found
+# that its endpoint is graphql. The query is the text of each -f, -F, --raw-field or --field value whose key is query,
+# each followed by a space, in order (api_fields); a -F value @path is that file's text (field_value). Fields, the
+# query's @path and --input count only before the first -- that is no flag's value. The owner is the leftmost
+# repository(... owner: ...) or organization(... login: ...) in the query's code, outside strings and # comments
+# (graphql_field): a quoted login, or a $variable whose value is the first login-shaped value of a field of that key
+# (field_argument). Returns 1 where knives names none: --input, a query or variable field knives cannot read (@-, a
+# path that is no readable regular file, or text that is not UTF-8 in its first MiB), no query field, no match, or an
+# argument that is not UTF-8, which knives refuses. Sets _api_owner only on return 0.
+gh_shim_api_graphql_owner() {
+    local LC_ALL=C
+    local word flag value letters head attached input=0 query="" at=-1 kind="" name="" i
+    local _gql_text="" _gql_blanked="" _gql_masked="" _gql_trimmed="" _gql_at=-1 _gql_kind="" _gql_name=""
+    local -a typed=() fields=()
+    for word in "$@"; do
+        gh_shim_graphql_utf8 "$word" || return 1
+    done
+    shift
+    while (($#)); do
+        word="$1"
+        shift
+        [[ "$word" != -- ]] || break
+        if [[ "$word" == --* ]]; then
+            flag="${word%%=*}"
+            case "$flag" in
+                --field | --raw-field | --header | --method | --jq | --template | --preview | --input | --cache | --hostname) ;;
+                *) continue ;;
+            esac
+            attached=0
+            [[ "$word" != *=* ]] || { attached=1 && value="${word#*=}"; }
+        elif [[ "$word" == -* ]]; then
+            # The first value letter of a cluster, before any =, takes the rest of the word, less one leading =.
+            letters="${word#-}"
+            head="${letters%%[=FfHXqtp]*}"
+            [[ "$head" != "$letters" ]] || continue
+            flag="-${letters:${#head}:1}"
+            [[ "$flag" != -= ]] || continue
+            value="${letters:${#head}+1}"
+            attached=0
+            [[ -z "$value" ]] || { attached=1 && value="${value#=}"; }
+        else
+            continue
+        fi
+        if ((attached == 0)); then
+            if (($#)); then
+                value="$1"
+                shift
+            else
+                [[ "$flag" != --input ]] || input=1
+                break
+            fi
+        fi
+        case "$flag" in
+            -f | --raw-field) typed+=(0) fields+=("$value") ;;
+            -F | --field) typed+=(1) fields+=("$value") ;;
+            --input) input=1 ;;
+        esac
+    done
+    ((input == 0)) || return 1
+    for i in "${!fields[@]}"; do
+        [[ "${fields[i]}" == query=* ]] || continue
+        gh_shim_graphql_value "${typed[i]}" "${fields[i]#query=}" || return 1
+        query+="$_gql_text "
+    done
+    [[ "$query" == *repository* || "$query" == *organization* ]] || return 1
+    gh_shim_graphql_code "$query"
+    if gh_shim_graphql_field repository owner; then
+        at="$_gql_at" kind="$_gql_kind" name="$_gql_name"
+    fi
+    if gh_shim_graphql_field organization login && ((at < 0 || _gql_at < at)); then
+        at="$_gql_at" kind="$_gql_kind" name="$_gql_name"
+    fi
+    ((at >= 0)) || return 1
+    if [[ "$kind" == literal ]]; then
+        _api_owner="$name"
+        return 0
+    fi
+    for i in "${!fields[@]}"; do
+        [[ "${fields[i]}" == *=* && "${fields[i]%%=*}" == "$name" ]] || continue
+        gh_shim_graphql_value "${typed[i]}" "${fields[i]#*=}" || return 1
+        if gh_shim_graphql_login "$_gql_text"; then
+            _api_owner="$_gql_text"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Whether $1 is valid UTF-8: each valid multibyte sequence becomes one ASCII byte, so none joins its neighbours, and no
+# byte of 0x80 or more may remain.
+gh_shim_graphql_utf8() {
+    local LC_ALL=C
+    local s="$1"
+    [[ "$s" == *[$'\x80'-$'\xff']* ]] || return 0
+    s=${s//$'\xf0'[$'\x90'-$'\xbf'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/.}
+    s=${s//[$'\xf1'-$'\xf3'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/.}
+    s=${s//$'\xf4'[$'\x80'-$'\x8f'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/.}
+    s=${s//$'\xe0'[$'\xa0'-$'\xbf'][$'\x80'-$'\xbf']/.}
+    s=${s//[$'\xe1'-$'\xec'$'\xee'$'\xef'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/.}
+    s=${s//$'\xed'[$'\x80'-$'\x9f'][$'\x80'-$'\xbf']/.}
+    s=${s//[$'\xc2'-$'\xdf'][$'\x80'-$'\xbf']/.}
+    [[ "$s" != *[$'\x80'-$'\xff']* ]]
+}
+
+# The text gh sends for a field value $2 (field_value): the value, or where $1 is 1 (-F, --field) and it is @path, the
+# first MiB of that file, relative to the working directory, as knives reads it: a regular file (through symlinks)
+# that it can open, with UTF-8 text. Returns 1 for @- (standard input) and any file knives cannot read. Sets
+# _gql_text; a NUL byte there becomes 0xff, which no UTF-8 text holds and which, as NUL does, matches nothing below.
+gh_shim_graphql_value() {
+    local LC_ALL=C
+    local path chunk left=1048576 want status
+    _gql_text="$2"
+    [[ "$1" == 1 && "$2" == @* ]] || return 0
+    path="${2#@}"
+    _gql_text=""
+    [[ "$path" != - && -f "$path" && -r "$path" ]] || return 1
+    while ((left > 0)); do
+        want="$left"
+        chunk=""
+        status=0
+        IFS= read -r -d '' -n "$want" chunk || status=$?
+        gh_shim_graphql_utf8 "$chunk" || return 1
+        _gql_text+="$chunk"
+        left=$((left - ${#chunk}))
+        ((status == 0)) || break
+        if ((${#chunk} < want)); then
+            _gql_text+=$'\xff'
+            left=$((left - 1))
+        fi
+    done 2> /dev/null < "$path" || return 1
+}
+
+# Whether $1 is shaped like a GitHub login (is_owner_shaped).
+gh_shim_graphql_login() {
+    local LC_ALL=C
+    [[ -n "$1" && "$1" != *[!A-Za-z0-9._-]* ]]
+}
+
+# $1 with its leading whitespace cut, as Rust's trim_start cuts it (Unicode White_Space), in _gql_trimmed.
+gh_shim_graphql_trim() {
+    local LC_ALL=C
+    local s="$1" run
+    while :; do
+        run=${s%%[!$' \t\n\v\f\r']*}
+        s="${s:${#run}}"
+        case "$s" in
+            $'\xc2\x85'* | $'\xc2\xa0'*) s="${s:2}" ;;
+            $'\xe1\x9a\x80'* | $'\xe2\x80'[$'\x80'-$'\x8a'$'\xa8'$'\xa9'$'\xaf']* | $'\xe2\x81\x9f'* | $'\xe3\x80\x80'*)
+                s="${s:3}"
+                ;;
+            *) break ;;
+        esac
+    done
+    _gql_trimmed="$s"
+}
+
+# The query $1 with each comment, # to the end of its line outside a string, blanked to spaces of its width, in
+# _gql_blanked (graphql_code), and the same with each string, quotes included, blanked too, in _gql_masked: a byte
+# that is not a space there is code. A string is quoted with " or ', with \ escapes, and may run to the end. The
+# text is split once before each byte that can change the state, # " ' \ or CR, each marked with 0xfe, which no
+# UTF-8 text holds, and a letter that names it; a LF that ends a comment is found inside its piece.
+gh_shim_graphql_code() {
+    local LC_ALL=C
+    local -
+    set -f
+    local IFS=$'\xfe' sep=$'\xfe' cr=$'\r' text piece special run before pad state=code quote="" escaped=0
+    local -a pieces=()
+    _gql_blanked="" _gql_masked=""
+    text="_$1"
+    text="${text//\#/${sep}h}"
+    text="${text//\"/${sep}d}"
+    text="${text//\'/${sep}s}"
+    text="${text//\\/${sep}b}"
+    text="${text//"$cr"/${sep}r}"
+    # shellcheck disable=SC2206 # split on 0xfe alone, with globbing off
+    pieces=($text)
+    # Appends go to strings: bash appends to a string in place, but an array append here grows with the array.
+    for piece in "${pieces[@]}"; do
+        special="${piece:0:1}"
+        run="${piece:1}"
+        case "$special" in
+            h) special='#' ;;
+            d) special='"' ;;
+            s) special="'" ;;
+            b) special="\\" ;;
+            r) special="$cr" ;;
+            *) special="" ;;
+        esac
+        if [[ -z "$special" ]]; then
+            :
+        elif [[ "$state" == code && ("$special" == '#' || "$special" == '"' || "$special" == "'") ]]; then
+            if [[ "$special" == '#' ]]; then
+                state=comment
+                _gql_blanked+=" "
+            else
+                state=string quote="$special"
+                _gql_blanked+="$special"
+            fi
+            _gql_masked+=" "
+        elif [[ "$state" == code || ("$state" == comment && "$special" == "$cr") ]]; then
+            state=code
+            _gql_blanked+="$special"
+            _gql_masked+="$special"
+        elif [[ "$state" == comment ]]; then
+            _gql_blanked+=" "
+            _gql_masked+=" "
+        else
+            _gql_blanked+="$special"
+            _gql_masked+=" "
+            if ((escaped)); then
+                escaped=0
+            elif [[ "$special" == "\\" ]]; then
+                escaped=1
+            elif [[ "$special" == "$quote" ]]; then
+                state=code
+            fi
+        fi
+        [[ -n "$run" ]] || continue
+        if [[ "$state" == comment ]]; then
+            before=${run%%$'\n'*}
+            printf -v pad '%*s' "${#before}" ''
+            _gql_blanked+="$pad"
+            _gql_masked+="$pad"
+            [[ "$before" != "$run" ]] || continue
+            run="${run:${#before}}"
+            state=code
+        fi
+        _gql_blanked+="$run"
+        if [[ "$state" == code ]]; then
+            _gql_masked+="$run"
+        else
+            escaped=0
+            printf -v pad '%*s' "${#run}" ''
+            _gql_masked+="$pad"
+        fi
+    done
+}
+
+# The first $1 that is code, a whole name and followed, past whitespace, by an argument list whose argument $2
+# gh_shim_graphql_argument reads (graphql_field). Sets _gql_at to its byte offset, and _gql_kind and _gql_name.
+gh_shim_graphql_field() {
+    local LC_ALL=C
+    local keyword="$1" field="$2" from=0 rest before at
+    while :; do
+        rest="${_gql_masked:from}"
+        before="${rest%%"$keyword"*}"
+        [[ "$before" != "$rest" ]] || return 1
+        at=$((from + ${#before}))
+        from=$((at + ${#keyword}))
+        if ((at > 0)) && [[ "${_gql_blanked:at-1:1}" == [A-Za-z0-9_] ]]; then
+            continue
+        fi
+        rest="${_gql_blanked:from}"
+        gh_shim_graphql_trim "$rest"
+        [[ "$_gql_trimmed" == '('* ]] || continue
+        if gh_shim_graphql_argument $((from + ${#rest} - ${#_gql_trimmed} + 1)) "$field"; then
+            _gql_at="$at"
+            return 0
+        fi
+    done
+}
+
+# The value of argument $2 in the argument list that starts at byte $1 of the query, past its (, wherever it stands
+# in the list (graphql_argument): the first $2 that starts a name (after no name byte or $) outside strings, before
+# the first ) outside strings, and is followed past whitespace by a colon. Its value is a quoted login (_gql_kind
+# literal) or a $variable (_gql_kind variable), in _gql_name; any other value, or a quoted one that is no login, names
+# none. The list starts in code, so its strings are those of _gql_masked, and there a byte before code is code or a
+# blanked closing quote.
+gh_shim_graphql_argument() {
+    local LC_ALL=C
+    local start="$1" field="$2" list sub before from=0 pos tail quote value
+    list="${_gql_masked:start}"
+    list="${list%%)*}"
+    while :; do
+        sub="${list:from}"
+        before="${sub%%"$field"*}"
+        [[ "$before" != "$sub" ]] || return 1
+        pos=$((from + ${#before}))
+        from=$((pos + 1))
+        if ((pos > 0)) && [[ "${list:pos-1:1}" == [A-Za-z0-9_\$] ]]; then
+            continue
+        fi
+        gh_shim_graphql_trim "${_gql_blanked:start+pos+${#field}}"
+        [[ "$_gql_trimmed" == :* ]] || continue
+        gh_shim_graphql_trim "${_gql_trimmed:1}"
+        tail="$_gql_trimmed"
+        case "$tail" in
+            [\"\']*)
+                quote="${tail:0:1}"
+                value="${tail:1}"
+                value="${value%%"$quote"*}"
+                gh_shim_graphql_login "$value" || return 1
+                _gql_kind=literal
+                ;;
+            \$*)
+                value="${tail:1}"
+                value="${value%%[!A-Za-z0-9_]*}"
+                [[ -n "$value" ]] || return 1
+                _gql_kind=variable
+                ;;
+            *) return 1 ;;
+        esac
+        _gql_name="$value"
+        return 0
+    done
+}
+# Parse a Git repository URL or a pull request or issue URL. For git's SCP syntax the first colon separates the host
+# and path. Go's URL parser decodes the path before gh splits it. Preserve the host even if the path is invalid. gh
+# lowercases a repository's host and cuts a leading www. (internal/ghrepo normalizeHostname).
+gh_shim_repo_url() {
+    local LC_ALL=C
+    local url="$1" selector="${2:-}" authority path decoded="" hex byte rest kind
+    _host="" _spec_owner=""
+    if [[ "$url" == *://* ]]; then
+        url="${url#*://}"
+        authority="${url%%[/?#]*}"
+        path="${url#"$authority"}"
+    elif [[ "$url" == *:* && "${url%%:*}" != */* && "$url" != *\\* ]]; then
+        authority="${url%%:*}"
+        path="${url#*:}"
+    else
+        return 1
+    fi
+    authority="${authority##*@}"
+    _host="${authority%%:*}"
+    _host="${_host,,}"
+    _host="${_host#www.}"
+    [[ -n "$_host" ]] || return 1
+    path="${path%%[?#]*}"
+    while [[ "$path" == *%* ]]; do
+        decoded+="${path%%\%*}"
+        path="${path#*%}"
+        hex="${path:0:2}"
+        [[ "$hex" =~ ^[a-fA-F0-9]{2}$ && "$hex" != 00 ]] || return 1
+        printf -v byte '%b' "\\x$hex"
+        decoded+="$byte"
+        path="${path:2}"
+    done
+    path="$decoded$path"
+    path="${path#"${path%%[!/]*}"}"
+    path="${path%"${path##*[!/]}"}"
+    if [[ -n "$selector" ]]; then
+        rest="${path#*/}"
+        rest="${rest#*/}"
+        kind="${rest%%/*}"
+        [[ "$rest" == */[0-9]* && ("$kind" == pull || ("$selector" == issue && "$kind" == issues)) ]] || return 1
+    else
+        [[ "$path" == */* && "$path" != */*/* ]] || return 1
+    fi
+    _spec_owner="${path%%/*}"
+    gh_shim_graphql_login "$_spec_owner"
+}
+
+# gh accepts [HOST/]OWNER/REPO and Git repository URLs for --repo and GH_REPO.
+gh_shim_repo_spec() {
+    local LC_ALL=C
+    local spec="$1" rest
+    _host="" _spec_owner=""
+    case "$spec" in
+        git@*:* | ssh://* | git+ssh://* | git://* | http://* | git+https://* | https://*)
+            gh_shim_repo_url "$spec"
+            return
+            ;;
+        */*/*/* | /* | */ | *//*) return 1 ;;
+        */*/*) _host="${spec%%/*}" rest="${spec#*/}" _spec_owner="${rest%%/*}" _host="${_host,,}" _host="${_host#www.}" ;;
+        */*) _spec_owner="${spec%%/*}" ;;
+        *) return 1 ;;
+    esac
+    gh_shim_graphql_login "$_spec_owner"
+}
+# The only named host eligible for the github.com installation token.
+gh_shim_is_github() {
+    local LC_ALL=C
+    [[ "${1,,}" == github.com ]]
+}
+
+# go-gh adds hosts.yml after config.yml and uses the first hosts entry. Read YAML keys rather than lines so that a
+# quoted, escaped or indented key counts as gh reads it. An ambiguous read leaves the call without an App token.
+gh_shim_config_routes_github() {
+    local directory="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}"
+    [[ -e "$directory/config.yml" || -L "$directory/config.yml" ||
+       -e "$directory/hosts.yml" || -L "$directory/hosts.yml" || "$directory" == */.. || "$directory" == */../* ]] || return 0
+    /usr/bin/python3 -I - "$directory" "${_api_hostname:-${GH_HOST:-}}" 2> /dev/null <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+
+class Mapping(list):
+    pass
+
+
+def read(path):
+    try:
+        if not path.is_file():
+            path.stat()
+            raise ValueError("expected a regular config file")
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return Mapping()
+    if not data.strip():
+        return Mapping()
+
+    if yaml is None:
+        if b"*" in data or b"&" in data:
+            raise ValueError("ambiguous YAML keys")
+        result = subprocess.run(["yq", "-o=json", ".", "-"], input=data, capture_output=True, check=True, timeout=10)
+        return json.loads(result.stdout, object_pairs_hook=Mapping) if result.stdout.strip() else Mapping()
+
+    def convert(node):
+        if isinstance(node, yaml.ScalarNode):
+            return node.value
+        if isinstance(node, yaml.MappingNode):
+            if any(not isinstance(key, yaml.ScalarNode) for key, _ in node.value):
+                raise ValueError("complex YAML key")
+            return Mapping((key.value, convert(value)) for key, value in node.value)
+        return None
+
+    for event in yaml.parse(data, Loader=yaml.BaseLoader):
+        if getattr(event, "anchor", None) is not None:
+            raise ValueError("ambiguous YAML keys")
+        if isinstance(event, yaml.DocumentEndEvent):
+            break
+    return convert(next(yaml.compose_all(data, Loader=yaml.BaseLoader), None))
+
+
+def entries(mapping):
+    return mapping if isinstance(mapping, Mapping) else ()
+
+
+def first(mapping, key, fallback):
+    return next((value for name, value in entries(mapping) if name == key), fallback)
+
+
+def dns_name(host):
+    return isinstance(host, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", host)
+
+
+def github(host):
+    return dns_name(host) and (host.lower() == "github.com" or host.lower().endswith(".github.com"))
+
+
+directory = Path(os.path.normpath(sys.argv[1]))
+hosts = entries(first(read(directory / "config.yml"), "hosts", read(directory / "hosts.yml")))
+selected = sys.argv[2] or (hosts[0][0] if len(hosts) == 1 else "github.com")
+# gh reads GH_TOKEN for every subdomain of github.com as for github.com, yet sends a call for garage.github.com to
+# that host, so the host gh selects must be github.com itself.
+if not (isinstance(selected, str) and selected.lower() == "github.com"):
+    sys.exit(1)
+for host, settings in hosts:
+    api_host = first(settings, "api_host", "")
+    if github(host) and api_host != "" and not (isinstance(api_host, str) and api_host.lower() == "api.github.com"):
+        sys.exit(1)
+PY
+}
+# Whether gh sends GH_TOKEN to a host that is not github.com: a subdomain of github.com (gh reads GH_TOKEN for it
+# as for github.com and sends the call to that host, as for garage.github.com), a *.ghe.com host, or
+# github.localhost or a subdomain of it (over plain http). gh sends GH_ENTERPRISE_TOKEN to any other host, never
+# GH_TOKEN. Callers map www.github.com and ssh.github.com to github.com first.
+gh_shim_is_gh_token_elsewhere() {
+    local LC_ALL=C
+    local host="${1,,}"
+    [[ "$host" == *.github.com || "$host" == *.ghe.com || "$host" == github.localhost || "$host" == *.github.localhost ]]
+}
+# Check the requested and configured hosts before placing a github.com App token in the real gh's environment.
+# Return 1 and name the source on failure. A hostname or URL may contain credentials, so never print it.
+gh_shim_reaches_github() {
+    if [[ -n "${GH_HOST:-}" ]] && ! gh_shim_is_github "$GH_HOST"; then
+        _no_token_why="GH_HOST names a host other than github.com"
+        return 1
+    fi
+    if [[ -n "$_api_hostname" ]] && ! gh_shim_is_github "$_api_hostname"; then
+        _no_token_why="gh api --hostname names a host other than github.com"
+        return 1
+    fi
+    if [[ -n "$_host" ]] && ! gh_shim_is_github "$_host"; then
+        _no_token_why="the repository the call names is on a host other than github.com"
+        return 1
+    fi
+    if ! gh_shim_config_routes_github; then
+        _no_token_why="gh's configuration may route requests to a host other than github.com"
+        return 1
+    fi
+    return 0
+}
+
+# gh reads the rewritten URLs from git remote -v. Check both fetch and push hosts, then prefer upstream, github and
+# origin, in that order, when gh needs a checkout owner. An invalid fetch URL leaves the push URL as a fallback.
+gh_shim_checkout_owner() {
+    local LC_ALL=C
+    local remote entry url owner rank best=-1 chosen="" resolved best_resolved=-1
+    local ssh_host="" ssh_config line key translated=""
+    local command="${1:-}"
+    local _host="" _spec_owner=""
+    local -A seen_fetch=()
+    while IFS=$'\t' read -r remote entry; do
+        case "$entry" in
+            *' (fetch)') url="${entry% (fetch)}" ;;
+            *' (push)') url="${entry% (push)}" ;;
+            *) continue ;;
+        esac
+        owner=""
+        if gh_shim_repo_url "$url"; then
+            owner="$_spec_owner"
+        fi
+        # gh resolves local SSH host aliases when it infers a repository from the checkout.
+        if [[ -n "$command" && "$_host" != github.com && "$_host" =~ ^[a-z0-9][a-z0-9.-]*$ ]] &&
+            [[ "$url" == ssh://* || "$url" == git+ssh://* || "$url" == *:* && "$url" != *://* ]]; then
+            if [[ "$_host" != "$ssh_host" ]]; then
+                ssh_host="$_host" translated=""
+                if ssh_config="$(ssh -G -- "$ssh_host" < /dev/null 2> /dev/null)"; then
+                    while IFS=' ' read -r key line; do
+                        [[ "$key" != hostname ]] || translated="${line,,}"
+                    done <<< "$ssh_config"
+                fi
+            fi
+            _host="${translated:-$_host}"
+        fi
+        _host="${_host#www.}"
+        [[ "$_host" != ssh.github.com ]] || _host=github.com
+        if gh_shim_is_gh_token_elsewhere "$_host"; then
+            _no_token_why="a git remote of this checkout is on a host that gh sends GH_TOKEN to, other than github.com"
+            return 1
+        fi
+        [[ -n "$owner" ]] || continue
+        if [[ "$entry" == *' (fetch)' ]]; then
+            seen_fetch["$remote"]=1
+        elif [[ "${seen_fetch[$remote]:-}" == 1 ]]; then
+            continue
+        fi
+        gh_shim_is_github "$_host" || continue
+        case "${remote,,}" in
+            upstream) rank=3 ;;
+            github) rank=2 ;;
+            origin) rank=1 ;;
+            *) rank=0 ;;
+        esac
+        # gh reads the marker gh repo set-default writes for each command that takes the checkout's repository, and so
+        # does knives 7.9.5.
+        if [[ -n "$command" ]] && ((rank > best_resolved)) &&
+            resolved="$(git config --get "remote.$remote.gh-resolved" 2> /dev/null)" &&
+            [[ -n "$resolved" ]]; then
+            if [[ "$resolved" != base ]]; then
+                if ! gh_shim_repo_spec "$resolved"; then
+                    _no_token_why="gh's default repository marker does not name a repository"
+                    return 1
+                fi
+                owner="$_spec_owner"
+            fi
+            best_resolved="$rank" chosen="$owner"
+        fi
+        if ((rank > best)); then
+            best="$rank"
+            _checkout_owner="$owner"
+        fi
+    done < <(git remote -v 2> /dev/null)
+    [[ -z "$chosen" ]] || _checkout_owner="$chosen"
+}
+
+# Find --repo/-R and the first positional after the command words. Consume values of the gh flags that can hide
+# either, including a literal --, with knives' lists of value flags (command_value_flags, SEARCH_VALUE_FLAGS and
+# repo_value_flags): the flags that take a value in every command that has them, and those that take one in this
+# command. A real -- terminates options, and a short flag cluster takes only one value. gh rejects -R on the gh repo
+# subcommands that take a repository operand, so there a -R is some flag's value, never the target. For gh search,
+# the first -R/--repo (knives keeps a search's first routing target) and the first owner of --owner, which pflag
+# reads as a list (_search_owner); for gh repo fork, the last --org (_fork_org).
+gh_shim_repo_args() {
+    local LC_ALL=C
+    local i=-1 word flag value letters head short=RbFqLSTBHtA terminated=0 repo_operand=0 longs
+    local _host="" _spec_owner=""
+    longs=" --repo --owner --jq --body --body-file --branch --reason --color --interval --subject --match-head-commit"
+    longs+=" --author-email --label --milestone --project --reviewer --assignee --title --recover --notes --notes-file"
+    longs+=" --head --base --limit --search --author --method --hostname --field --raw-field --header --input --cache"
+    longs+=" --ref --workflow --event --team --commenter --json --template --app --state --mentions --type --name"
+    longs+=" --branch-repo --exclude --description --homepage --org --source --upstream-remote-name --visibility"
+    longs+=" --add-assignee --remove-assignee --add-label --remove-label --add-project --remove-project"
+    longs+=" --add-reviewer --remove-reviewer --add-topic --remove-topic --default-branch"
+    longs+=" --squash-merge-commit-message --fork-name --remote-name "
+    case "${_words[0]:-}/${_words[1]:-}" in
+        pr/list | pr/ls) short+="als" ;;
+        issue/list | issue/ls) short+="alms" ;;
+        pr/create | issue/create) short+="almpr" ;;
+        pr/edit | issue/edit) short+="m" ;;
+        pr/checks) short+="i" ;;
+        pr/close | issue/close | pr/reopen | issue/reopen) short+="cr" longs+="--comment " ;;
+        pr/diff) short+="e" ;;
+        issue/develop) short+="n" ;;
+        repo/edit) short=dh ;;
+        repo/clone) short=u ;;
+        repo/sync) short=bs ;;
+        repo/view) short=bqt ;;
+        search/*)
+            short=qLRtBH
+            longs=" --extension --filename --jq --json --language --limit --match --owner --repo --size --template"
+            longs+=" --author --author-date --author-email --author-name --committer --committer-date --committer-email"
+            longs+=" --committer-name --hash --order --parent --sort --tree --visibility --app --assignee --closed"
+            longs+=" --commenter --comments --created --interactions --involves --label --mentions --milestone --project"
+            longs+=" --reactions --search-type --state --team-mentions --updated --base --checks --head --merged-at"
+            longs+=" --review --review-requested --reviewed-by --followers --forks --good-first-issues"
+            longs+=" --help-wanted-issues --include-forks --license --number-topics --stars --topic "
+            ;;
+    esac
+    case "${_words[0]:-}/${_words[1]:-}" in
+        repo/view | repo/clone | repo/edit | repo/sync) repo_operand=1 ;;
+        repo/fork | repo/delete | repo/archive | repo/unarchive | repo/set-default | repo/garden | repo/credits)
+            repo_operand=1 short=""
+            ;;
+    esac
+    while (($#)); do
+        i=$((i + 1))
+        word="$1"
+        shift
+        if [[ "$i" == "${_words_at[0]:--1}" || "$i" == "${_words_at[1]:--1}" ]]; then
+            continue
+        fi
+        if ((terminated)) || [[ "$word" == "-" || "$word" != -* ]]; then
+            # Bare HOST/OWNER/REPO is checked when the command takes a repository operand. Other words with
+            # slashes can be local paths, such as the optional destination of gh repo clone.
+            if [[ "$word" == *://* || "$word" == git@*:* ]]; then
+                gh_shim_repo_spec "$word" || true
+                if [[ -n "$_host" ]] && ! gh_shim_is_github "$_host"; then
+                    _no_token_why="an operand names a host other than github.com"
+                    return 1
+                fi
+            fi
+            if [[ -z "$_positional" ]] && ((i > ${_words_at[1]:--1})); then
+                _positional="$word"
+            fi
+            continue
+        fi
+        if [[ "$word" == -- ]]; then
+            terminated=1
+            continue
+        elif [[ "$word" == --* ]]; then
+            flag="${word%%=*}"
+            # workflow run reads JSON from stdin; elsewhere --json takes a field list.
+            if [[ "$flag" == --json && "${_words[0]:-}/${_words[1]:-}" == workflow/run ]]; then
+                continue
+            fi
+            [[ "$longs" == *" $flag "* ]] || continue
+            value="${word#*=}"
+            if [[ "$word" == "$flag" ]]; then
+                (($#)) || break
+                value="$1"
+                shift
+                i=$((i + 1))
+            fi
+        else
+            [[ -n "$short" ]] || continue
+            letters="${word#-}"
+            head="${letters%%[="$short"]*}"
+            flag="-${letters:${#head}:1}"
+            [[ "$flag" != - && "$flag" != -= ]] || continue
+            value="${letters:${#head}+1}"
+            if [[ -z "$value" ]]; then
+                (($#)) || break
+                value="$1"
+                shift
+                i=$((i + 1))
+            else
+                value="${value#=}"
+            fi
+        fi
+        case "$flag" in
+            --repo | -R)
+                if ((repo_operand)); then
+                    :
+                elif [[ "${_words[0]:-}" == search ]]; then
+                    [[ -n "$_repo" ]] || _repo="$value"
+                else
+                    _repo="$value"
+                fi
+                ;;
+            --owner) [[ "${_words[0]:-}" != search ]] || gh_shim_search_owner "$value" ;;
+            --org) [[ "${_words[0]:-}/${_words[1]:-}" != repo/fork ]] || _fork_org="$value" ;;
+        esac
+    done
+}
+
+# pflag reads each --owner of gh search as CSV and adds its fields to one list, and an empty value adds none. Keep
+# the first owner gh searches, once, in _search_owner: a field in double quotes is unquoted, "" in it is one quote.
+gh_shim_search_owner() {
+    local rest="$1" field
+    [[ -z "$_search_owner_set" && -n "$rest" ]] || return 0
+    while :; do
+        field="${rest%%,*}"
+        if [[ "${#field}" -ge 2 && "$field" == \"*\" ]]; then
+            field="${field:1:${#field}-2}"
+            field="${field//\"\"/\"}"
+        fi
+        if [[ -n "$field" ]]; then
+            _search_owner="$field" _search_owner_set=1
+            return 0
+        fi
+        [[ "$rest" == *,* ]] || return 0
+        rest="${rest#*,}"
+    done
+}
+
+# GitHub issue and pull request URLs, and gh repo's repository operands, can select a repo without --repo.
+gh_shim_positional_repo() {
+    local _host="" _spec_owner=""
+    case "${_words[0]:-}/${_words[1]:-}" in
+        repo/view | repo/create | repo/clone | repo/fork | repo/edit | repo/sync | repo/delete | repo/archive | repo/unarchive | repo/set-default)
+            [[ "$_positional" != */* ]] || _repo="$_positional"
+            ;;
+        pr/* | issue/* | agent-task/view | agent-tasks/view | agent/view | agents/view)
+            if [[ "$_positional" == [Hh][Tt][Tt][Pp]://* || "$_positional" == [Hh][Tt][Tt][Pp][Ss]://* ]] &&
+                gh_shim_repo_url "$_positional" "${_words[0]}"; then
+                _selector_host="$_host" _selector_owner="$_spec_owner"
+            fi
+            ;;
+    esac
+    return 0
+}
+# The owner whose App token a host-profile call gets, in _owner; empty, with the reason in _no_token_why, where the call
+# gets none. The command is found past the options ahead of it (gh_shim_words), and cobra parses those options as the
+# command's own. For gh api, which takes no -R: the owner its endpoint names, as knives gh routes it, whatever GH_REPO
+# or the checkout say (for graphql, the owner its query names, gh_shim_api_graphql_owner); none, where knives mints
+# no token for the endpoint. For gh search, the first owner of --owner, and for gh repo fork the last --org, where it
+# is a login, as knives routes them. For other commands, a repository operand or -R/--repo can name the target. Then
+# use GH_REPO, the checkout's repository, or theorem-labs.
+gh_shim_target_owner() {
+    local _repo="" _positional="" _selector_host="" _selector_owner="" _checkout_owner=""
+    local _api_endpoint="" _api_hostname="" _api_owner="" _api_path="" _host="" _spec_owner=""
+    local _search_owner="" _search_owner_set="" _fork_org=""
+    local named=1 at checkout_command=""
+    local -a _words=() _words_at=()
+    _owner="" _no_token_why=""
+    gh_shim_words "$@"
+    if [[ "${_words[0]:-}" == auth ]]; then
+        _no_token_why="gh auth uses its own credentials"
+        return 0
+    fi
+    if [[ "${_words[0]:-}" == api ]]; then
+        at="${_words_at[0]}"
+        set -- api "${@:1:at}" "${@:at+2}"
+        if gh_shim_api_args "$@"; then
+            named=0
+            gh_shim_api_owner "$_api_endpoint" || named=$?
+            if ((named == 1)) && [[ "$_api_path" == graphql ]] && gh_shim_api_graphql_owner "$@"; then
+                named=0
+            fi
+        fi
+        if ((named == 2)); then
+            _no_token_why="knives mints no GitHub App token for this gh api endpoint (an owner that is no GitHub login,"
+            _no_token_why+=" or a URL that is not https to GitHub's API host)"
+            return 0
+        fi
+    else
+        gh_shim_repo_args "$@" || return 0
+        gh_shim_positional_repo
+        if [[ "${_words[0]:-}" == search && -n "$_search_owner" ]] && gh_shim_graphql_login "$_search_owner"; then
+            named=0 _api_owner="$_search_owner"
+        elif [[ -n "$_fork_org" ]] && gh_shim_graphql_login "$_fork_org"; then
+            named=0 _api_owner="$_fork_org"
+        fi
+    fi
+    if [[ -n "${GH_REPO:-}" ]]; then
+        # A flag-shaped value can look like -R to the shim without overriding GH_REPO in gh.
+        gh_shim_repo_spec "$GH_REPO" || true
+        if [[ -n "$_host" ]] && ! gh_shim_is_github "$_host"; then
+            _no_token_why="GH_REPO names a host other than github.com"
+            return 0
+        fi
+        _host="" _spec_owner=""
+    fi
+    [[ -n "$_repo" ]] || _repo="${GH_REPO:-}"
+    if [[ -n "$_repo" ]] && ! gh_shim_repo_spec "$_repo" && ((named != 0)) && [[ -z "$_selector_owner" ]]; then
+        _no_token_why="the repository the call names could not be read"
+        return 0
+    fi
+    gh_shim_reaches_github || return 0
+    if [[ -n "$_selector_host" ]] && ! gh_shim_is_github "$_selector_host"; then
+        _no_token_why="the issue or pull request URL is on a host other than github.com"
+        return 0
+    fi
+    if ((named == 1)) && [[ -z "$_spec_owner$_selector_owner" ]]; then
+        checkout_command="${_words[0]:-}"
+    fi
+    gh_shim_checkout_owner "$checkout_command" || return 0
+    if ((named == 0)); then
+        _owner="$_api_owner"
+        return 0
+    fi
+    _owner="${_selector_owner:-${_spec_owner:-${_checkout_owner:-theorem-labs}}}"
+}
+# Find the first two command words and their indexes as Cobra's stripFlags does before command discovery.
+# -- ends the search. --x=v, --help, --version, -= and short clusters are one word each. Other --x or -x options
+# take the next word as a value during discovery, including -h. The leaf command parses the options afterwards.
 gh_shim_words() {
     local -a args=("$@")
     local i
-    _words=()
+    _words=() _words_at=()
     for ((i = 0; i < $# && ${#_words[@]} < 2; i++)); do
         case "${args[i]}" in
             --) break ;;
-            --*=* | --help | --version | -h | "") ;;
+            --*=* | --help | --version | -= | "") ;;
             --?* | -?) ((++i)) ;;
             -*) ;;
-            *) _words+=("${args[i]}") ;;
+            *) _words+=("${args[i]}") _words_at+=("$i") ;;
         esac
     done
 }
@@ -437,7 +1296,9 @@ if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && "${1:-}" != auth ]] && ! agent_cont
     _host_profile="$(git config --file "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" --get gh-app.host-profile 2> /dev/null)" &&
     [[ -n "$_host_profile" ]]; then
     gh_shim_target_owner "$@"
-    if _host_token="$(GH_APP_TOKEN_MIN_LIFETIME="${GH_APP_TOKEN_MIN_LIFETIME:-1800}" gh-app-token "$_host_profile" --owner "$_owner" 2> /dev/null)" &&
+    if [[ -z "$_owner" ]]; then
+        echo "gh shim: $_no_token_why, so no GitHub App installation token is minted (profile $_host_profile); gh runs on its own auth for that host, if it has any" >&2
+    elif _host_token="$(GH_APP_TOKEN_MIN_LIFETIME="${GH_APP_TOKEN_MIN_LIFETIME:-1800}" gh-app-token "$_host_profile" --owner "$_owner" 2> /dev/null)" &&
         [[ "$_host_token" == ghs_* ]]; then
         export GH_TOKEN="$_host_token"
     else
