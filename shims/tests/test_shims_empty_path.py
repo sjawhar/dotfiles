@@ -218,7 +218,7 @@ class ShimsWithAnEmptyPath(BoundedTestCase):
 
     def test_dispatch_runs_its_package_cli(self) -> None:
         shim = self.copy_shim("dispatch")
-        _ = stand_in(self.dotfiles / "omp/plugins/node_modules/@sjawhar/pi-envoy/bin/dispatch", "dispatch cli")
+        _ = stand_in(self.dotfiles / "omp/plugins/node_modules/@sjawhar/pi-dispatch/bin/dispatch", "dispatch cli")
         for path in ("", str(self.empty)):
             with self.subTest(path=path):
                 self.assert_ran(self.run_shim(shim, "read", "X-1", path=path), "dispatch cli read X-1\n")

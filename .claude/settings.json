@@ -63,14 +63,14 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/knives",
-        "ref": "v7.9.2"
+        "ref": "v7.9.5"
       }
     },
     "gws-accounts": {
       "source": {
         "source": "github",
         "repo": "sjawhar/gws-accounts",
-        "ref": "v0.2.1"
+        "ref": "v0.2.2"
       }
     },
     "legion-plugins": {
@@ -83,7 +83,7 @@
             "source": {
               "source": "npm",
               "package": "@sjawhar/claude-envoy",
-              "version": "23.0.0"
+              "version": "35.2.0"
             }
           }
         ]

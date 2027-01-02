@@ -141,6 +141,28 @@ class EnvoySend(unittest.TestCase):
         self.assertEqual(body["source"], "agent")
         self.assertEqual(body["source_session"], "x")
 
+    def test_a_session_address_is_sent_to_that_session_not_published(self) -> None:
+        for target in (
+            "01a27c74-ab7d-718f-b08c-01a5d5e21ec2",
+            "subagent~MDFhMjdjNzQtYWI3ZC03MThmLWIwOGMtMDFhNWQ1ZTIxZWMy~01a2cc83-e9ad-7379-9209-2583f91331ee",
+        ):
+            with self.subTest(target=target):
+                self.curl_log.unlink(missing_ok=True)
+                result = self.send("--message-file", "-", target, stdin="hello", OMP_SESSION_ID="x")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                url, body = self.posted()
+                self.assertEqual(url, f"{ENVOY_URL}/v1/messages/send")
+                self.assertEqual(body["target_session"], target)
+                self.assertNotIn("topic", body)
+
+    def test_a_malformed_subagent_address_is_published_as_a_topic(self) -> None:
+        target = "subagent~not base64~01a2cc83-e9ad-7379-9209-2583f91331ee"
+        result = self.send("--message-file", "-", target, stdin="hello", OMP_SESSION_ID="x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        url, body = self.posted()
+        self.assertEqual(url, f"{ENVOY_URL}/v1/messages/publish")
+        self.assertEqual(body["topic"], target)
+
     def test_notify_publishes_as_envoy_whatever_session_runs_it(self) -> None:
         result = self.envoy(
             "notify", "--message-file", "-", TOPIC, stdin="daily notice", OMP_SESSION_ID="x"

@@ -9,6 +9,7 @@ DOTFILES_DIR.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +49,19 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(post["notification"], {
             "origin": ORIGIN, "program": "box-cleanup", "key": "box-cleanup/box/failed", "state": "firing",
             "summary": "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", "instructions": ""})
+
+    def test_the_token_is_in_memory_where_the_machine_can_and_gone_after_the_post(self) -> None:
+        tmpdir = self.root / "tmp"
+        tmpdir.mkdir()
+        in_memory = os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
+        for posts, status in enumerate((0, 1), 1):
+            with self.subTest(publish_exit=status):
+                r = self.post(TMPDIR=str(tmpdir), STUB_GCLOUD_PUBLISH_EXIT=str(status))
+                self.assertEqual(r.returncode, status, r.stderr)
+                self.assertEqual(len(published(self.root)), posts)
+                directory = Path(published(self.root)[-1]["token_file"]).parent
+                self.assertEqual(directory.parent, Path("/dev/shm") if in_memory else tmpdir)
+                self.assertFalse(directory.exists())
 
     def test_the_summary_is_cut_to_600_characters_and_instructions_are_carried(self) -> None:
         instructions = self.root / "instructions.txt"

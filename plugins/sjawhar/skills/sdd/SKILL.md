@@ -60,7 +60,7 @@ You own your task until its done means passes on its real surface; nobody approv
 - **Approve no step.** Authorized work needs no second approval. Answer only `NEEDS_CONTEXT`, `BLOCKED` and a plan change, from the spec and the record.
 - **Do no task's work:** no edits, builds, deploys, merges, worktrees, task measurements or research past the record.
 - **Check outcomes.** Compare a `DONE` or `DONE_WITH_CONCERNS` report's evidence with the task's done means. Send each gap back with the evidence; else mark the task done.
-- **Ask the issue owner only for their authority, taste or risk appetite**, with a Dispatch ask, and keep every other task moving.
+- **Implementation is yours.** Ask the issue owner about architecture, scope, UX and spend, about an ambiguous request, and for an approval. Use a Dispatch ask, and keep every other task moving.
 - **Before you end a turn, start every task that can start.** Call `wait` when only a lead's result can move the work. End a turn only while subagents run or only a person's answer is left; never sleep or poll.
 
 ## 7. Close

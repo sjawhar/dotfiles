@@ -79,7 +79,10 @@ payload=$(printf '%s' "$message" | jq -cRs --arg origin "$origin" --arg program 
   '{origin: $origin, program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||
   not_posted "jq could not build the notification"
 
-dir=$(mktemp -d) || not_posted "no temporary directory for the access token"
+# /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.
+base=/dev/shm
+[[ -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
+dir=$(mktemp -d "$base/fleet-alert.XXXXXX") || not_posted "no temporary directory for the access token"
 trap 'rm -rf "$dir"' EXIT
 token=$dir/token
 mint_failure='' mint_status=0

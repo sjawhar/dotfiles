@@ -3,9 +3,9 @@
 `gcloud_env(directory)` writes the stand-in into DIRECTORY/bin and returns the settings that put it
 first on PATH, record each call in DIRECTORY/gcloud.calls, name a test topic, publisher and origin,
 and keep the helper's refusal log in DIRECTORY/refusals.log. `published(directory)` reads back
-each publish: its topic, the access token it was given, and its notification. `calls(directory)`
-reads back the kind of each call: `mint <account>`, `adc` or `publish`. `refusals(directory)`
-reads back the refusal log's lines.
+each publish: its topic, the access token it was given, the file that held the token, and its
+notification. `calls(directory)` reads back the kind of each call: `mint <account>`, `adc` or
+`publish`. `refusals(directory)` reads back the refusal log's lines.
 
 The stand-in answers `auth application-default print-access-token` with a token (`minted-token`
 with --impersonate-service-account, `adc-token` without), and `pubsub topics publish TOPIC
@@ -43,14 +43,14 @@ if [[ ${1-} == auth && ${2-} == application-default && ${3-} == print-access-tok
   exit 0
 fi
 if [[ ${1-} == pubsub && ${2-} == topics && ${3-} == publish ]]; then
-  topic=${4-} message='' token=''
+  topic=${4-} message='' token='' token_file=''
   for arg in "${@:5}"; do
     case $arg in
       --message=*) message=${arg#--message=} ;;
-      --access-token-file=*) token=$(< "${arg#*=}") ;;
+      --access-token-file=*) token_file=${arg#*=}; token=$(< "$token_file") ;;
     esac
   done
-  printf 'publish\t%s\t%s\t%s\n' "$topic" "$token" "$message" >> "$rec"
+  printf 'publish\t%s\t%s\t%s\t%s\n' "$topic" "$token" "$token_file" "$message" >> "$rec"
   if [[ ${STUB_GCLOUD_DENY_ADC_PUBLISH:-0} == 1 && $token == adc-token ]]; then
     echo "ERROR: (gcloud.pubsub.topics.publish) IAM_PERMISSION_DENIED: ADC cannot publish" >&2
     exit 1
@@ -95,12 +95,12 @@ def calls(directory: Path) -> list[str]:
 
 
 def published(directory: Path) -> list[dict]:
-    """Each publish the stand-in got: {"topic", "token", "notification"}."""
+    """Each publish the stand-in got: {"topic", "token", "token_file", "notification"}."""
     out = []
     for line in _lines(directory):
         if line.startswith("publish\t"):
-            _, topic, token, message = line.split("\t", 3)
-            out.append({"topic": topic, "token": token, "notification": json.loads(message)})
+            _, topic, token, token_file, message = line.split("\t", 4)
+            out.append({"topic": topic, "token": token, "token_file": token_file, "notification": json.loads(message)})
     return out
 
 

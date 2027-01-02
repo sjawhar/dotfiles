@@ -306,15 +306,14 @@ class OmpScopes(BoundedTestCase):
         for args in ((), ("--profile", "work")):
             result = self.scratch.run(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
+        for profile in (None, "work"):
+            self.assertTrue((self.agent(profile) / "RULES.md").exists())
         before = links.record(self.scratch.omp)
 
         other = links.dotfiles_tree(self.root / "other")
-        claude = str(self.root / "claude")
         for profile in (None, "work"):
             args = ("--profile", profile) if profile else ()
-            result = self.scratch.run(
-                *args, DOTFILES_DIR=str(other), TMPDIR=str(self.root), CLAUDE_CONFIG_DIR=claude,
-            )
+            result = self.scratch.run(*args, DOTFILES_DIR=str(other), TMPDIR=str(self.root))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(links.record(self.scratch.omp), before, "machine rules, MCP and mirrors changed")
             self.assertIn("private", result.stderr)
@@ -322,10 +321,6 @@ class OmpScopes(BoundedTestCase):
             agent = self.private_agent(result.stderr, profile)
             self.assertFalse(agent.is_relative_to(self.scratch.omp))
             self.assertTrue((agent / "mcp.json").is_file())
-            with self.subTest(profile=profile, check="Claude fallback"):
-                self.assertEqual(fields_of(result.stdout)["CLAUDE"], claude)
-            with self.subTest(profile=profile, check="fallback notice"):
-                self.assertEqual(result.stderr.count("keeps CLAUDE_CONFIG_DIR"), 1, result.stderr)
 
     def run_bound_omp(self, checkout: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         shim = checkout / "shims/omp"
@@ -415,6 +410,7 @@ class OmpScopes(BoundedTestCase):
         fields = self.omp(shim=shim, DOTFILES_DIR=str(image), AGENTBOX_BOX=box["AGENTBOX_BOX"],
                           OMP_CONTEXT=box["OMP_CONTEXT"])
         self.assert_context(fields, "work")
+        self.assertEqual((self.agent() / "RULES.md").readlink(), host / ".claude" / "CLAUDE.md")
         self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.private / "mcp.work.json").read_bytes())
 
     def test_default_mcp_link_becomes_a_copy_and_local_edits_win(self) -> None:
@@ -450,16 +446,33 @@ class OmpScopes(BoundedTestCase):
             self.assertEqual(watching.read_text(encoding="utf-8"), "skills: {}\n")
             self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [watching])
 
-    def test_a_launch_without_readable_rules_keeps_claude_config_dir(self) -> None:
-        """With no readable rules file, CLAUDE_CONFIG_DIR is how the session gets Sami's rules: the
-        launch keeps it and says so once."""
+    def test_one_launch_links_rules_and_managed_profiles_drop_claude_config_dir(self) -> None:
+        """Most machines take a change through scripts/dotfiles-follow, which never runs
+        installers/omp.sh, so the shim links ~/.omp/agent/RULES.md to .claude/CLAUDE.md itself before
+        it drops CLAUDE_CONFIG_DIR. A mirrored profile then holds a copy of it and a profile with
+        models.overlay.yml a link to it."""
         claude = str(self.root / "claude")
+        link = self.agent() / "RULES.md"
+        self.assertFalse(os.path.lexists(link))
+        self.assertEqual(self.omp("--profile", "work", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
+        self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
+        work_rules = self.agent("work") / "RULES.md"
+        self.assertFalse(work_rules.is_symlink())
+        self.assertEqual(work_rules.read_bytes(), link.read_bytes())
+        self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
+        _ = links.shared_profile(self.scratch, "shared")
+        self.assertEqual(self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
+        self.assertEqual((self.agent("shared") / "RULES.md").readlink(), link)
+
+    def test_a_launch_without_a_readable_claude_md_says_so_once(self) -> None:
+        (self.scratch.dotfiles / ".claude").unlink()
+        (self.scratch.dotfiles / ".claude").mkdir()
         for args in ((), ("--profile", "work")):
             with self.subTest(args=args):
-                result = self.run_omp(*args, CLAUDE_CONFIG_DIR=claude)
+                result = self.run_omp(*args, CLAUDE_CONFIG_DIR=str(self.root / "claude"))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(fields_of(result.stdout)["CLAUDE"], claude)
-                self.assertEqual(result.stderr.count("CLAUDE_CONFIG_DIR"), 1, result.stderr)
+                self.assertEqual(fields_of(result.stdout)["CLAUDE"], "unset")
+                self.assertEqual(result.stderr.count("without the global CLAUDE.md"), 1, result.stderr)
 
     def test_a_copy_moved_aside_stays_in_its_profile(self) -> None:
         """A copy a launch moved aside, one with the default's bytes, is the profile's own: the next
@@ -530,6 +543,17 @@ class OmpScopes(BoundedTestCase):
                 result = self.run_omp(shim=shim, TMPDIR=str(self.root), **extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"omp: {named} is not the installed checkout;", result.stderr)
+
+    def test_a_rules_file_someone_put_there_stays_and_a_stale_link_moves(self) -> None:
+        link = self.agent() / "RULES.md"
+        _ = link.write_text("# Own rules\n", encoding="utf-8")
+        self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=str(self.root / "claude"))["CLAUDE"], "unset")
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(encoding="utf-8"), "# Own rules\n")
+        link.unlink()
+        link.symlink_to(self.root / "old-checkout" / ".claude" / "CLAUDE.md")
+        _ = self.omp()
+        self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
 
     def test_scope_selection_does_not_need_yq(self) -> None:
         links.write_stub(self.scratch.stubs, "yq", "exit 1")

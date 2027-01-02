@@ -171,7 +171,7 @@ describe("dispatchEnv", () => {
 	const sid = "01a19e2e-0000-7000-8000-00000000a001";
 	function home(): { home: string; bin: string; envoy: string } {
 		const h = fs.mkdtempSync(path.join(os.tmpdir(), "agentbox-dispatch-"));
-		const bin = path.join(h, ".dotfiles/omp/plugins/node_modules/@sjawhar/pi-envoy/bin");
+		const bin = path.join(h, ".dotfiles/omp/plugins/node_modules/@sjawhar/pi-dispatch/bin");
 		fs.mkdirSync(bin, { recursive: true });
 		fs.writeFileSync(path.join(bin, "dispatch"), "#!/bin/sh\n", { mode: 0o755 });
 		const envoy = path.join(h, ".config/legion/envoy.json");
