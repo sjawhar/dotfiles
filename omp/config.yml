@@ -244,7 +244,7 @@ skills:
     - ~/src/dojo/skills
     - ~/.dotfiles/plugins/sjawhar/skills
     - ~/.dotfiles/.secrets/dotfiles/skills
-    - ~/.dotfiles/vendor/gh-stack/skills
+    - ~/.dotfiles/plugins/gh-stack/skills
     - ~/.dotfiles/vendor/pup/skills
     - ~/.dotfiles/plugins/cursor-harvest/skills
     - ~/.dotfiles/vendor/sentry-for-ai/skills
