@@ -62,7 +62,8 @@ read -ra work_listed <<< "$work_repositories"
 if ((${#work_listed[@]})); then
     listed_repositories+=("${work_listed[@]}")
 else
-    dotfiles_overlay_missing "codegraph-base: the check covers github.com/cybermonklabs/legion alone. The work repositories that host sessions also start from a base (CODEGRAPH_BASE_REPOSITORIES)"
+    # In a subshell that ignores SIGPIPE: a stderr nobody can write to (/dev/full, a pipe nobody reads) cannot stop the run.
+    (trap '' PIPE; dotfiles_overlay_missing "codegraph-base: the check covers github.com/cybermonklabs/legion alone. The work repositories that host sessions also start from a base (CODEGRAPH_BASE_REPOSITORIES)") || true
 fi
 probe="" probe_pid="" launching="" stopping=""
 

@@ -562,6 +562,28 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.assertIn("covers github.com/cybermonklabs/legion alone", said[0])
         self.assertIn("comes from the private overlay", said[0])
 
+    def test_without_the_overlay_a_line_that_cannot_be_written_does_not_stop_the_run(self) -> None:
+        """Without the overlay, with the installer's stderr on /dev/full or on a pipe nobody reads: the line that says
+        which value is missing cannot be written, and the run still installs the copy and exits 0."""
+        self.overlay_env.unlink()
+        self.image(DIGEST_A, repositories=LISTED[:1])
+        for name in ("/dev/full", "a pipe nobody reads"):
+            with self.subTest(name):
+                shutil.rmtree(self.data, ignore_errors=True)
+                if name == "/dev/full":
+                    stderr = os.open("/dev/full", os.O_WRONLY)
+                else:
+                    unread, stderr = os.pipe()
+                    os.close(unread)
+                try:
+                    result = subprocess.run(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                            env=self.environment(), cwd=self.root, stdout=subprocess.DEVNULL,
+                                            stderr=stderr, check=False, timeout=60)
+                finally:
+                    os.close(stderr)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(os.readlink(self.data / "current"), DIGEST_A)
+
     def test_a_work_repository_the_caller_names_wins_over_the_overlays(self) -> None:
         """A value the caller exports wins: the check then needs the caller's repository listed, not the overlay's."""
         other = "github.com/example-org/other-repo"
