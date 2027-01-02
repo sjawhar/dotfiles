@@ -244,15 +244,8 @@ def reported_ended(m: dict[str, object]) -> set[str] | None:
     report = details if m.get("toolName") == "wait" else message(details.get("proc"))
     if report.get("op") not in ("wait", "cancel") or not isinstance(report.get("jobs"), list):
         return None
-    rows = {key: message(row).get("status") for row in items(report["jobs"]) if isinstance(key := message(row).get("id"), str)}
-    ended = {key for key, status in rows.items() if status in ("completed", "failed", "cancelled")}
-    # A kill of a job whose row has expired reports no row for it and the job as already completed (proc-protocol.ts).
-    cancelled = report.get("cancelled") if report["op"] == "cancel" else None
-    for row in cast(list[object], cancelled) if isinstance(cancelled, list) else []:
-        key = message(row).get("id")
-        if isinstance(key, str) and key not in rows and message(row).get("status") == "already_completed":
-            ended.add(key)
-    return ended
+    return {key for row in items(report["jobs"])
+            if isinstance(key := message(row).get("id"), str) and message(row).get("status") in ("completed", "failed", "cancelled")}
 
 
 def ledger_pending(path: Path, start: int) -> bool:
@@ -1093,7 +1086,7 @@ def main() -> int:
             return 0
         if len(sys.argv) == 3 and sys.argv[1] == "--omp-daemon":
             env = environment(Path(sys.argv[2]))
-            print(json.dumps(str(omp_19_daemon(env, env.get("HOME") or str(Path.home()), os.readlink(Path(sys.argv[2]) / "cwd")))))
+            print(omp_19_daemon(env, env.get("HOME") or str(Path.home()), os.readlink(Path(sys.argv[2]) / "cwd")))
             return 0
         if len(sys.argv) == 12 and sys.argv[1] == "--worker":
             pid, start, dev, ino, size, mtime, ctime, pane, hook, limit = map(int, sys.argv[2:])

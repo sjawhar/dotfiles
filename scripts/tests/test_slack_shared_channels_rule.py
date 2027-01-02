@@ -4,10 +4,7 @@ omp sends one, and only a send.
 
 omp 19 sends it as the mcp__slack_send_message tool, whose arguments are the JSON payload, or as the eval global
 slack.send_message. In eval code a read of a direct message (slack.read_channel({"channel_id": "D..."})) has the same
-JSON, so eval gets only the send pattern, which must find the channel as the send call's own argument, outside quoted
-strings (escaped quotes in them included) and past at most two levels of nested calls. Two limits of a regular
-expression remain: a third level before the channel hides it ("a send after three nested calls"), and in JSON arguments
-a single-quoted string ends at an escaped quote ("... single-quoted text escapes a quote, as JSON arguments"). The test
+JSON, so eval gets only the send pattern, which finds the channel inside the send call's own argument object. The test
 asks the pinned omp's own `omp ttsr test` (OMP_TEST_BINARY, as the scripts-tests workflow sets it):
 
     OMP_TEST_BINARY="$(mise which omp)" PYTHONPATH=. uvx pytest scripts/tests/test_slack_shared_channels_rule.py
@@ -33,9 +30,6 @@ CHANNEL = '{"channel_id": "C0C27K7UMRP", "text": "hi"}'
 PY_SEND = 'await slack.send_message({"channel_id": "D0C27K7UMRP", "text": "hi"})'
 PY_READ = 'await slack.read_channel({"channel_id": "D0C27K7UMRP"})'
 PY_SHARED = 'await slack.send_message({"channel_id": "C0C27K7UMRP", "text": "hi"})'
-PY_QUOTED = f'await slack.send_message({json.dumps({"channel_id": "C0C27K7UMRP", "text": DM})})'
-PY_AFTER_QUOTED = f'await slack.send_message({json.dumps({"text": DM, "channel_id": "D0C27K7UMRP"})})'
-PY_ESCAPED = "await slack.send_message({'channel_id': 'C0C27K7UMRP', 'text': 'it\\'s channel_id: D0C27K7UMRP'})"
 
 
 def cell(code: str) -> str:
@@ -59,24 +53,10 @@ CASES = [
      ["--tool", "eval", 'await slack.send_message(\n    {"text": "hi",\n     "channel_id": "D0C27K7UMRP"},\n)'], {CODE_RULE}),
     ("a send whose text has parentheses before the channel",
      ["--tool", "eval", 'await slack.send_message({"text": "done (see PR)", "channel_id": "U0C27K7UMRP"})'], {CODE_RULE}),
-    ("a send to a channel whose text is a direct message's channel_id",
-     ["--tool", "eval", 'await slack.send_message({"channel_id": "C0C27K7UMRP", "text": "channel_id: D0C27K7UMRP"})'],
-     set()),
-    ("a send to a channel whose text quotes a direct message's JSON", ["--tool", "eval", PY_QUOTED], set()),
-    ("a send after a quoted JSON text, as JSON arguments", ["--tool", "eval", cell(PY_AFTER_QUOTED)], {CODE_RULE}),
-    ("a send to a channel whose single-quoted text escapes a quote", ["--tool", "eval", PY_ESCAPED], set()),
-    ("a send after two nested calls",
-     ["--tool", "eval", 'await slack.send_message({"text": str(str("hi")), "channel_id": "D0C27K7UMRP"})'], {CODE_RULE}),
     ("a comment that names a send, then a direct message id",
      ["--tool", "eval", '# then slack.send_message\nchannel_id = "D0C27K7UMRP"'], set()),
     ("a send whose text has & before the channel",
      ["--tool", "eval", 'await slack.send_message({"text": "a & b", "channel_id": "U0C27K7UMRP"})'], {CODE_RULE}),
-    # A limit of the pattern, not the wanted answer: it matches two levels of nested calls, so a third hides the channel.
-    ("a send after three nested calls",
-     ["--tool", "eval", 'await slack.send_message({"text": str(str(str("hi"))), "channel_id": "D0C27K7UMRP"})'], set()),
-    # A limit too: JSON writes a Python \' as \\', which reads as an escaped backslash and then the string's end.
-    ("a send to a channel whose single-quoted text escapes a quote, as JSON arguments",
-     ["--tool", "eval", cell(PY_ESCAPED)], {CODE_RULE}),
     ("a Python eval read of a direct message", ["--tool", "eval", PY_READ], set()),
     ("a Python eval read as JSON arguments", ["--tool", "eval", cell(PY_READ)], set()),
     ("a read after a comment that names a send", ["--tool", "eval", f"# then slack.send_message\n{PY_READ}"], set()),

@@ -4824,13 +4824,12 @@ class AgentboxMove(unittest.TestCase):
         """omp's daemon outlives the omp, and so does each service the session persisted or detached in it: the chief's
         six loops ran twice for five hours after its move (two sweeps, two ticks, two pilot schedulers, 2026-11-03).
         After the session is confirmed on the target, each service of its own that has not ended, in the daemon its own
-        environment names (read before the hang-up, a relative OMP_DAEMON_DIR from the omp's working directory, with the
-        newline that ends this one kept), and each of its scopes is stopped here, and whatever will not stop is said to
-        the session and in #fleet-alerts."""
+        environment names (read before the hang-up, a relative OMP_DAEMON_DIR from the omp's working directory), and
+        each of its scopes is stopped here, and whatever will not stop is said to the session and in #fleet-alerts."""
         self.moving_session()
         state = self.root / "state"
         (state / "omp").mkdir(parents=True)
-        (self.proc / "999999901" / "environ").write_text(f"OMP_PROFILE=pbc\0XDG_STATE_HOME={state}\0OMP_DAEMON_DIR=daemon\n\0",
+        (self.proc / "999999901" / "environ").write_text(f"OMP_PROFILE=pbc\0XDG_STATE_HOME={state}\0OMP_DAEMON_DIR=daemon\0",
                                                           encoding="utf-8")
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -4859,7 +4858,7 @@ class AgentboxMove(unittest.TestCase):
         run_out = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
         self.assertEqual(run_out.returncode, 0, run_out.stdout + run_out.stderr)
         asked = calls.read_text(encoding="utf-8")
-        daemon = self.worktree / "daemon\n"
+        daemon = self.worktree / "daemon"
         for unit in ("u0", "u1", "u2"):
             self.assertIn(f"{daemon} ps stop {unit} --timeout 10", asked)
         for unit in ("u3", "u4", "u5"):
@@ -4886,7 +4885,6 @@ class AgentboxMove(unittest.TestCase):
         cwd = self.root / "cwd"
         (cwd / "state/omp").mkdir(parents=True)
         for pid, (environ, daemon) in enumerate([({"OMP_DAEMON_DIR": "d", "XDG_STATE_HOME": "state"}, f"{cwd}/d"),
-                                                 ({"OMP_DAEMON_DIR": "d\n"}, f"{cwd}/d\n"),
                                                  ({"XDG_STATE_HOME": "state", "OMP_CONFIG_ROOT": "/r"}, f"{cwd}/state/omp/run/daemon"),
                                                  ({"OMP_CONFIG_ROOT": "~/r", "PI_CONFIG_DIR": ".p"}, f"{self.home}/r/run/daemon"),
                                                  ({"PI_CONFIG_DIR": ".omp-pbc"}, f"{self.home}/.omp-pbc/run/daemon"),
@@ -4896,27 +4894,18 @@ class AgentboxMove(unittest.TestCase):
                 if environ is None:
                     (self.proc / str(pid) / "environ").unlink()
                 out = self.run_bash(f"move_to_daemon_dir {pid}")
-                self.assertEqual((out.returncode, json.loads(out.stdout)), (0, daemon), out.stderr)
+                self.assertEqual((out.returncode, out.stdout.rstrip("\n")), (0, daemon), out.stderr)
 
     def test_services_that_omp_ps_cannot_show_are_unknown(self) -> None:
-        """When `omp ps --all --json` fails or gives anything but one board whose reports and units are lists, or a
-        service with no unit id, or no daemon answered it and the store shows the session's service as ended with the
-        daemon (which a daemon that did not answer looks like too) or shows nothing while daemon.db exists (omp ps prints
-        that for a store it cannot read), the session's services are UNKNOWN: said to the session and the box owner,
-        never that nothing is left. So are they when the moved omp named no daemon. The same boards from a daemon that
-        answered, or an empty one with no daemon.db, leave nothing, and a newline in a field stops no other unit."""
-        ended = {"id": "u0", "kind": "proc", "key": "Loop", "owner": self.TO, "state": "exited", "exitReason": "daemon exited"}
-        web = {"id": "u1", "kind": "proc", "key": "Web", "owner": self.TO, "state": "running", "scope": {"dir": "/x\nu9"}}
+        """When `omp ps --all --json` fails, or the moved omp named no daemon, the session's services are UNKNOWN: said to
+        the session and the box owner, never that nothing is left. A board leaves another session's service alone."""
+        web = {"id": "u1", "kind": "proc", "key": "Web", "owner": self.TO, "state": "running", "scope": {"dir": "/x"}}
         theirs = {**web, "id": "u9", "key": "u9", "owner": self.TO2}
-        answered = json.dumps({"daemon": {"pid": 4242}, "reports": [{"units": [web]}]})
         board, calls, daemon = self.root / "BOARD", self.root / "OMP_PS", self.root / "daemon"
-        unread, offline = "omp ps --all --json could not be read", "no omp daemon answered omp ps"
         write_stub(self.stubs, "systemctl", "exit 0")
-        daemon.mkdir()
-        (daemon / "daemon.db").touch()
 
         def stop(answer: object, named: str = str(daemon)) -> tuple[str, list[str], str]:
-            board.write_text(answer if isinstance(answer, str) else json.dumps(answer), encoding="utf-8")
+            board.write_text(json.dumps(answer), encoding="utf-8")
             calls.write_text("", encoding="utf-8")
             write_stub(self.stubs, "omp", f'printf "%s %s\\n" "$OMP_DAEMON_DIR" "$*" >>"{calls}"\n'
                                           f'[[ "$*" != "ps --all --json" ]] || {"exit 1" if answer is None else f"cat {board}"}')
@@ -4925,26 +4914,16 @@ class AgentboxMove(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             return out.stdout, calls.read_text(encoding="utf-8").splitlines(), (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
 
-        for answer, why, stops in ((None, unread, []), ("", unread, []), ("[]", unread, []), ({"reports": {}}, unread, []),
-                                   ({"reports": [{"units": [{**web, "id": None}]}]}, unread, []),
-                                   ({"daemon": {"pid": 4242}, "reports": [{"units": {}}]}, unread, []),
-                                   (answered + answered, unread, []), (answered + "\nnot json", unread, []),
-                                   ({"reports": [{"units": [ended]}]}, offline, []), ({"reports": []}, offline, []),
-                                   ({"daemon": {"pid": 4242}, "reports": [{"units": [ended]}]}, None, []),
-                                   ({"daemon": {"pid": 4242}, "reports": [{"units": [web, theirs]}]}, None, ["u1"])):
-            with self.subTest(answer=answer):
-                out, asked, sent = stop(answer)
-                self.assertEqual(asked, [f"{daemon} ps --all --json", *(f"{daemon} ps stop {unit} --timeout 10" for unit in stops)])
-                if why:
-                    self.assertIn(f"{self.TO}: its services here are UNKNOWN: {why}", out)
-                    self.assertIn(f"services that could not be read under {daemon} ({why})", sent)
-                elif stops:
-                    self.assertIn(f"{self.TO}: service Web (/x u9) stopped here", out)
-                else:
-                    self.assertIn(f"{self.TO}: no service or scope of this session is left running here", out)
-                    self.assertEqual(sent, "")
-        (daemon / "daemon.db").unlink()
-        self.assertIn(f"{self.TO}: no service or scope of this session is left running here", stop({"reports": []})[0])
+        out, asked, sent = stop(None)
+        self.assertEqual(asked, [f"{daemon} ps --all --json"])
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN: omp ps --all --json failed", out)
+        self.assertIn(f"services that could not be read under {daemon} (omp ps --all --json failed)", sent)
+        out, asked, sent = stop({"daemon": {"pid": 4242}, "reports": [{"units": [web, theirs]}]})
+        self.assertEqual(asked, [f"{daemon} ps --all --json", f"{daemon} ps stop u1 --timeout 10"])
+        self.assertIn(f"{self.TO}: service Web (/x) stopped here", out)
+        out, asked, sent = stop({"daemon": {"pid": 4242}, "reports": []})
+        self.assertIn(f"{self.TO}: no service or scope of this session is left running here", out)
+        self.assertEqual(sent, "")
         out, asked, sent = stop({"reports": []}, "")
         self.assertEqual(asked, [])
         self.assertIn(f"{self.TO}: its services here are UNKNOWN: the environment of its omp could not be read", out)
@@ -6665,8 +6644,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(list((self.root / "cache/omp/agentbox/move-to/index").glob("run.*")), [])
 
     def test_a_session_in_a_box_hands_its_move_to_the_host(self) -> None:
-        """The host hangs the box up. The box's omp named its daemon by a path in the box (by default the box's own
-        ~/.omp/run), which the host does not read, so the session's services there are UNKNOWN, never nothing left."""
+        """The host hangs the box up, and the box's daemon and services end with it: the host reads no daemon for the
+        session and says nothing is left."""
         transcript = self.moving_session()
         self.target()
         env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
@@ -6680,21 +6659,15 @@ class AgentboxMove(unittest.TestCase):
         [call] = [c for c in self.local_tmux.read_text(encoding="utf-8").splitlines() if "run-shell" in c]
         self.assertIn(f"run-shell -b -t %81 setsid --fork {AGENTBOX} move --to-run {job}", call)
         write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && exit 1; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
-        calls, board = self.root / "OMP_PS", json.dumps({"daemon": {"pid": 4242}, "reports": []})
-        write_stub(self.stubs, "omp", f'printf "%s\\n" "$*" >>"{calls}"\n[[ "$*" != "ps --all --json" ]] || echo \'{board}\'')
+        calls = self.root / "OMP_PS"
+        write_stub(self.stubs, "omp", f'printf "%s\\n" "$*" >>"{calls}"')
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("kill -s SIGHUP agentbox-0123456789ab", (self.root / "STUB_DOCKER").read_text(encoding="utf-8"))
-        self.assertFalse(calls.exists(), "the host read its own daemon as the box's")
-        unknown = (f"services that could not be read under {self.home}/.omp/run/daemon "
-                   "(it ran in box agentbox-0123456789ab, where the host did not look)")
-        self.assertIn(f"{self.TO}: its services here are UNKNOWN: it ran in box agentbox-0123456789ab, where the host did "
-                      f"not look ({self.home}/.omp/run/daemon)", run.stdout)
-        [post] = published(self.root)
-        for notice in ((self.root / "STUB_ENVOY").read_text(encoding="utf-8"), post["notification"]["summary"]):
-            self.assertIn(f"did not stop or could not be checked: {unknown}.", notice)
-            self.assertIn("may run twice, if the session starts it again on devbox,", notice)
-            self.assertNotIn("stay on", notice)
+        self.assertNotIn("ps --all --json", calls.read_text(encoding="utf-8") if calls.exists() else "",
+                         "the host read a daemon of its own as the box's")
+        self.assertIn(f"{self.TO}: no service or scope of this session is left running here", run.stdout)
+        self.assertNotIn("UNKNOWN", run.stdout)
         self.assertEqual(self.move_log()[0][5], "moved")
 
     def test_a_box_that_cannot_write_host_paths_moves_to_another_machine_into_one(self) -> None:

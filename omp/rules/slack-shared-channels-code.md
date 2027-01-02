@@ -1,7 +1,7 @@
 ---
 description: Sending a Slack direct message to a person in Sami's name from eval code
 condition:
-  - '(mcp__slack_|slack\.)(slack_)?(send_message|send_message_draft|schedule_message)\b(\s+\W{0,6}|\s*\((?:"(?:[^"\\\n]|\\.)*"|\\"(?:[^"\\]|\\[^"\\]|\\\\(?:\\.|[^\\]))*\\"|''(?:[^''\\\n]|\\.)*''|[^()"'']|\((?:"(?:[^"\\\n]|\\.)*"|\\"(?:[^"\\]|\\[^"\\]|\\\\(?:\\.|[^\\]))*\\"|''(?:[^''\\\n]|\\.)*''|[^()"'']|\((?:"(?:[^"\\\n]|\\.)*"|\\"(?:[^"\\]|\\[^"\\]|\\\\(?:\\.|[^\\]))*\\"|''(?:[^''\\\n]|\\.)*''|[^()"''])*\))*\))*?(?:\\?"channel[-_]id\\?"|\\?''channel[-_]id\\?''|\bchannel[-_]id\b)\s*[:=]\s*\\?["'']?)[UD][A-Z0-9]{8,}\b'
+  - '(mcp__slack_|slack\.)(slack_)?(send_message|send_message_draft|schedule_message)\s*\(\s*\{[^}]{0,400}channel[-_]id\W{0,12}[UD][A-Z0-9]{8,}\b'
 scope: "tool:eval"
 interruptMode: tool-only
 ---

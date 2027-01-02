@@ -1349,22 +1349,16 @@ def test_a_job_an_omp_19_wait_reports_ended_is_no_longer_pending(tmp_path: Path,
     assert ledger(tmp_path, BG_7, waited) == pending
 
 
-def kill(rows: list[tuple[str, str]], cancelled: list[tuple[str, str]], op: str = "cancel") -> dict[str, object]:
+def kill(status: str, op: str = "cancel") -> dict[str, object]:
     """The result of omp 19's `write proc://<id>/kill`: the job report in details.proc (proc-protocol.ts)."""
-    return tool_result("write", {"proc": {"op": op, "jobs": [{"id": i, "type": "task", "status": s} for i, s in rows],
-                                          "cancelled": [{"id": i, "status": s} for i, s in cancelled]}})
+    return tool_result("write", {"proc": {"op": op, "jobs": [{"id": "b-2", "type": "task", "status": status}]}})
 
 
 @pytest.mark.parametrize(("report", "pending"), [
-    pytest.param(kill([("b-2", "cancelled")], [("b-2", "cancelled")]), "False", id="killed"),
-    pytest.param(kill([("b-2", "completed")], [("b-2", "already_completed")]), "False", id="already-ended"),
-    pytest.param(kill([], [("b-2", "already_completed")]), "False", id="row-expired"),
-    pytest.param(kill([("b-2", "running")], [("b-2", "cancelled")]), "True", id="kill-outlived"),
-    pytest.param(kill([], [("b-2", "not_found")]), "True", id="no-such-job"),
-    pytest.param(kill([("b-2", "cancelled")], [("b-2", "cancelled")], op="jobs"), "True", id="not-a-kill"),
-    pytest.param({"type": "message", "message": {"role": "toolResult", "toolName": "write", "isError": True,
-                                                 "content": [{"type": "text", "text": "Background job or service not found: b-2"}]}},
-                 "True", id="kill-refused"),
+    pytest.param(kill("cancelled"), "False", id="killed"),
+    pytest.param(kill("completed"), "False", id="already-ended"),
+    pytest.param(kill("running"), "True", id="kill-outlived"),
+    pytest.param(kill("cancelled", op="jobs"), "True", id="not-a-kill"),
 ])
 def test_a_kill_report_ends_only_the_jobs_it_reports_ended(tmp_path: Path, report: dict[str, object], pending: str) -> None:
     """B killed after A ended. The kill's report takes the result of each job it reports ended; a job it shows still

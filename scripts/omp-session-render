@@ -26,14 +26,12 @@ SHAKE = re.compile(r"\[shaken ~\d+ tokens — recover: (?:artifact://(\d+)|local
 _SHAKE_CACHE = {}
 
 
-def shake_regions(path, log, local=False):
-    """The regions of LOG, found beside the session's artifact directory or in an ancestor's; with LOCAL (omp 19's
-    local://N.log), in the local/ directory of each of those."""
-    key = (str(path), log, local)
+def shake_regions(path, where):
+    """The regions of the log at relative path WHERE, under the session's artifact directory or an ancestor's."""
+    key = (str(path), where)
     if key not in _SHAKE_CACHE:
         regions, cur, buf = {}, None, []
         given = Path(path)
-        where = "local/" + log if local else log
         tries, seen = [artifact_dir(path) / where], set()
         for base in (given, given.resolve()):
             for d in list(base.parents)[:6]:
@@ -59,7 +57,7 @@ def shake_regions(path, log, local=False):
 
 
 def unshake(path, s):
-    return SHAKE.sub(lambda m: shake_regions(path, f"{m[1]}.shake.log" if m[1] else f"{m[2]}.log", not m[1]).get(m[3], m[0]), s)
+    return SHAKE.sub(lambda m: shake_regions(path, f"{m[1]}.shake.log" if m[1] else f"local/{m[2]}.log").get(m[3], m[0]), s)
 
 
 def entries(path):
