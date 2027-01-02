@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels this workflow's run of the older head, queued or running:
+# that result decides nothing any more, and its jobs hold runners that every repository of the
+# account shares. A run of main or a workflow_dispatch run takes a group of its own, its run id, so
+# nothing cancels it and it cancels nothing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   scripts-tests-shard:
     name: shard ${{ matrix.shard }} of ${{ strategy.job-total }}
