@@ -2,7 +2,7 @@
 set -eu
 
 here=$(command -p dirname -- "$(command -p readlink -f -- "$0")")
-cli="$here/../omp/plugins/node_modules/@sjawhar/pi-envoy/bin/dispatch"
+cli="$here/../omp/plugins/node_modules/@sjawhar/pi-dispatch/bin/dispatch"
 if [ ! -x "$cli" ]; then
     echo "dispatch: $cli is missing; run bun install --frozen-lockfile in omp/plugins" >&2
     exit 127
