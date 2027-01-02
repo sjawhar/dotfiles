@@ -174,7 +174,7 @@ task:
     merge: patch
     enabled: true
 compaction:
-  methodOrder: [remote, handoff, shake]
+  methodOrder: [remote, handoff, snapcompact, soft, shake]
   modelThresholds:
     anthropic/*: f367000
     anthropic/claude-opus-4-6*: f167000
