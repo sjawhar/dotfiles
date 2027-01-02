@@ -8665,6 +8665,20 @@ run_envoy_helper() {
     return "$status"
 }
 
+read_envoy_config_field() {
+    local file="$1" field="$2" detail
+    if ! run_envoy_helper envoy config view --config "$file" --fields "$field" --json; then
+        if detail="$(jq -er ".detail | strings" <<<"$error" 2>/dev/null)"; then
+            error="$detail"
+        fi
+        return 1
+    fi
+    if ! helper_output="$(jq -er --arg field "$field" ".[\$field] | strings" <<<"$helper_output" 2>/dev/null)"; then
+        error="Envoy gave no $field verdict"
+        return 1
+    fi
+}
+
 # Use the conflict, choice, bearer and route already read by check_envoy_inbound.
 check_envoy_listener() {
     local bearer
@@ -8759,8 +8773,8 @@ check_envoy_nats() {
         seed_source=NATS_NKEY_SEED
     elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
         compare_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
-        if ! run_envoy_helper envoy config view --config "$ej" --fields seed; then
-            fail "${error#envoy: }: box sessions take no inbound messages"
+        if ! read_envoy_config_field "$ej" seed; then
+            fail "$error: box sessions take no inbound messages"
             return 0
         fi
         case "$helper_output" in
@@ -8829,9 +8843,14 @@ check_envoy_inbound() {
     local LC_ALL=C.UTF-8 whitespace
     printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
-    local error helper_output requests parsed="" protocol=http host=127.0.0.1
-    if ! run_envoy_helper envoy config check --config "$ej"; then
-        fail "${error#envoy: }: box sessions have no Envoy"
+    local error helper_output requests parsed="" protocol=http host=127.0.0.1 problems
+    if ! run_envoy_helper envoy config check --config "$ej" --json; then
+        if problems="$(jq -er ".problems | join(\"; \") | select(length > 0)" <<<"$error" 2>/dev/null)"; then
+            error="$ej: $problems"
+        elif problems="$(jq -er ".detail | strings" <<<"$error" 2>/dev/null)"; then
+            error="$problems"
+        fi
+        fail "$error: box sessions have no Envoy"
         return 0
     fi
     requests="$(jq -c "
@@ -8902,8 +8921,8 @@ check_envoy_inbound() {
         fi
     fi
     broker_route_gap
-    if ! run_envoy_helper envoy config view --config "$ej" --fields bearer; then
-        fail "${error#envoy: }: box sessions have no Envoy"
+    if ! read_envoy_config_field "$ej" bearer; then
+        fail "$error: box sessions have no Envoy"
         return 0
     fi
     case "$helper_output" in
