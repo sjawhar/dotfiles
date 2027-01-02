@@ -3,15 +3,18 @@
 
 The release is one line, LEGION_WORKER_IMAGE: empty until a legion-worker image carries codegraph-base
 (dispatch://INFRA-6812), then its digest. The installer copies that image's /opt/codegraph and the Node binary it runs
-on to ${XDG_DATA_HOME:-~/.local/share}/codegraph-base/<digest>/codegraph, with node a file of its own in place of the
-image's link to /opt/node/bin/node, checks the copy, and points current at it. shims/codegraph runs
-current/codegraph/bin/codegraph. A second run changes nothing; a new pin adds a copy and moves current; an image
-without codegraph-base, or an agent box, gets nothing.
+on to ~/.local/share/codegraph-base/<digest>/codegraph (under HOME whatever XDG_DATA_HOME says, where shims/codegraph
+looks), with node a file of its own in place of the image's link to /opt/node/bin/node, checks the copy (CodeGraph's
+CLI answers --version on that Node), and points current at it. shims/codegraph runs current's
+codegraph/bin/codegraph. A second run changes nothing; a new pin adds a copy and moves current; an image without
+codegraph-base or without CodeGraph's CLI, or an agent box, gets nothing.
 
 Technique: each case runs a copy of the installer whose pin line is the case's, beside the real installers/lib.sh,
 so no case depends on the pin the repository holds. docker is a stand-in that records its calls and serves a
-stand-in image from a scratch directory. The image's codegraph-base stand-in answers classify with 10 (unlisted), as
-the real one does for a directory outside any repository.
+stand-in image from a scratch directory; DOCKER_HOOK, when set, runs after each call. The image's codegraph-base
+stand-in answers classify with 10 (unlisted), as the real one does for a directory outside any repository. Its
+CodeGraph CLI is the stock wrapper's shape: it runs the bundle's node on lib/dist/bin/codegraph.js, and the stand-in
+node fails as Node does when that script is missing.
 """
 
 from __future__ import annotations
@@ -43,7 +46,15 @@ case "$1 ${2:-}" in
     "image rm") : ;;
     *) echo "docker stand-in: unexpected $*" >&2; exit 64 ;;
 esac
+rc=$?
+[[ -z "${DOCKER_HOOK:-}" ]] || "$DOCKER_HOOK" "$@"
+exit "$rc"
 """
+
+STOCK_CLI = ('#!/bin/sh\nDIR="$(cd "$(dirname "$0")/.." && pwd)"\n'
+             'exec "$DIR/node" "$DIR/lib/dist/bin/codegraph.js" "$@"\n')
+NODE = ('#!/bin/sh\n[ -f "$1" ] || { echo "Error: Cannot find module \'$1\'" >&2; exit 1; }\n'
+        '[ "$2" = --version ] && echo 1.6.4\n')
 
 
 def executable(path: Path, body: str) -> None:
@@ -73,21 +84,24 @@ class CodegraphBaseInstaller(unittest.TestCase):
         executable(self.stubs / "docker", DOCKER)
         self.data = self.home / ".local" / "share" / "codegraph-base"
 
-    def image(self, digest: str, *, with_base: bool = True, present: bool = False) -> None:
+    def image(self, digest: str, *, with_base: bool = True, with_cli: bool = True, present: bool = False) -> None:
         """A stand-in legion-worker image: /opt/codegraph as worker.Dockerfile lays it out, and /opt/node."""
         opt = self.images / digest / "opt"
         cg = opt / "codegraph"
         executable(cg / "bin" / "codegraph", f'#!/bin/sh\necho "launcher {digest[:4]} $*"\n')
-        executable(cg / "libexec" / "codegraph", '#!/bin/sh\necho "codegraph 1.6.4"\n')
+        executable(cg / "libexec" / "codegraph", STOCK_CLI)
         _ = (cg / "libexec" / "codegraph-build-lock.py").write_text("# lock\n", encoding="utf-8")
-        (cg / "lib" / "dist").mkdir(parents=True)
+        if with_cli:
+            executable(cg / "lib" / "dist" / "bin" / "codegraph.js", "// CodeGraph's CLI\n")
+        else:
+            (cg / "lib" / "dist").mkdir(parents=True)
         (cg / "node").symlink_to("/opt/node/bin/node")
         if with_base:
             executable(cg / "libexec" / "codegraph-base" / "codegraph-base",
                        '#!/bin/sh\n[ "$1" = classify ] && exit 10\nexit 2\n')
             executable(cg / "libexec" / "codegraph-base" / "intercept", "#!/bin/sh\nexit 2\n")
             (cg / "bin" / "codegraph-base").symlink_to("../libexec/codegraph-base/codegraph-base")
-        executable(opt / "node" / "bin" / "node", "#!/bin/sh\necho v24.22.1\n")
+        executable(opt / "node" / "bin" / "node", NODE)
         if present:
             (self.images / f"{digest}.present").touch()
 
@@ -210,6 +224,58 @@ class CodegraphBaseInstaller(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("agent box", result.stdout)
                 self.assertEqual((self.calls(), self.data.exists()), ([], False))
+
+    def test_an_image_whose_codegraph_cli_does_not_run_is_refused_and_current_stays(self) -> None:
+        """A copy whose CLI cannot answer --version (no lib/dist/bin/codegraph.js here; a Node that does not run on
+        this host alike) would make every host call fail, so current keeps the release it had."""
+        self.image(DIGEST_A)
+        self.image(DIGEST_B, with_cli=False)
+        self.assertEqual(self.install(f"{REPOSITORY}@sha256:{DIGEST_A}").returncode, 0)
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_B}")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("--version", result.stderr)
+        self.assertEqual(os.readlink(self.data / "current"), DIGEST_A)
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
+
+    def test_with_no_pin_a_trial_that_is_current_is_named_and_kept(self) -> None:
+        """A trial lasts until the pin moves; a run with no pin says that host sessions run the trial."""
+        self.image(DIGEST_B)
+        trial = f"{REPOSITORY}@sha256:{DIGEST_B}"
+        self.assertEqual(self.install("", CODEGRAPH_BASE_INSTALL_IMAGE=trial).returncode, 0)
+        _ = self.calls()
+        result = self.install("")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("keep the codegraph on PATH", result.stdout)
+        self.assertIn(DIGEST_B, result.stdout)
+        self.assertEqual((self.calls(), os.readlink(self.data / "current")), ([], DIGEST_B))
+
+    def test_the_copy_goes_under_home_whatever_xdg_data_home_says(self) -> None:
+        """shims/codegraph looks under HOME only, so a run from a pane with another XDG_DATA_HOME serves every
+        session."""
+        self.image(DIGEST_A)
+        elsewhere = self.root / "xdg-data"
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", XDG_DATA_HOME=str(elsewhere))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.data / "current"), DIGEST_A)
+        self.assertFalse(elsewhere.exists())
+
+    def test_a_copy_another_run_finished_first_is_checked_and_used(self) -> None:
+        """Two first runs at once: the one whose copy lands second finds the other's copy in place, checks it, and goes
+        on, leaving no staging directory."""
+        self.image(DIGEST_A)
+        dest = self.data / DIGEST_A
+        hook = self.root / "other-run"
+        other = self.images / DIGEST_A / "opt"
+        executable(hook, "\n".join((
+            "#!/bin/bash",
+            f'[[ "$1 $3" == "cp {self.data}/.staging."* && "$2" == *:/opt/node/bin/node && ! -e {dest} ]] || exit 0',
+            f"mkdir -p {dest} && cp -a {other}/codegraph {dest}/codegraph",
+            f"rm {dest}/codegraph/node && cp {other}/node/bin/node {dest}/codegraph/node",
+            "")))
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", DOCKER_HOOK=str(hook))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.data / "current"), DIGEST_A)
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
 
 
 if __name__ == "__main__":

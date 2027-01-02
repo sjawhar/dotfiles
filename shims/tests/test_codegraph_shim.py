@@ -2,11 +2,13 @@
 """shims/codegraph runs the host's copy of a Legion worker release, and never in an agent box (dispatch://INFRA-6812).
 
 On a host, installers/codegraph-base.sh puts the /opt/codegraph of a pinned legion-worker image under
-${XDG_DATA_HOME:-~/.local/share}/codegraph-base/current/codegraph/. Its bin/codegraph is the Legion launcher, which
-starts a listed checkout's first index from a base instead of a full build. The shim runs it with CODEGRAPH_BASES_STORE
-on the checkouts' own disk (~/.cache/codegraph-shared, or the caller's value). AgentBoxes are not consumers (spec
-R31): in a box (AGENTBOX_BOX, or the image's /etc/agentbox-identity) the shim runs the next codegraph on PATH, the box
-image's, even where the host's copy is there. So is it where the host has no copy.
+~/.local/share/codegraph-base/<digest>/codegraph/ and points ~/.local/share/codegraph-base/current at <digest>. Its
+bin/codegraph is the Legion launcher, which starts a listed checkout's first index from a base instead of a full build.
+The shim runs the launcher of the digest that current names when the call starts, with CODEGRAPH_BASES_STORE on the
+checkouts' own disk (~/.cache/codegraph-shared, or the caller's value). Both paths are under HOME whatever
+XDG_DATA_HOME or XDG_CACHE_HOME say: every host session finds the one copy, and the store stays beside ~/src.
+AgentBoxes are not consumers (spec R31): in a box (AGENTBOX_BOX, or the image's /etc/agentbox-identity) the shim runs
+the next codegraph on PATH, the box image's, even where the host's copy is there. So is it where the host has no copy.
 
 Technique: the real shim, through BoundedTestCase.launch, with a HOME of the test's own. The host's copy and the next
 codegraph on PATH are stand-ins that print which one ran, their arguments and the store they were given.
@@ -26,7 +28,10 @@ SHIMS = Path(__file__).resolve().parents[1]
 
 def stand_in(label: str) -> str:
     return (f'#!/bin/bash\nprintf "%s\\n" "RAN={label}" "ARGS=$*" '
-            '"STORE=${CODEGRAPH_BASES_STORE-<unset>}"\n')
+            '"STORE=${CODEGRAPH_BASES_STORE-<unset>}" "SELF=$0"\n')
+
+
+DIGEST = "c" * 64
 
 
 class CodegraphShim(BoundedTestCase):
@@ -39,7 +44,8 @@ class CodegraphShim(BoundedTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.private_home()
-        self.release = self.home / ".local" / "share" / "codegraph-base" / "current" / "codegraph" / "bin" / "codegraph"
+        data = self.home / ".local" / "share" / "codegraph-base"
+        self.release = data / DIGEST / "codegraph" / "bin" / "codegraph"
         self.image_bin = self.root / "opt-codegraph-bin"
         _ = write_executable(self.image_bin / "codegraph", stand_in("next-on-path"))
         self.box_marker = self.root / "agentbox-identity"
@@ -53,7 +59,11 @@ class CodegraphShim(BoundedTestCase):
         }
 
     def install_release(self) -> None:
+        """The installer's layout: the copy under its digest, and current, a relative link to the digest."""
         _ = write_executable(self.release, stand_in("host-release"))
+        current = self.release.parents[2].parent / "current"
+        if not current.is_symlink():
+            current.symlink_to(DIGEST)
 
     def run_shim(self, *args: str, **env: str) -> tuple[int, dict[str, str], str]:
         result = self.launch(["codegraph", *args], cwd=self.root, env={**self.env, **env})
@@ -69,20 +79,29 @@ class CodegraphShim(BoundedTestCase):
         self.assertEqual(out["ARGS"], f"init --yes {self.root}")
         self.assertEqual(out["STORE"], f"{self.home}/.cache/codegraph-shared")
 
-    def test_the_store_follows_xdg_cache_home_and_a_callers_store_is_kept(self) -> None:
+    def test_the_store_is_under_home_whatever_xdg_cache_home_says_and_a_callers_store_is_kept(self) -> None:
+        """A session whose XDG_CACHE_HOME is on another disk (a scratch cache) keeps the store beside ~/src."""
         self.install_release()
-        cache = self.root / "cache"
-        _, out, err = self.run_shim("status", XDG_CACHE_HOME=str(cache))
-        self.assertEqual((out["RAN"], out["STORE"]), ("host-release", f"{cache}/codegraph-shared"), err)
+        _, out, err = self.run_shim("status", XDG_CACHE_HOME=str(self.root / "cache"))
+        self.assertEqual((out["RAN"], out["STORE"]), ("host-release", f"{self.home}/.cache/codegraph-shared"), err)
         _, out, err = self.run_shim("status", CODEGRAPH_BASES_STORE="/elsewhere/store")
         self.assertEqual((out["RAN"], out["STORE"]), ("host-release", "/elsewhere/store"), err)
 
-    def test_the_release_is_found_under_xdg_data_home(self) -> None:
+    def test_the_release_is_found_under_home_whatever_xdg_data_home_says(self) -> None:
+        """A pane whose XDG_DATA_HOME points elsewhere runs the copy the installer made under HOME."""
+        self.install_release()
         data = self.root / "data"
         _ = write_executable(data / "codegraph-base" / "current" / "codegraph" / "bin" / "codegraph",
-                             stand_in("host-release"))
+                             stand_in("xdg-release"))
         _, out, err = self.run_shim("status", XDG_DATA_HOME=str(data))
         self.assertEqual(out["RAN"], "host-release", err)
+
+    def test_the_launcher_runs_from_its_digest_so_a_move_of_current_cannot_mix_two_releases(self) -> None:
+        """The Legion launcher finds CodeGraph's CLI and codegraph-base beside itself, by the path it was run as. Run
+        through current, a move of current during the call would send it to another release's files."""
+        self.install_release()
+        rc, out, err = self.run_shim("status")
+        self.assertEqual((rc, out["RAN"], out["SELF"]), (0, "host-release", str(self.release)), err)
 
     def test_a_host_without_the_release_runs_the_next_codegraph_on_path_as_before(self) -> None:
         rc, out, err = self.run_shim("--version")

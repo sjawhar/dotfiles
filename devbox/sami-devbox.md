@@ -229,10 +229,13 @@ do not (spec R31): they keep a full index for each checkout.
 - `installers/codegraph-base.sh` (run by `devbox/install.sh`) copies the `/opt/codegraph` of the
   legion-worker image in its `LEGION_WORKER_IMAGE` line to
   `~/.local/share/codegraph-base/<digest>/`, and points `current` at it. While that line is empty, it
-  installs nothing. To move the pin, change that one line and run the installer on the box.
-- `shims/codegraph` runs `current/codegraph/bin/codegraph` on the host, with the store of bases in
-  `~/.cache/codegraph-shared`, on the same disk as `~/src`. In a box it runs the image's codegraph,
-  and `agentbox/Dockerfile` removes codegraph-base from the box image.
+  installs nothing. To move the pin, change that one line and run the installer on the box. To try a
+  candidate first, run it with `CODEGRAPH_BASE_INSTALL_IMAGE=<legion-worker digest>`; that trial
+  stays current until a run with a pin moves `current`.
+- `shims/codegraph` runs the launcher of the digest `current` names, with the store of bases in
+  `~/.cache/codegraph-shared`, on the same disk as `~/src`. Both paths are under HOME whatever
+  `XDG_DATA_HOME` or `XDG_CACHE_HOME` say. In a box it runs the image's codegraph, and
+  `agentbox/Dockerfile` removes codegraph-base from the box image.
 - Rollback: set the earlier digest and run the installer again. To use the codegraph on PATH again,
   remove `~/.local/share/codegraph-base/current`.
 
