@@ -6,11 +6,11 @@ Read before you certify end-to-end evidence, refresh `## Verification`, or make 
 
 What a change must prove, and the fields each `## Verification` row records, are in `opening-a-pr`'s step 4 reference (`opening-a-pr/references/proof.md`). Add to each row: the full tested sha with the base, version and configuration it ran with; the assertion that decides the scenario, not a job name; the exact command or driver; and each blind spot or blocked or skipped part, with its exact cause.
 
-A unit suite, static check, preview or unrelated green deployment is groundwork, not this proof.
+A static check, a preview, an unrelated green deployment or a unit suite that does not drive the affected path is groundwork, not this proof. A focused test or CI job that drives it, with a control, is proof.
 
 A blocked or skipped required scenario has one exception: a named blocker the person who owns the work explicitly waived. Cite that decision and its scope, report the scenario as unverified, and meet every other requirement. Do not ask them for a waiver to avoid work you can reach. An author, a reviewer or green CI cannot grant an exemption.
 
-A change that deploys is proved on an isolated development stack or a recorded throwaway probe, never in production. Infrastructure reaches production only from main after the merge; a branch may go to a development stack at any time.
+Prove a change that deploys at the smallest place where its fault shows: a focused test or CI job that drives the affected path, else an isolated development stack or a recorded throwaway probe, never in production. For behaviour only the deployment shows, name the post-deployment check, its expected result and the job that runs it, as `opening-a-pr/references/proof.md` says. Infrastructure reaches production only from main after the merge; a branch may go to a development stack at any time.
 
 ## Match the instrument to the claim
 

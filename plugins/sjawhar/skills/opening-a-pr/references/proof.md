@@ -8,9 +8,9 @@ Dispatch a fresh `deep` agent with this text:
 You did not write this code. Run the shipped code path of each behaviour the change affects: the
 real command, handler or page, not a mock of the thing that changed. A focused test or CI run
 counts when it drives that path and shows the expected result. For each check, show a control:
-put the fault back and see the check fail. Use staging or production only when only they have
-the identity, data or deploy order the behaviour needs. Report what you ran, what you saw, and
-every defect.
+put the fault back and see the check fail. Use staging or production only when the fault needs
+a condition a lower level lacks: identity, data, deploy order, or a required service or runtime.
+Report what you ran, what you saw, and every defect.
 ```
 
 ## The surface
@@ -18,9 +18,9 @@ every defect.
 - Follow the repository's workflow for the kind of change (application, infrastructure, task authoring, task queueing). One kind's checklist is not proof for another. Exercise every boundary the change crosses.
 - Every artifact has a consumer; prove it through that consumer. A skill or prompt: a fresh agent walks it. Config: apply it and observe the service. CI: trigger it. A doc: a person who did not read the diff follows it literally.
 - Use the user's own access path, not a privileged shortcut: a minted cookie is not the SSO login.
-- Test at the smallest place where the change's fault can show: a focused test or CI job that runs the shipped path, then a local or dev stack. Use staging or production only when only they have the identity, data or deploy order the behaviour needs.
+- Test at the smallest place where the change's fault can show: a focused test or CI job that runs the shipped path, then a local or dev stack. Use staging or production only when the fault needs a condition a lower level lacks: identity, data, deploy order, or a required service or runtime.
 - When the real path is hard to drive, build the test tooling, and any skill or driver the scenario needs. It is in scope.
-- Trigger code that runs only after merge before the merge, from a test or a dev stack. Check behaviour that only the deployment shows on the deployed result (`post-merge`).
+- Trigger code that runs only after merge before the merge, from a test or a dev stack. For behaviour that only the deployment shows, name in `## Verification` the post-deployment check, its expected result and the job that runs it, and read its result after the deploy (`post-merge`).
 - A step you must run by hand that the shipped product should run itself means the proof does not cover the product. Record that gap on the work's issue in Dispatch, the issue tracker the `dispatch` command writes to (`dispatch comment`), not as a GitHub issue nobody asked for, and name it in `## Verification` beside the scenario that needed the step.
 - A page or workflow: as each affected role, check each interaction the change affects and read what a user reads. Grep the e2e and spec suites for locators the change breaks, and update them.
 - Fix the findings in this change.
@@ -38,7 +38,7 @@ every defect.
 ## Merge-ready
 
 - The PR links the pre-merge proof. Without the link, do not arm auto-merge.
-- Any unverified scenario, and any open finding backed by a file, a command output or a trace, blocks readiness and merge.
+- A scenario that can run before the merge and has not, or any open finding backed by a file, a command output or a trace, blocks readiness and merge. A scenario only the deployment shows does not, once the PR names its post-deployment check, expected result and job: that is not deferral.
 - Surface not reachable: report "not merge-ready, verification blocked on X" with the failed command, do not open the PR for review, build the surface and run the scenario again.
 - Do not ask Sami to drop a scenario or to accept a proxy for one. A blocker that survives that work goes to him as a pre-merge decision.
 
@@ -48,5 +48,5 @@ every defect.
 - "Only a pin, a prompt, a doc", "too small to boot": what runs changed. Find its consumer and run it.
 - "I verified it before the last fixes": those fixes are the diff now.
 - "I disclosed the gap", "no test environment here": report not merge-ready, do not open it for review, and build the missing surface.
-- "It gets verified after the merge", "Sami wanted it fast", "separate PR", "follow-up issue?": that is deferral, and the change is unverified now. Do it now, and open no issue Sami did not ask for.
+- "It gets verified after the merge" for a case that can run before it, "Sami wanted it fast", "separate PR", "follow-up issue?": that is deferral, and the change is unverified now. Do it now, and open no issue Sami did not ask for.
 - "Nothing is actionable until you merge": usually false. Read this list again.
