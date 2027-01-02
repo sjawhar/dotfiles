@@ -126,13 +126,15 @@ echo '{"state":"unlisted"}'; exit 10
 # @FULL_BUILDS@ and the telemetry in @TELEMETRY@, files outside anything the check sets, so a test sees them whatever
 # environment the check gives. It refuses a pod step that could reach the real buckets, the metadata server or a real
 # store. While @GC_LOOP@ exists, every call starts the store's gc loop, as the release's launcher does
-# (`codegraph-base gc-loop --ensure`): when the store exists and CODEGRAPH_BASES_GC_LOOP is not off, a loop in a session
-# of its own (setsid) notes its PID in @GC_LOOP@.pids and runs while @GC_LOOP@ exists.
+# (`codegraph-base gc-loop --ensure`): when the store exists and CODEGRAPH_BASES_GC_LOOP is not off, it notes the store
+# in @GC_LOOP@.started, before it goes on, and starts a loop in a session of its own (setsid) that runs while @GC_LOOP@
+# exists.
 LAUNCHER = """#!/bin/sh
 d="$(cd "$(dirname "$0")/.." && pwd -P)"
 if [ -e "@GC_LOOP@" ] && [ -d "${CODEGRAPH_BASES_STORE:-/nonexistent}" ] \\
     && [ "${CODEGRAPH_BASES_GC_LOOP:-}" != off ]; then
-    setsid sh -c 'echo "$$" >> "$0.pids"; while [ -e "$0" ]; do sleep 0.1; done' "@GC_LOOP@" "$CODEGRAPH_BASES_STORE" \\
+    echo "$CODEGRAPH_BASES_STORE" >> "@GC_LOOP@.started"
+    setsid sh -c 'while [ -e "$0" ]; do sleep 0.1; done' "@GC_LOOP@" "$CODEGRAPH_BASES_STORE" \\
         < /dev/null > /dev/null 2>&1 &
 fi
 if [ "$1" = query ]; then
@@ -782,13 +784,13 @@ class CodegraphBaseInstaller(unittest.TestCase):
         that no process-group kill reaches. The check sets CODEGRAPH_BASES_GC_LOOP=off, so no loop starts on its scratch
         store and outlives the check."""
         self.image(DIGEST_A)
-        loop, pids = self.root / "gc-loop", self.root / "gc-loop.pids"
+        loop, started = self.root / "gc-loop", self.root / "gc-loop.started"
         loop.touch()
         try:
             result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            started = pids.read_text(encoding="utf-8").split() if pids.exists() else []
-            self.assertEqual(started, [], "the check started the store's gc loop")
+            stores = started.read_text(encoding="utf-8").split() if started.exists() else []
+            self.assertEqual(stores, [], "the check started the store's gc loop")
         finally:
             loop.unlink(missing_ok=True)
 
