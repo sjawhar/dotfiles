@@ -259,7 +259,14 @@ else
         docker pull --quiet "$image" > /dev/null
         pulled=yes
     fi
-    container="$(docker create "$image" /bin/true)"
+    # docker create prints the warnings the daemon returns with the container it made (an image platform that does not
+    # match the host's). They go through a file: on a stderr pipe nobody reads, SIGPIPE would end the docker client
+    # after the container exists and before this run has its ID to remove it. A warning that cannot be written is dropped.
+    created=0
+    container="$(docker create "$image" /bin/true 2> "$staging/create.err")" || created=$?
+    (trap '' PIPE; cat -- "$staging/create.err" >&2) || true
+    rm -f -- "$staging/create.err"
+    ((created == 0)) || exit "$created"
     docker cp "$container:/opt/codegraph" "$staging/codegraph"
     rm -f -- "$staging/codegraph/node"
     docker cp "$container:/opt/node/bin/node" "$staging/codegraph/node"

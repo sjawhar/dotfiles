@@ -50,7 +50,8 @@ printf '%s\n' "$*" >> "$DOCKER_LOG"
 case "$1 ${2:-}" in
     "image inspect") [[ -e "$FAKE_IMAGES/${3##*@sha256:}.present" ]] ;;
     "pull --quiet") : ;;
-    "create "*) [[ -d "$FAKE_IMAGES/${2##*@sha256:}" ]] || exit 1; echo "ctr-${2##*@sha256:}" ;;
+    "create "*) [[ -d "$FAKE_IMAGES/${2##*@sha256:}" ]] || exit 1; echo "ctr-${2##*@sha256:}"
+        [[ -z "${DOCKER_WARN:-}" ]] || echo "WARNING: $DOCKER_WARN" >&2 ;;
     "cp ctr-"*) src="${2#ctr-}"; digest="${src%%:*}"; cp -a "$FAKE_IMAGES/$digest${src#*:}" "$3" ;;
     "rm -f") : ;;
     "image rm") : ;;
@@ -764,6 +765,29 @@ class CodegraphBaseInstaller(unittest.TestCase):
                 removals = [call for call in self.calls() if call in ("rm -f", "image rm")]
                 self.assertEqual(removals, ["rm -f", "image rm"])
                 self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
+
+    def test_a_warning_docker_create_prints_with_the_container_reaches_stderr_and_cannot_stop_the_run(self) -> None:
+        """docker create prints the warnings the daemon returns with the container it made (an image platform that does
+        not match the host's). The warning reaches the installer's stderr; on a pipe nobody reads, it cannot stop the
+        docker client after the container exists, so the run copies the CodeGraph, removes the container, and exits 0."""
+        self.image(DIGEST_A)
+        warning = "The requested image's platform does not match the detected host platform"
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", DOCKER_WARN=warning)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.count(f"WARNING: {warning}"), 1, result.stderr)
+        shutil.rmtree(self.data, ignore_errors=True)
+        self.log.unlink(missing_ok=True)
+        unread, stderr = os.pipe()
+        os.close(unread)
+        try:
+            result = subprocess.run(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                    env=self.environment(DOCKER_WARN=warning), cwd=self.root,
+                                    stdout=subprocess.DEVNULL, stderr=stderr, check=False, timeout=60)
+        finally:
+            os.close(stderr)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("rm -f", self.calls())
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
 
     def test_a_stop_signal_to_the_process_group_does_not_stop_the_cleanup_s_docker_calls(self) -> None:
         """INT or TERM to the installer's process group while the cleanup of a run that worked removes its container or
