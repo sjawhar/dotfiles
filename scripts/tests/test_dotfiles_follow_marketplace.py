@@ -836,7 +836,8 @@ S = fake_omp.TEAM_SOURCE
 A = fake_omp.OLD_NAME
 B = fake_omp.NEW_NAME
 O = fake_omp.OTHER_NAME
-FOUR = fake_omp.TEAM_PLUGINS
+TEAM = fake_omp.TEAM_PLUGINS
+GW = fake_omp.PINNED
 FIXTURES = Path(__file__).resolve().with_name("omp-marketplace-list")
 MODE_FAILURE = "dotfiles-follow: team catalog: "
 GUARD = 120
@@ -865,9 +866,10 @@ def upgrade(ident: str) -> list[str]:
     return ["plugin", "upgrade", ident]
 
 
-def at(name: str, version: str = "0.2.0", plugins: tuple[str, ...] = FOUR) -> dict[str, str]:
-    """Installed records: each of PLUGINS as <plugin>@NAME at VERSION."""
-    return {ident: version for ident in fake_omp.ids(name, plugins)}
+def at(name: str, version: str = "0.2.0", plugins: tuple[str, ...] = TEAM) -> dict[str, str]:
+    """Installed records: each of PLUGINS as <plugin>@NAME at VERSION, and ghost-wispr at the
+    version Oh My Pi records for the commit the fake's catalog pins."""
+    return fake_omp.installed_at(name, version, plugins)
 
 
 def failure_blocks(text: str, starts) -> list[str]:
@@ -987,11 +989,13 @@ class TeamCatalogStep(unittest.TestCase):
         registrations: list[tuple[str, str]],
         catalog: str,
         versions: dict[str, str] | None = None,
+        pins: dict[str, str] | None = None,
         **state: object,
     ) -> SimpleNamespace:
         """A machine whose Oh My Pi holds INSTALLED ({ID: version}) and REGISTRATIONS, in order,
         while the team catalog is now named CATALOG and gives VERSIONS (0.2.0 for a plugin it does
-        not name); STATE is more of the fake's state."""
+        not name) and PINS ({plugin: commit}; ghost-wispr at fake_omp.PIN by default); STATE is
+        more of the fake's state."""
         self.machines += 1
         root = self.root / f"machine-{self.machines}"
         repo = root / "dotfiles"
@@ -1007,7 +1011,7 @@ class TeamCatalogStep(unittest.TestCase):
         state_path = root / "omp-state.json"
         fake_omp.write_state(state_path, {
             "registrations": [list(entry) for entry in registrations],
-            "catalogs": {S: {"name": catalog, "versions": versions or {}}},
+            "catalogs": {S: {"name": catalog, "versions": versions or {}, "pins": pins or {}}},
             **state,
         })
         log = root / "omp-calls.jsonl"
@@ -1112,10 +1116,10 @@ class TeamCatalogStep(unittest.TestCase):
         self.with_replacement(machine)
         self.assert_run(
             machine, self.mode(machine), [
-                LIST, update(A), ADD, LIST, uninstall(f"verification@{A}"),
-                uninstall(f"tasks@{A}"), install(f"verification@{B}"), install(f"tasks@{B}"),
+                LIST, update(A), ADD, LIST, uninstall(f"verification@{A}"), uninstall(f"tasks@{A}"),
+                uninstall(f"{GW}@{A}"), install(f"verification@{B}"), install(f"tasks@{B}"), install(f"{GW}@{B}"),
             ],
-            {**at(A, plugins=("engineering", "dev-infra")), **at(B, plugins=("verification", "tasks"))},
+            {**at(A, plugins=("engineering", "dev-infra")), **at(B, plugins=("verification", "tasks", GW))},
             [(A, S), (B, S)], (("keeping", f"engineering@{A}", f"dev-infra@{A}"),),
         )
 
@@ -1266,12 +1270,12 @@ class TeamCatalogStep(unittest.TestCase):
     def test_st04_a_failed_install_keeps_the_old_registration_and_the_other_installs_run(self) -> None:
         machine = self.machine(at(A), [(A, S)], B, fail={"install": [f"tasks@{B}"]})
         self.assert_run(
-            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification", "engineering", "dev-infra")),
+            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification", "engineering", "dev-infra", GW)),
             [(A, S), (B, S)], ((f"tasks@{B}", f"plugin install tasks@{B}"),),
         )
 
     def test_st05_the_next_run_ends_the_move_through_the_new_registration(self) -> None:
-        machine = self.machine(at(B, plugins=("verification", "engineering", "dev-infra")), [(A, S), (B, S)], B)
+        machine = self.machine(at(B, plugins=("verification", "engineering", "dev-infra", GW)), [(A, S), (B, S)], B)
         self.assert_run(
             machine, self.mode(machine), [LIST, update(A), update(B), install(f"tasks@{B}"), remove(A)], at(B), [(B, S)],
         )
@@ -1297,9 +1301,9 @@ class TeamCatalogStep(unittest.TestCase):
         )
 
     def other_repository_machine(self, catalog: str) -> SimpleNamespace:
-        """ST8's start: v, t and e of the team catalog A, and dev-infra of O, a catalog of another
-        repository; both registered, A first."""
-        installed = {**at(A, plugins=("verification", "tasks", "engineering")), f"dev-infra@{O}": "0.2.0"}
+        """ST8's start: v, t and e of the team catalog A with ghost-wispr, and dev-infra of O, a
+        catalog of another repository; both registered, A first."""
+        installed = {**at(A, plugins=("verification", "tasks", "engineering", GW)), f"dev-infra@{O}": "0.2.0"}
         return self.machine(installed, [(A, S), (O, fake_omp.OTHER_SOURCE)], catalog)
 
     def test_st08_a_plugin_of_another_repository_is_not_moved(self) -> None:
@@ -1317,16 +1321,16 @@ class TeamCatalogStep(unittest.TestCase):
 
     def test_st08b_a_move_keeps_a_plugin_of_another_repository_and_the_old_registration(self) -> None:
         machine = self.other_repository_machine(B)
-        three = ("verification", "tasks", "engineering")
+        held = ("verification", "tasks", "engineering", GW)
         self.assert_run(
             machine, self.mode(machine),
-            [LIST, update(A), ADD, LIST, *map(uninstall, fake_omp.ids(A, three)), *map(install, fake_omp.ids(B))],
-            {**at(B, plugins=three), f"dev-infra@{O}": "0.2.0"}, [(A, S), (O, fake_omp.OTHER_SOURCE), (B, S)],
+            [LIST, update(A), ADD, LIST, *map(uninstall, fake_omp.ids(A, held)), *map(install, fake_omp.ids(B))],
+            {**at(B, plugins=held), f"dev-infra@{O}": "0.2.0"}, [(A, S), (O, fake_omp.OTHER_SOURCE), (B, S)],
             ((f"dev-infra@{B}", f"plugin install dev-infra@{B}"),),
         )
 
     def test_st09_updates_go_in_list_order_until_one_succeeds(self) -> None:
-        machine = self.machine({f"verification@{A}": "0.2.0", **at(B, plugins=FOUR[1:])}, [(A, S), (B, S)], B)
+        machine = self.machine({f"verification@{A}": "0.2.0", **at(B, plugins=TEAM[1:])}, [(A, S), (B, S)], B)
         self.assert_run(
             machine, self.mode(machine),
             [LIST, update(A), update(B), uninstall(f"verification@{A}"), install(f"verification@{B}"), remove(A)],
@@ -1334,7 +1338,7 @@ class TeamCatalogStep(unittest.TestCase):
         )
 
     def test_st10_a_plugin_whose_old_registration_is_gone_is_moved(self) -> None:
-        installed = {f"engineering@{A}": "0.2.0", **at(B, plugins=("verification", "tasks", "dev-infra"))}
+        installed = {f"engineering@{A}": "0.2.0", **at(B, plugins=("verification", "tasks", "dev-infra", GW))}
         machine = self.machine(installed, [(B, S)], B)
         self.assert_run(
             machine, self.mode(machine), [LIST, update(B), uninstall(f"engineering@{A}"), install(f"engineering@{B}")],
@@ -1347,16 +1351,16 @@ class TeamCatalogStep(unittest.TestCase):
             machine, self.mode(machine),
             [
                 LIST, update(A), ADD, LIST, *map(uninstall, fake_omp.ids(A)),
-                *map(install, fake_omp.ids(B, ("verification", "engineering", "dev-infra"))),
+                *map(install, fake_omp.ids(B, ("verification", "engineering", "dev-infra", GW))),
             ],
-            {f"tasks@{A}": "0.2.0", **at(B, plugins=("verification", "engineering", "dev-infra"))},
+            {f"tasks@{A}": "0.2.0", **at(B, plugins=("verification", "engineering", "dev-infra", GW))},
             [(A, S), (B, S)], ((f"tasks@{A}", f"plugin uninstall tasks@{A}"),),
         )
 
     def test_st12_an_install_that_exits_0_and_installs_nothing_is_a_failure(self) -> None:
         machine = self.machine(at(A), [(A, S)], B, fail={"install_noop": [f"tasks@{B}"]})
         self.assert_run(
-            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification", "engineering", "dev-infra")),
+            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification", "engineering", "dev-infra", GW)),
             [(A, S), (B, S)], ((f"tasks@{B}", f"plugin install tasks@{B}", "exited 0"),),
         )
 
@@ -1385,6 +1389,65 @@ class TeamCatalogStep(unittest.TestCase):
             with self.subTest(run=kind):
                 machine = self.machine(at(B), [(B, S)], B)
                 self.assert_run(machine, self.run_as(kind, machine), [LIST, update(B)], at(B), [(B, S)])
+
+    def test_gw1_the_installer_installs_ghost_wispr_beside_the_four(self) -> None:
+        machine = self.machine(at(B, plugins=fake_omp.LOCKED_PLUGINS), [(B, S)], B)
+        self.assert_run(
+            machine, self.mode(machine, "--installer"), [LIST, update(B), install(f"{GW}@{B}")], at(B), [(B, S)],
+        )
+
+    def test_gw2_the_syncs_call_and_follow_install_no_ghost_wispr_where_nothing_moves(self) -> None:
+        for kind in ("F", "follow"):
+            with self.subTest(run=kind):
+                machine = self.machine(at(B, plugins=fake_omp.LOCKED_PLUGINS), [(B, S)], B)
+                self.assert_run(
+                    machine, self.run_as(kind, machine), [LIST, update(B)], at(B, plugins=fake_omp.LOCKED_PLUGINS), [(B, S)],
+                )
+
+    def test_gw3_a_change_of_name_moves_ghost_wispr_with_the_four(self) -> None:
+        for kind in ("F", "I"):
+            with self.subTest(run=kind):
+                machine = self.machine(at(A), [(A, S)], B)
+                self.assert_run(machine, self.run_as(kind, machine), fake_omp.move_calls(A, B), at(B), [(B, S)])
+
+    def test_gw4_a_change_of_name_installs_ghost_wispr_where_it_was_missing_and_ends_the_move(self) -> None:
+        four = fake_omp.LOCKED_PLUGINS
+        machine = self.machine(at(A, plugins=four), [(A, S)], B)
+        calls = [LIST, update(A), ADD, LIST, *map(uninstall, fake_omp.ids(A, four)), *map(install, fake_omp.ids(B)), remove(A)]
+        self.assert_run(machine, self.mode(machine), calls, at(B), [(B, S)])
+
+    def test_gw5_the_installer_and_follow_move_ghost_wispr_to_the_commit_the_catalog_pins_now(self) -> None:
+        pin = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b"
+        for kind in ("F", "I", "follow"):
+            with self.subTest(run=kind):
+                machine = self.machine(at(A), [(A, S)], A, pins={GW: pin})
+                run = self.run_as(kind, machine)
+                if kind == "F":
+                    self.assert_run(machine, run, [LIST, update(A)], at(A), [(A, S)])
+                else:
+                    self.assert_run(
+                        machine, run, [LIST, update(A), upgrade(f"{GW}@{A}")], {**at(A), f"{GW}@{A}": pin[:7]}, [(A, S)],
+                    )
+
+    def test_gw6_an_upgrade_that_leaves_ghost_wispr_off_the_pinned_commit_is_a_failure(self) -> None:
+        pin = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b"
+        for kind in ("I", "follow"):
+            with self.subTest(run=kind):
+                machine = self.machine(at(A), [(A, S)], A, pins={GW: pin})
+                machine.env["FAKE_OMP_VERSIONS"] = json.dumps({GW: fake_omp.PIN[:7]})
+                self.assert_run(
+                    machine, self.run_as(kind, machine), [LIST, update(A), upgrade(f"{GW}@{A}")], at(A), [(A, S)],
+                    ((f"{GW}@{A}", fake_omp.PIN[:7], pin[:7], "pins"),),
+                )
+
+    def test_gw7_a_ghost_wispr_whose_version_names_no_commit_is_left_alone(self) -> None:
+        # A manifest version of the package takes the place of the commit in Oh My Pi's record;
+        # no upgrade can then bring the record to the commit, so the step asks for none.
+        pin = "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b"
+        for kind in ("I", "follow"):
+            with self.subTest(run=kind):
+                machine = self.machine({**at(A), f"{GW}@{A}": "1.0.0"}, [(A, S)], A, pins={GW: pin})
+                self.assert_run(machine, self.run_as(kind, machine), [LIST, update(A)], {**at(A), f"{GW}@{A}": "1.0.0"}, [(A, S)])
 
     def test_full_tools_preserves_valid_uncommitted_lock_bytes(self) -> None:
         machine = self.machine(at(A), [(A, S)], A)
@@ -1440,7 +1503,8 @@ class TeamCatalogStep(unittest.TestCase):
                 os.killpg(fake, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:10])
+        move = fake_omp.move_calls(A, B)
+        self.assertEqual(self.calls(machine), move[:move.index(install(f"tasks@{B}")) + 1])
         self.assert_lock_at_head(machine)
 
     def test_st18_a_registration_spelled_as_a_url_is_the_team_catalog(self) -> None:
@@ -1494,7 +1558,8 @@ class TeamCatalogStep(unittest.TestCase):
         with unittest.mock.patch.object(FOLLOW, "MARKETPLACE_TIMEOUT", 10.0):
             run = self.follow(machine)
         self.assertLess(time.monotonic() - started, FOLLOW.MARKETPLACE_COMMAND_TIMEOUT)
-        self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:10], run.context())
+        move = fake_omp.move_calls(A, B)
+        self.assertEqual(self.calls(machine), move[:move.index(install(f"tasks@{B}")) + 1], run.context())
         self.assertTrue([block for block in run.failures if "budget" in block], run.context())
         self.assertEqual(run.code, 1)
         self.assertEqual(self.installed(machine), at(B, plugins=("verification",)))

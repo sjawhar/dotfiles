@@ -143,7 +143,7 @@ install_marketplace_plugin() {
 }
 install_team_catalog() {
     "${DOTFILES_DIR}/scripts/dotfiles-follow" --team-catalog --installer --repo "$DOTFILES_DIR" \
-        || echo "omp: the team catalog step exited $?; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2
+        || echo "omp: the team catalog step exited $?; verification, tasks, engineering, dev-infra or ghost-wispr may be missing, below the lock or off its catalog's commit (the lines above name each step that failed)" >&2
 }
 install_team_catalog
 install_marketplace_plugin theorem-labs/core-ops core-ops@core-ops

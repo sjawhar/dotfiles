@@ -50,25 +50,28 @@ What one run does:
      command would write this machine's plugins: it logs that the marketplace plugins are not
      upgraded, runs no omp command, and goes on.
      The marketplace step starts with the team catalog step (team_catalog_step). The team catalog
-     is the catalog of TEAM_CATALOG_SOURCE, and the step owns four of its plugins,
-     TEAM_CATALOG_PLUGINS (verification, tasks, engineering and dev-infra). It fetches that
-     catalog once in each run of the marketplace step, whatever the installed versions, and takes
-     the catalog's current name from the registration whose fetch succeeded (Oh My Pi names a
-     registration after its catalog). When that name changed, it moves the four: it uninstalls
+     is the catalog of TEAM_CATALOG_SOURCE, and the step owns five of its plugins,
+     TEAM_CATALOG_PLUGINS (verification, tasks, engineering, dev-infra and ghost-wispr). It fetches
+     that catalog once in each run of the marketplace step, whatever the installed versions, and
+     takes the catalog's current name from the registration whose fetch succeeded (Oh My Pi names a
+     registration after its catalog). When that name changed, it moves the five: it uninstalls
      each under the old name and installs it under the new one, and it removes the old
-     registration only when all four are on the new name, so the next run ends a move that failed
-     half way. Follow installs one of the four only to end such a move: bootstrapping stays an
-     install.sh job. With no registration of the repository and none of the four under a catalog
+     registration only when all five are on the new name, so the next run ends a move that failed
+     half way. Follow installs one of the five only to end such a move: bootstrapping stays an
+     install.sh job. With no registration of the repository and none of the five under a catalog
      name that no registration holds, the step fetches nothing and runs only
-     `plugin marketplace list`. It upgrades each of the four that is below its lock entry, with no
-     second fetch. A manifest-only engineering or dev-infra release is an exception to the lock
+     `plugin marketplace list`. It upgrades each of the five that is below its lock entry, with no
+     second fetch. One with no lock entry whose catalog entry pins a commit and gives no version
+     (ghost-wispr) is upgraded when its installed record names another commit than the pin, with
+     no upgrade for a record whose version names no commit (pinned_team_versions, at_pin).
+     A manifest-only engineering or dev-infra release is an exception to the lock
      threshold: the step installs or updates and enables agent-infra first, then upgrades the
      installed team plugin in place to that release. If agent-infra is not ready, the step
      leaves the team's installed copies alone. dotfiles-sync and installers/omp.sh run this
      same step through --team-catalog.
      Every other lock entry with one installed marketplace record gets, below its entry, a refresh
      of its catalog (`plugin marketplace update`) and `plugin upgrade`; a plugin of the team
-     catalog outside the four gets the upgrade alone, since the step fetched that catalog. A plugin
+     catalog outside the five gets the upgrade alone, since the step fetched that catalog. A plugin
      at or above its entry gets no upgrade or version failure; one below is a version failure only
      if it is still below after its upgrade, and a failed omp command is a failure whatever the
      version. Dotted-number strings compare numerically; any other pair must be equal JSON values
@@ -389,8 +392,10 @@ MARKETPLACE_COMMAND_TIMEOUT = 60.0
 MARKETPLACE_TIMEOUT = 300.0
 
 TEAM_CATALOG_SOURCE = "theorem-labs/verification-skills"
-TEAM_CATALOG_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
+TEAM_CATALOG_PLUGINS = ("verification", "tasks", "engineering", "dev-infra", "ghost-wispr")
 RETIRED_TEAM_PLUGINS = ("engineering", "dev-infra")
+COMMIT_PIN = re.compile(r"[0-9a-f]{7,40}")
+COMMIT_VERSION = re.compile(r"[0-9a-f]{7}")
 REPLACEMENT_SOURCE = "theorem-labs/agent-infra"
 REPLACEMENT_NAME = "agent-infra"
 REPLACEMENT_ID = f"{REPLACEMENT_NAME}@{REPLACEMENT_NAME}"
@@ -517,6 +522,20 @@ def below_lock(ident: str, have: object, want: object, lock: Path) -> str:
     if not isinstance(want, str):
         return f"{display_path(lock)} records {json.dumps(want)} for {ident}, which is not a version string."
     return f"{ident} is {have or 'not installed'}, below {want}, the lowest version {display_path(lock)} records."
+
+
+def at_pin(have: object, pin: str) -> bool:
+    """Whether HAVE, an installed record's version, needs no upgrade to PIN, the short form of the
+    commit its catalog entry pins: HAVE is PIN, or a version string that names no commit. Oh My Pi
+    records the version of the package's own manifest, when it has one, in place of the commit, and
+    no upgrade can then make the record name the commit."""
+    return isinstance(have, str) and (have == pin or COMMIT_VERSION.fullmatch(have) is None)
+
+
+def not_at_pin(ident: str, have: object, pin: str, catalog: str) -> str:
+    """Why ID, installed at HAVE, is not at PIN, the short form of the commit its entry in the team
+    catalog CATALOG pins (at_pin is false)."""
+    return f"{ident} is {have or 'not installed'}, not {pin}, the commit that the team catalog {catalog} pins for it."
 
 
 def installed_version(records: list) -> object:
@@ -651,6 +670,25 @@ def retired_team_versions(plugins: Path, name: str) -> dict[str, str]:
                 raise ValueError(f"manifest-only plugin {plugin}@{name} has no catalog version")
             retired[plugin] = version
     return retired
+
+
+def pinned_team_versions(plugins: Path, name: str) -> dict[str, str]:
+    """{plugin: version} for each plugin of TEAM_CATALOG_PLUGINS whose entry in the fetched catalog
+    NAME pins a commit (`source.sha`) and gives no version. The version is the one Oh My Pi records
+    for such an install when the package's own manifest gives none: the commit's first seven
+    characters. No lock version can hold a plugin at a commit, since commits have no order, so the
+    team catalog step holds the record equal to this version instead."""
+    _root, entries = cached_catalog(plugins, name)
+    pinned = {}
+    for plugin in TEAM_CATALOG_PLUGINS:
+        entry = entries.get(plugin)
+        if not isinstance(entry, dict) or entry.get("version") is not None:
+            continue
+        source = entry.get("source")
+        sha = source.get("sha") if isinstance(source, dict) else None
+        if isinstance(sha, str) and COMMIT_PIN.fullmatch(sha):
+            pinned[plugin] = sha[:7]
+    return pinned
 
 
 def omp_marketplace_registry() -> Path:
@@ -813,7 +851,7 @@ class TeamCatalog:
 
     def owns(self, catalog: str) -> bool:
         """True when CATALOG, the catalog name of an installed ID, is the name of a registration of
-        the team catalog or of no registration: one of the four installed under it is the step's."""
+        the team catalog or of no registration: one of the five installed under it is the step's."""
         return catalog in self.registrations or catalog not in self.registered
 
 
@@ -845,13 +883,14 @@ def team_catalog_step(
     """The marketplace step of the team catalog of TEAM_CATALOG_SOURCE: fetch it, and move the
     plugins of TEAM_CATALOG_PLUGINS to its current name when that name changed.
 
-    INSTALL installs each of the four that is not installed under the current name
+    INSTALL installs each of the five that is not installed under the current name
     (installers/omp.sh's call); without it the step installs one only to end a move. UPGRADE runs
-    `plugin upgrade` for one below its lock entry. OMP is the omp command, run in REPO with
-    OMP_PROFILE, PI_PROFILE and PI_CODING_AGENT_DIR dropped from its environment when
-    CLEAR_PROFILES, and ENVIRONMENT added. Each command's limit is the smallest of TIMEOUT (when
-    given), its own limit and the time left before DEADLINE (monotonic). The step writes the lock
-    only to take one entry out of an install's way; its caller puts the lock back."""
+    `plugin upgrade` for one below its lock entry, or off the commit its catalog entry pins
+    (pinned_team_versions). OMP is the omp command, run in REPO with OMP_PROFILE, PI_PROFILE and
+    PI_CODING_AGENT_DIR dropped from its environment when CLEAR_PROFILES, and ENVIRONMENT added.
+    Each command's limit is the smallest of TIMEOUT (when given), its own limit and the time left
+    before DEADLINE (monotonic). The step writes the lock only to take one entry out of an
+    install's way; its caller puts the lock back."""
     result = TeamCatalog()
     skip = marketplace_skip_file()
     try:
@@ -1174,6 +1213,7 @@ def team_catalog_step(
         moving = bool(to_move or old_names)
 
         retired = retired_team_versions(installed_path.parent, current)
+        pinned = pinned_team_versions(installed_path.parent, current)
         blocked = [ident for ident in to_move if ident.rpartition("@")[0] in retired]
         kept = {ident.rpartition("@")[0] for ident in blocked}
         if any(
@@ -1267,14 +1307,15 @@ def team_catalog_step(
                     if updated.get("enabled", True) != record.get("enabled", True):
                         raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` changed its enabled state")
                     continue
-                if plugin not in wanted or not (upgrade or ident in installed_now):
+                pin = None if plugin in wanted else pinned.get(plugin)
+                if (pin is None and plugin not in wanted) or not (upgrade or ident in installed_now):
                     continue
-                want = wanted[plugin].get("version")
+                want = pin if pin is not None else wanted[plugin].get("version")
                 if not want:
                     result.failures.append(no_committed_version(plugin, lock))
                     continue
                 have = installed_version(holding[ident])
-                if version_at_least(have, want):
+                if at_pin(have, pin) if pin is not None else version_at_least(have, want):
                     continue
                 if upgrade:
                     code, out, err = run(["plugin", "upgrade", ident], MARKETPLACE_COMMAND_TIMEOUT)
@@ -1282,7 +1323,9 @@ def team_catalog_step(
                         result.failures.append(f"{ident}: `omp plugin upgrade {ident}` exited {code}:\n{tail(out + err)}")
                         continue
                     have = installed_version(read_installed().get(ident, []))
-                if not version_at_least(have, want):
+                if pin is not None and not at_pin(have, pin):
+                    result.failures.append(not_at_pin(ident, have, pin, current))
+                elif pin is None and not version_at_least(have, want):
                     result.failures.append(below_lock(ident, have, want, lock))
             except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
                 result.failures.append(f"{plugin}: cannot install marketplace pin: {error}")
@@ -1346,10 +1389,11 @@ def install_marketplace_plugins(
 ) -> str:
     """Return why an installed marketplace pin is missing; restore the managed lock afterward.
 
-    The four plugins of the team catalog are team_catalog_step's: it fetches the catalog, moves
-    them on a change of its name and upgrades one below its entry. The loop gives every other
-    installed lock entry below its entry an update of its catalog and an upgrade, but a plugin of
-    the team catalog outside the four only the upgrade, since the step fetched that catalog."""
+    The five plugins of the team catalog are team_catalog_step's: it fetches the catalog, moves
+    them on a change of its name and upgrades one below its entry or off its catalog's commit. The
+    loop gives every other installed lock entry below its entry an update of its catalog and an
+    upgrade, but a plugin of the team catalog outside the five only the upgrade, since the step
+    fetched that catalog."""
     if omp_profile_is_legion() and not (target and target.claude):
         return "omp plugin commands are not run because the machine profile is legion."
     plugins = repo / "omp/plugins"
@@ -1466,11 +1510,11 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
 
     Without INSTALLER it is scripts/dotfiles-sync's call: it stops on a machine profile of legion,
     runs REPO's shims/omp with no OMP_PROFILE, PI_PROFILE or PI_CODING_AGENT_DIR, and installs one
-    of the four only to end a move. With INSTALLER it is installers/omp.sh's call: omp from PATH
-    with the environment as given, an install of each of the four that is missing and an upgrade
-    of one below the lock. Notes go to stdout and each failure to stderr, its first line starting
-    `dotfiles-follow: team catalog: ` and omp's last lines indented under it. Returns 1 after a
-    failure, else 0.
+    of the five only to end a move. With INSTALLER it is installers/omp.sh's call: omp from PATH
+    with the environment as given, an install of each of the five that is missing and an upgrade
+    of one below the lock or off its catalog's commit. Notes go to stdout and each failure to
+    stderr, its first line starting `dotfiles-follow: team catalog: ` and omp's last lines indented
+    under it. Returns 1 after a failure, else 0.
 
     The step puts back the lock's original bytes, including any uncommitted edit.
     SIGTERM (`timeout` in the sync's
@@ -2199,8 +2243,8 @@ def main() -> int:
         action="store_true",
         help=(
             "with --team-catalog, as installers/omp.sh calls it: omp from PATH with the environment as"
-            " given and no stop on a legion profile; install each of the four plugins that is missing"
-            " and upgrade one below the lock"
+            " given and no stop on a legion profile; install each of the five plugins that is missing"
+            " and upgrade one below the lock or off its catalog's commit"
         ),
     )
     options = parser.parse_args()
