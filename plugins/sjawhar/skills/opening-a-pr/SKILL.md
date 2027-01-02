@@ -5,7 +5,7 @@ description: "Use when about to open a pull request or change an open one's head
 
 # Opening a PR
 
-Do every step, in order, on every change. A skill named in a step (`analyze`, `updating-docs`, `pr-preflight`, `landing-a-pr`) supplies that step's mechanics and never replaces the step. The diff sets how much evidence a step needs, through the scenarios it affects (step 4); it never sets how many steps you do. "Later" means after the step 4 proof and before human review, never after the merge. Read each step's reference at that step, not from memory: the references change.
+Do every step, in order, on every change. A skill named in a step (`analyze`, `updating-docs`, `pr-preflight`, `landing-a-pr`) supplies that step's mechanics and never replaces the step. The diff sets how much evidence a step needs, through the scenarios it affects (step 4); it never sets how many steps you do. "Later" means after the step 4 proof and before human review, never after the merge; only a `POST-DEPLOY` scenario (step 4) is read after the deploy. Read each step's reference at that step, not from memory: the references change.
 
 Steps 2, 4 and 6 each use a fresh, strong agent: it did not write the change, it runs a strong model rather than a cheap one (`using-subagents`), and it is from a different model family than the author's where your stream's brief permits one. Your stream's brief is the standing instructions your stream's agents work from (the task this session started from names it). It maps each capability to an agent type, for example `oracle` for review and `deep` for proof; a Claude-only brief gets a fresh Claude.
 

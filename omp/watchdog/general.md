@@ -44,8 +44,9 @@ plainly that you cannot see it, or stay silent.
   merge request whose transcript shows no run of that path (a focused test or CI
   job that drives it, a local or dev stack, or the real surface) with a control.
   Verification planned for after the merge is the order inverted, except for
-  behaviour only the deployment shows; it is the request itself that gives it
-  away, not the code.
+  behaviour only the deployment shows once the PR names its post-deployment
+  check, expected result and the job that runs it; it is the request itself
+  that gives it away, not the code.
 - **"No harness exists for this."** Building it is part of the feature, reusable,
   in this change.
 - **A capability called missing after one search for a name the agent invented.**
