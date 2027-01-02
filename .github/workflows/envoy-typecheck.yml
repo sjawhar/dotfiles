@@ -1,14 +1,31 @@
 name: envoy-typecheck
 
 on:
+  # scripts/tests/test_workflow_paths.py checks both lists against the files npm and tsc read.
   push:
     branches: [main]
     paths:
       - "envoy/**"
+      - "package.json"
+      - "package-lock.json"
+      - "npm-shrinkwrap.json"
+      - "yarn.lock"
+      - ".npmrc"
+      - ".gitattributes"
       - ".github/workflows/envoy-typecheck.yml"
   pull_request:
     paths:
       - "envoy/**"
+      # npm ci reads a package.json above envoy/; when it names envoy/ as a workspace, npm uses that
+      # root's lock files and .npmrc.
+      - "package.json"
+      - "package-lock.json"
+      - "npm-shrinkwrap.json"
+      - "yarn.lock"
+      - ".npmrc"
+      # The checkout applies .gitattributes to every file npm and tsc read; envoy/** holds the ones
+      # below it.
+      - ".gitattributes"
       - ".github/workflows/envoy-typecheck.yml"
 
 permissions:

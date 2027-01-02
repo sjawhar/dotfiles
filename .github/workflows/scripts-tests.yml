@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+  # No path filter: test_omp_pin_named_install.py reads every tracked file, and other tests run the
+  # scripts from a copy of the whole checkout.
   pull_request:
 
 permissions:

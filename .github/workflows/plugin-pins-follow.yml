@@ -1,20 +1,37 @@
 # Moves the pi-* plugin pins (pi-envoy, pi-dispatch, pi-legion, claude-envoy) to their newest
 # releases through one pull request from plugin-pins/follow, tells the owner's proxy when it is green
 # (plugin-pins-ready.yml), and merges it once a code owner approved its head: scripts/plugin-pins-follow.
-# A pull request that changes the script or these workflows runs a dry pass, which moves and installs
-# but pushes, opens and merges nothing.
+# A pull request that changes the script, these workflows or a file the dry pass reads runs a dry
+# pass, which moves and installs but pushes, opens and merges nothing.
 name: plugin-pins-follow
 
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+  # scripts/tests/test_workflow_paths.py checks this list against the files the dry pass reads.
   pull_request:
     paths:
       - scripts/plugin-pins-follow
       - scripts/tests/test_plugin_pins_follow.py
       - .github/workflows/plugin-pins-follow.yml
       - .github/workflows/plugin-pins-ready.yml
+      # The pass reads the code owners and the pins, and installs the pins with bun in omp/plugins/,
+      # which also reads a package.json above it that can make a workspace root, and that root's
+      # bun.lock (once such a root exists, the test also requires its configuration and members).
+      - .github/CODEOWNERS
+      - .claude/settings.json
+      - omp/plugins/**
+      - omp/package.json
+      - package.json
+      - omp/bun.lock
+      - bun.lock
+      # The checkout applies these to the files above (line endings, encoding).
+      - .gitattributes
+      - .claude/.gitattributes
+      - .github/.gitattributes
+      - omp/.gitattributes
+      - scripts/.gitattributes
 
 permissions: {}
 

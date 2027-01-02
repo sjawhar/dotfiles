@@ -3,6 +3,7 @@ name: omp-extensions-test
 on:
   # plugin-pins-follow starts it on plugin-pins/follow: a push by GitHub Actions starts no workflow.
   workflow_dispatch:
+  # scripts/tests/test_workflow_paths.py checks both lists against the files the tests read.
   push:
     branches: [main]
     paths:
@@ -15,6 +16,27 @@ on:
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "omp/plugins/package.json"
+      - "agent-secrets/broker-url.sh"
+      - "agent-secrets/broker.env"
+      - "bunfig.toml"
+      - "package.json"
+      - "omp/package.json"
+      - "tsconfig.json"
+      - "jsconfig.json"
+      - "omp/tsconfig.json"
+      - "omp/jsconfig.json"
+      - ".env"
+      - ".env.test"
+      - ".env.test.local"
+      - ".gitattributes"
+      - "agent-secrets/.gitattributes"
+      - "omp/.gitattributes"
+      - "omp/plugins/.gitattributes"
+      - "plugins/.gitattributes"
+      - "plugins/sjawhar/.gitattributes"
+      - "plugins/sjawhar/skills/.gitattributes"
+      - "plugins/sjawhar/skills/sdd/.gitattributes"
+      - "scripts/.gitattributes"
       - ".github/workflows/omp-extensions-test.yml"
   pull_request:
     paths:
@@ -27,6 +49,33 @@ on:
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "omp/plugins/package.json"
+      # session-env.ts runs the broker client through these two.
+      - "agent-secrets/broker-url.sh"
+      - "agent-secrets/broker.env"
+      # bun test reads these when they exist: its configuration, the TypeScript configuration its
+      # resolver reads (jsconfig.json where a directory has no tsconfig.json), and the .env files
+      # whose variables the tests see.
+      - "bunfig.toml"
+      - "package.json"
+      - "omp/package.json"
+      - "tsconfig.json"
+      - "jsconfig.json"
+      - "omp/tsconfig.json"
+      - "omp/jsconfig.json"
+      - ".env"
+      - ".env.test"
+      - ".env.test.local"
+      # The checkout applies these to every file the tests read (line endings, encoding): those of
+      # each directory above a file the tests read.
+      - ".gitattributes"
+      - "agent-secrets/.gitattributes"
+      - "omp/.gitattributes"
+      - "omp/plugins/.gitattributes"
+      - "plugins/.gitattributes"
+      - "plugins/sjawhar/.gitattributes"
+      - "plugins/sjawhar/skills/.gitattributes"
+      - "plugins/sjawhar/skills/sdd/.gitattributes"
+      - "scripts/.gitattributes"
       - ".github/workflows/omp-extensions-test.yml"
 
 permissions:
@@ -47,5 +96,6 @@ jobs:
           mkdir -p omp/plugins/node_modules/@sjawhar/pi-envoy
           curl -fsSL "https://registry.npmjs.org/@sjawhar/pi-envoy/-/pi-envoy-${version}.tgz" |
             tar -xz --strip-components=1 -C omp/plugins/node_modules/@sjawhar/pi-envoy
+      # The ./ makes bun read a path: without it, bun runs each test file whose path contains the text.
       - name: bun test
-        run: bun test omp/extensions/__tests__/
+        run: bun test ./omp/extensions/__tests__/
