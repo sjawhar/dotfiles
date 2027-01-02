@@ -36,8 +36,18 @@ exit 75
 """)
         _ = write_executable(self.root / "bin/mise", """#!/bin/bash
 /bin/cat >/dev/null
-[[ $* == 'which -C / envoy --tool envoy' && $MISE_GLOBAL_CONFIG_FILE == "$TEST_CONFIG" ]] || exit 99
-printf '%s\n' "$TEST_BINARY"
+[[ $MISE_GLOBAL_CONFIG_FILE == "$TEST_CONFIG" ]] || exit 99
+case "$*" in
+    'which -C / envoy --tool envoy')
+        [[ -x "$TEST_BINARY" ]] || exit 1
+        printf '%s\n' "$TEST_BINARY"
+        ;;
+    'install -C / envoy')
+        mv -- "$TEST_ARCHIVE" "$TEST_BINARY" || exit 1
+        echo "mise installed envoy"
+        ;;
+    *) exit 99 ;;
+esac
 """)
         self.env = {
             "HOME": str(self.root),
@@ -52,6 +62,16 @@ printf '%s\n' "$TEST_BINARY"
         result = self.launch([str(self.command), *args], cwd=self.root, env=self.env, input="two\nlines\n")
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [*args, "two", "lines"])
+
+    def test_installs_the_checkout_pin_on_first_use(self) -> None:
+        pinned = Path(self.env["TEST_BINARY"])
+        archive = pinned.rename(self.root / "archived-envoy")
+        env = {**self.env, "TEST_ARCHIVE": str(archive)}
+        args = ["session", "send", "11111111-1111-4111-8111-111111111111", "--message-file", "-"]
+        result = self.launch([str(self.command), *args], cwd=self.root, env=env, input="first call\n")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [*args, "first call"])
+        self.assertTrue(pinned.is_file())
 
     def test_rejects_resolution_to_the_shim_itself(self) -> None:
         self.assertTrue(self.shim.is_file(), "the Envoy shim must exist")
