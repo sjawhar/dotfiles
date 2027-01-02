@@ -60,23 +60,29 @@ exit "$rc"
 STOCK_CLI = ('#!/bin/sh\nDIR="$(cd "$(dirname "$0")/.." && pwd)"\n'
              'exec "$DIR/node" "$DIR/lib/dist/bin/codegraph.js" "$@"\n')
 # Node: it caches compiled code in $TMPDIR/node-compile-cache unless NODE_DISABLE_COMPILE_CACHE=1, as the real one does
-# for CodeGraph's CLI, and it fails when the script it runs is missing.
+# for CodeGraph's CLI, and it fails when the script it runs is missing. --version prints the version and exits with the
+# image's version_exit.
 NODE = """#!/bin/sh
 [ "${NODE_DISABLE_COMPILE_CACHE:-}" = 1 ] || mkdir -p "${TMPDIR:-/tmp}/node-compile-cache"
 [ -f "$1" ] || { echo "Error: Cannot find module '$1'" >&2; exit 1; }
-[ "$2" = --version ] && printf '%s\\n' "$FAKE_VERSION"
+if [ "$2" = --version ]; then printf '%s\\n' "$FAKE_VERSION"; exit @VERSION_EXIT@; fi
 """
 # The repositories whose checkouts start from a base (spec R7); the stand-in config lists one per line.
 LISTED = ("github.com/cybermonklabs/legion", "github.com/theorem-labs/agent-infra")
 # codegraph-base: it reads its config.json beside itself, or CODEGRAPH_BASE_CONFIG; classify says listed (0) for a
 # checkout whose origin the config names (in any case, as the real one reads it), unlisted (10) otherwise, and error
-# (2) with no config. While @HOLD@ exists, classify first makes @HOLD@.held and waits.
+# (2) with no config. While @HOLD@ exists, classify first makes @HOLD@.held (its PID) and waits; while
+# @HOLD@.stubborn exists too, it outlives TERM, and notes each TERM in @HOLD@.term.
 CODEGRAPH_BASE = """#!/bin/sh
 d="$(cd "$(dirname "$0")" && pwd -P)"
 config="${CODEGRAPH_BASE_CONFIG:-$d/config.json}"
 [ -f "$config" ] || { echo '{"state":"error"}'; exit 2; }
 [ "$1" = classify ] || exit 2
-[ ! -e "@HOLD@" ] || { echo "$$" > "@HOLD@.held"; while [ -e "@HOLD@" ]; do sleep 0.1; done; }
+[ ! -e "@HOLD@" ] || {
+    [ ! -e "@HOLD@.stubborn" ] || trap ': > "@HOLD@.term"' TERM
+    echo "$$" > "@HOLD@.held"
+    while [ -e "@HOLD@" ]; do sleep 0.1; done
+}
 origin="$(git -C "$2" remote get-url origin 2> /dev/null)" || { echo '{"state":"unlisted"}'; exit 10; }
 origin="github.com/${origin#https://github.com/}"
 if grep -qix "${origin%.git}" "$config"; then echo '{"state":"listed"}'; exit 0; fi
@@ -172,7 +178,7 @@ class CodegraphBaseInstaller(unittest.TestCase):
 
     def image(self, digest: str, *, with_base: bool = True, with_cli: bool = True, with_intercept: bool = True,
               with_config: bool = True, with_engine: bool = True, with_parser: bool = True, version: str = "1.6.4",
-              present: bool = False,
+              present: bool = False, version_exit: int = 0,
               repositories: tuple[str, ...] = LISTED, missing: str = "CodeGraph base: base-missing") -> None:
         """A stand-in legion-worker image: /opt/codegraph as worker.Dockerfile lays it out, and /opt/node."""
         opt = self.images / digest / "opt"
@@ -205,17 +211,22 @@ class CodegraphBaseInstaller(unittest.TestCase):
                 _ = (cg / "libexec" / "codegraph-base" / "lib" / "intercept.mjs").write_text("// pod step\n",
                                                                                             encoding="utf-8")
             (cg / "bin" / "codegraph-base").symlink_to("../libexec/codegraph-base/codegraph-base")
-        executable(opt / "node" / "bin" / "node", NODE.replace("$FAKE_VERSION", version))
+        executable(opt / "node" / "bin" / "node",
+                   NODE.replace("$FAKE_VERSION", version).replace("@VERSION_EXIT@", str(version_exit)))
         if present:
             (self.images / f"{digest}.present").touch()
 
-    def installer(self, pin: str) -> Path:
-        """A copy of the installer with PIN as its LEGION_WORKER_IMAGE line, beside the real lib.sh."""
+    def installer(self, pin: str, patch: tuple[str, str] | None = None) -> Path:
+        """A copy of the installer with PIN as its LEGION_WORKER_IMAGE line, beside the real lib.sh. PATCH, when given,
+        replaces its first text, which must be there, with its second."""
         text = INSTALLER.read_text(encoding="utf-8")
         self.assertEqual(len(PIN.findall(text)), 1, "the installer has not exactly one LEGION_WORKER_IMAGE= line")
         copy = self.root / "dotfiles" / "installers" / "codegraph-base.sh"
         copy.parent.mkdir(parents=True, exist_ok=True)
         _ = shutil.copy(DOTFILES / "installers" / "lib.sh", copy.parent / "lib.sh")
+        if patch is not None:
+            self.assertIn(patch[0], text, "the installer no longer holds the text the patch replaces")
+            text = text.replace(patch[0], patch[1], 1)
         executable(copy, PIN.sub(lambda _: f"LEGION_WORKER_IMAGE={pin}", text))
         return copy
 
@@ -346,7 +357,8 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.image(DIGEST_A)
         self.assertEqual(self.install(f"{REPOSITORY}@sha256:{DIGEST_A}").returncode, 0)
         for name, make in (("no CLI script", lambda: self.image(DIGEST_B, with_cli=False)),
-                           ("a blank version", lambda: self.image(DIGEST_B, version="   "))):
+                           ("a blank version", lambda: self.image(DIGEST_B, version="   ")),
+                           ("a version and exit 7", lambda: self.image(DIGEST_B, version_exit=7))):
             with self.subTest(name):
                 shutil.rmtree(self.images / DIGEST_B, ignore_errors=True)
                 make()
@@ -519,24 +531,24 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_a_run_stopped_during_its_check_stops_the_check_and_leaves_no_scratch(self) -> None:
-        """A run stopped by SIGTERM, to its process group or to the installer alone, while a check runs: the installer
-        exits at once, the check's process (in the process group `timeout` makes) stops, and no scratch is left."""
+        """A run stopped by SIGTERM while a check runs, to its process group, to the installer alone, or to the
+        installer between the start of the check and the moment it keeps the check's PID (a pause put there in a
+        copy): the installer exits, the check's process (in the process group `timeout` makes) stops, and no scratch is
+        left."""
         self.image(DIGEST_A)
         hold, held = self.root / "hold", self.root / "hold.held"
-        for target in ("process group", "installer"):
+        pause = (") &\n    probe_pid=$!", ") &\n    sleep 0.5\n    probe_pid=$!")
+        for target in ("process group", "installer", "installer, before the PID is kept"):
             with self.subTest(target):
                 shutil.rmtree(self.data, ignore_errors=True)
                 held.unlink(missing_ok=True)
                 hold.touch()
-                process = subprocess.Popen(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
-                                           env=self.environment(), cwd=self.root, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, start_new_session=True)
+                copy = self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}", pause if "before" in target else None)
+                process = subprocess.Popen(["bash", str(copy)], env=self.environment(), cwd=self.root,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
                 try:
-                    deadline = time.monotonic() + 30
-                    while not (held.exists() and held.read_text(encoding="utf-8").strip()) \
-                            and process.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    check = int(held.read_text(encoding="utf-8"))
+                    check = self.held_check(process)
                     if target == "process group":
                         os.killpg(process.pid, signal.SIGTERM)
                     else:
@@ -549,6 +561,45 @@ class CodegraphBaseInstaller(unittest.TestCase):
                         process.kill()
                         _ = process.wait()
                 self.assertEqual(sorted(p.name for p in self.data.iterdir()), [], "the stopped run left its scratch")
+
+    def test_a_second_stop_signal_does_not_cut_the_cleanup_short(self) -> None:
+        """A check that outlives TERM is killed 10 s later (timeout -k), and a second TERM to the installer while its
+        cleanup waits for that check changes nothing: the check stops, and the scratch, the staging copy and the
+        container go."""
+        self.image(DIGEST_A)
+        hold, term, stubborn = self.root / "hold", self.root / "hold.term", self.root / "hold.stubborn"
+        hold.touch()
+        stubborn.touch()
+        process = subprocess.Popen(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                   env=self.environment(), cwd=self.root, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            check = self.held_check(process)
+            os.kill(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 10
+            while not term.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(term.exists(), "the cleanup did not send the check TERM")
+            os.kill(process.pid, signal.SIGTERM)
+            self.assertNotEqual(process.wait(timeout=30), 0)
+            self.assertTrue(gone(check), "the check's process still runs after the installer exited")
+        finally:
+            hold.unlink(missing_ok=True)
+            stubborn.unlink(missing_ok=True)
+            if process.poll() is None:
+                process.kill()
+                _ = process.wait()
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), [], "the stopped run left its scratch or staging")
+        self.assertIn("rm -f", self.calls(), "the container was not removed")
+
+    def held_check(self, process: subprocess.Popen[bytes]) -> int:
+        """The PID of the check that the stand-in codegraph-base holds, once it is held."""
+        held = self.root / "hold.held"
+        deadline = time.monotonic() + 30
+        while not (held.exists() and held.read_text(encoding="utf-8").strip()) \
+                and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return int(held.read_text(encoding="utf-8"))
 
     def test_the_copy_goes_under_home_whatever_xdg_data_home_says(self) -> None:
         """shims/codegraph looks under HOME only, so a run from a pane with another XDG_DATA_HOME serves every

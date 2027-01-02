@@ -51,25 +51,41 @@ dest="$root/$digest"
 probe_path=/usr/bin:/bin
 # The repositories whose checkouts start from a base (spec R7); a release must list both.
 listed_repositories=(github.com/cybermonklabs/legion github.com/theorem-labs/agent-infra)
-probe="" probe_pid=""
+probe="" probe_pid="" launching="" stopping=""
 
 # in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): the system's PATH; HOME, TMPDIR, the build
 # lock and the store inside the probe; no Node compile cache, telemetry or update check; no metadata server and an
 # empty file:// bucket; no git configuration or GIT_* setting of the caller, and git looks no higher than the probe;
-# stdin from /dev/null; at most 120 s. CMD runs under `timeout`, in a process group of its own, as a job whose PID is
-# probe_pid while it runs: a signal to the installer ends the `wait` at once, and the EXIT trap stops that job.
+# stdin from /dev/null; at most 120 s, and a KILL 10 s after a TERM it does not end on. CMD runs under `timeout`, in a
+# process group of its own, as a job whose PID is probe_pid while it runs: a stop signal that comes before that PID is
+# kept waits until it is, a signal to the installer ends the `wait` at once, and the EXIT trap stops that job.
 in_probe() {
     local dir="$1" status=0
     shift
+    launching=yes
     (cd "$dir" && PATH="$probe_path" && exec env -i PATH="$probe_path" HOME="$probe/home" TMPDIR="$probe/tmp" \
         LANG=C.UTF-8 NODE_DISABLE_COMPILE_CACHE=1 DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 \
         CODEGRAPH_BASES_METADATA=off CODEGRAPH_BASES_BACKEND="file://$probe/buckets" \
         CODEGRAPH_BASES_STORE="$probe/store" GIT_CEILING_DIRECTORIES="$probe" GIT_CONFIG_NOSYSTEM=1 \
-        GIT_CONFIG_GLOBAL=/dev/null timeout 120 "$@" < /dev/null) &
+        GIT_CONFIG_GLOBAL=/dev/null timeout -k 10 120 "$@" < /dev/null) &
     probe_pid=$!
+    launching=""
+    [[ -z "$stopping" ]] || stop "$stopping"
     wait "$probe_pid" || status=$?
     probe_pid=""
     return "$status"
+}
+
+# stop STATUS: the stop signals' trap. While in_probe starts a check and has not kept its PID yet, it notes STATUS and
+# in_probe stops when it has. Otherwise it ignores further stop signals, so that they cannot cut the cleanup short, and
+# exits with STATUS, which runs the EXIT trap.
+stop() {
+    if [[ -n "$launching" ]]; then
+        stopping="$1"
+        return
+    fi
+    trap '' HUP INT TERM
+    exit "$1"
 }
 
 # checkout NAME ORIGIN FILE TEXT: a scratch checkout $probe/NAME, whose origin is ORIGIN, of one committed FILE.
@@ -140,11 +156,12 @@ check_copy() {
             || failed="codegraph-base classify of a scratch checkout of $repository exited $rc, not 0 (listed)"
     done
     if [[ -z "$failed" ]]; then
-        in_probe "$probe/empty" "$copy/libexec/codegraph" --version > "$probe/version.out" 2> /dev/null || true
+        rc=0
+        in_probe "$probe/empty" "$copy/libexec/codegraph" --version > "$probe/version.out" 2> /dev/null || rc=$?
         version="$(< "$probe/version.out")"
-        if [[ ! "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
-            failed="CodeGraph CLI does not answer --version with a version: its lib/dist/bin/codegraph.js is missing,"
-            failed+=" or its Node does not run on this host"
+        if ((rc != 0)) || [[ ! "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
+            failed="CodeGraph CLI does not answer --version with a version and exit 0 (it exited $rc): its"
+            failed+=" lib/dist/bin/codegraph.js is missing, or its Node does not run on this host"
         fi
     fi
     # The pod step names the repository as the config spells it, and GitHub names are not case-sensitive.
@@ -182,6 +199,7 @@ check_copy() {
 
 staging="" container="" pulled=no
 cleanup() {
+    trap '' HUP INT TERM
     if [[ -n "$probe_pid" ]]; then
         kill -TERM "$probe_pid" 2> /dev/null || true
         wait "$probe_pid" 2> /dev/null || true
@@ -193,10 +211,10 @@ cleanup() {
     rm -f -- "$root/.current.$$"
 }
 trap cleanup EXIT
-# A run that is stopped still removes its scratch: each of these exits, and the EXIT trap runs.
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# A run that is stopped still removes its scratch and stops its check: stop exits, and the EXIT trap runs.
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
 
 if [[ -e "$dest" || -L "$dest" ]]; then
     check_copy "$dest" || {
