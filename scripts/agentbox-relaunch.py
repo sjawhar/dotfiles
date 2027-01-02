@@ -244,12 +244,12 @@ def reported_ended(m: dict[str, object]) -> set[str] | None:
     report = details if m.get("toolName") == "wait" else message(details.get("proc"))
     if report.get("op") not in ("wait", "cancel") or not isinstance(report.get("jobs"), list):
         return None
-    ended = {key for row in items(report["jobs"])
-             if isinstance(key := message(row).get("id"), str) and message(row).get("status") in ("completed", "failed", "cancelled")}
+    rows = {key: message(row).get("status") for row in items(report["jobs"]) if isinstance(key := message(row).get("id"), str)}
+    ended = {key for key, status in rows.items() if status in ("completed", "failed", "cancelled")}
     # A kill of a job omp has already evicted reports no row for it, only "already_completed" (proc-protocol.ts).
     cancelled = report.get("cancelled")
     ended.update(key for row in (cast(list[object], cancelled) if isinstance(cancelled, list) else [])
-                 if isinstance(key := message(row).get("id"), str) and message(row).get("status") == "already_completed")
+                 if isinstance(key := message(row).get("id"), str) and key not in rows and message(row).get("status") == "already_completed")
     return ended
 
 

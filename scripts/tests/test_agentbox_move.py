@@ -4927,8 +4927,10 @@ class AgentboxMove(unittest.TestCase):
         out, asked, sent = stop({"daemon": {"pid": 4242}, "reports": []})
         self.assertIn(f"{self.TO}: no service or scope of this session is left running here", out)
         self.assertEqual(sent, "")
-        out, asked, sent = stop({"reports": [{"units": [ended]}]})
-        self.assertEqual(asked, [f"{daemon} ps --all --json"])
+        out, asked, sent = stop({"reports": [{"units": [ended, web]}]})
+        self.assertEqual(asked, [f"{daemon} ps --all --json", f"{daemon} ps stop u1 --timeout 10"],
+                         "a detached service the store shows live is stopped before the uncertainty is said")
+        self.assertIn(f"{self.TO}: service Web (/x) stopped here", out)
         self.assertIn(f"{self.TO}: its services here are UNKNOWN: no omp daemon answered omp ps", out)
         self.assertIn(f"services that could not be read under {daemon} (no omp daemon answered omp ps)", sent)
         out, asked, sent = stop({"daemon": {"pid": 4242}, "reports": [{"units": [ended]}]})
@@ -6682,7 +6684,9 @@ class AgentboxMove(unittest.TestCase):
     def test_a_box_is_gone_only_when_docker_knows_no_such_container(self) -> None:
         """A docker that does not answer says nothing about the box, so the hang-up waits for it as for a live box."""
         for error, gone in (("Error: No such object: agentbox-01", 0), ("Error response from daemon: No such container: agentbox-01", 0),
-                            ("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?", 1)):
+                            ("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?", 1),
+                            ('error during connect: Get \\"http://docker.example.com/v1.24/containers/agentbox-01/json\\": '
+                             "dial unix /run/none.sock: connect: no such file or directory", 1)):
             with self.subTest(error=error):
                 write_stub(self.stubs, "docker", f'echo "{error}" >&2; exit 1')
                 self.assertEqual(self.run_bash("move_to_box_gone agentbox-01").returncode, gone)

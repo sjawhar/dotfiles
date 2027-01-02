@@ -5431,9 +5431,9 @@ move_to_daemon_dir() {
 # prints that for a service that may still run.
 move_to_session_services() {
     OMP_DAEMON_DIR="$2" omp ps --all --json | jq -r --arg sid "$1" '
-        (has("daemon") | not) as $offline | .reports[].units[] | select(.kind == "proc" and .owner == $sid)
-        | if $offline and .exitReason == "daemon exited" then "" | halt_error(3) else . end
-        | select(.state != "exited" and .state != "failed") | [.id, .key, .scope.dir] | @tsv'
+        (has("daemon") | not) as $offline | [.reports[].units[] | select(.kind == "proc" and .owner == $sid)] as $mine
+        | ($mine[] | select(.state != "exited" and .state != "failed") | [.id, .key, .scope.dir] | @tsv),
+          (if $offline and any($mine[]; .exitReason == "daemon exited") then "" | halt_error(3) else empty end)'
 }
 move_to_session_scopes() {
     systemctl --user list-units --type=scope --no-legend --plain 2>/dev/null \
@@ -7894,7 +7894,7 @@ move_to_wait_flight() {
 move_to_box_gone() {
     local err
     err="$(docker inspect "$1" 2>&1 >/dev/null)" && return 1
-    [[ "${err,,}" == *"no such "* ]]
+    [[ "${err,,}" == *"no such object"* || "${err,,}" == *"no such container"* ]]
 }
 
 move_to_run() {

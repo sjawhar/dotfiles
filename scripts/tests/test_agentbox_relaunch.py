@@ -1360,6 +1360,7 @@ def kill(rows: list[tuple[str, str]], cancelled: list[tuple[str, str]], op: str 
     pytest.param(kill([("b-2", "completed")], [("b-2", "already_completed")]), "False", id="already-ended"),
     pytest.param(kill([], [("b-2", "already_completed")]), "False", id="row-evicted"),
     pytest.param(kill([("b-2", "running")], [("b-2", "cancelled")]), "True", id="kill-outlived"),
+    pytest.param(kill([("b-2", "running")], [("b-2", "already_completed")]), "True", id="killed-again-while-running"),
     pytest.param(kill([], [("b-2", "not_found")]), "True", id="no-such-job"),
     pytest.param(kill([("b-2", "cancelled")], [("b-2", "cancelled")], op="jobs"), "True", id="not-a-kill"),
 ])
