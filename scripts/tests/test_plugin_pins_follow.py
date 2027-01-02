@@ -47,6 +47,11 @@ def copy_pin_files() -> Path:
 BASE = "c" * 40
 
 
+def now(ago: timedelta = timedelta(0)) -> str:
+    """A time as GitHub writes it, ago before now."""
+    return (datetime.now(timezone.utc) - ago).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def main_blob(path: str) -> str:
     return (ROOT / path).read_text()
 
@@ -122,13 +127,15 @@ class FakeGitHub(ppf.GitHub):
     def reviews(self, number):
         return self.reviews_
 
-    def signaled(self, number, sha):
-        return self.signaled_
+    def signaled(self, number, sha, since=""):
+        """signaled: when the last ready run for the head started (True: now; False: never)."""
+        at = now() if self.signaled_ is True else self.signaled_
+        return bool(at) and at >= since
 
     def dispatch(self, workflow, ref, inputs=None):
         self.writes.append(("dispatch", workflow, ref, inputs))
         if workflow == ppf.NOTICE_WORKFLOW and ref == "main":
-            self.notices.append(((inputs or {})["text"], datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            self.notices.append(((inputs or {})["text"], now()))
 
     def merge(self, number, sha, title):
         self.writes.append(("merge", number, sha))
@@ -202,7 +209,7 @@ class MovesTest(unittest.TestCase):
 
 
 class PassTest(unittest.TestCase):
-    def run_pass(self, gh, latest=None, dry_run=False, pushed=True, head=HEAD, before_push=None):
+    def run_pass(self, gh, latest=None, dry_run=False, pushed=True, head=HEAD, before_push=None, install=None):
         root = copy_pin_files()
         published = []
         self.over: list = []  # the head each publish may replace, as the pass judged it
@@ -215,7 +222,7 @@ class PassTest(unittest.TestCase):
             self.over.append(over)
             return head, pushed
 
-        code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None, publish_fn=publish, dry_run=dry_run)
+        code = ppf.run_pass(gh, root, latest, install_fn=install or (lambda r: None), publish_fn=publish, dry_run=dry_run)
         return code, published
 
     def newer(self):
@@ -256,6 +263,24 @@ class PassTest(unittest.TestCase):
                 self.run_pass(gh, self.newer())
             self.assertEqual([w[0] for w in gh.writes], ["merge"])
 
+    def test_a_refused_merge_keeps_its_pull_request_open_until_the_replacement_is_pushed(self):
+        """An install that fails after the refusal leaves the pull request open, so the next pass finds the
+        merge refused again and replaces the head; it never opens a pull request at the refused head."""
+        refused = urllib.error.HTTPError("merge", 405, "Pull Request is not mergeable", {}, None)
+        gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused)
+
+        def broken(root):
+            raise subprocess.CalledProcessError(1, ["bun", "install"])
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_pass(gh, self.newer(), install=broken)
+        self.assertEqual([w[0] for w in gh.writes], ["merge", "dispatch", "comment"])
+        comments = [{"body": w[2]} for w in gh.writes if w[0] == "comment"]
+        again = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused, comments=comments, notices=gh.notices)
+        code, published = self.run_pass(again, self.newer())
+        self.assertEqual((code, [fresh for _, fresh in published], self.over), (0, [True], [HEAD]))
+        self.assertEqual([w[0] for w in again.writes][:3], ["merge", "close", "create"])
+
     def test_a_green_head_without_a_code_owner_approval_tells_the_proxy_once(self):
         for reviews in ([], [review("someone", "APPROVED")], [review("sjawhar", "APPROVED", OLD_HEAD)],
                         [review("sjawhar", "CHANGES_REQUESTED", OLD_HEAD)]):
@@ -266,6 +291,19 @@ class PassTest(unittest.TestCase):
         told = FakeGitHub(pr=open_pr(), signaled=True)
         self.run_pass(told)
         self.assertEqual([w for w in told.writes if w[0] == "dispatch"], [])
+
+    def test_a_green_head_that_waits_for_approval_is_signaled_again_each_hour(self):
+        """An approval that never came (the owner's proxy missed the ready run, or acted on it and failed)
+        is asked for again: no newer release replaces a green head."""
+        for last, asked in ((now(timedelta(days=90)), 1), (now(timedelta(minutes=10)), 0)):
+            gh = FakeGitHub(pr=open_pr(), signaled=last)
+            self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
+            self.assertEqual(len([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.READY_WORKFLOW]), asked, last)
+        gh = ppf.GitHub("sjawhar/dotfiles", "token")
+        runs = [{"display_title": f"plugin pins ready: https://github.com/sjawhar/dotfiles/pull/7 at {HEAD}", "head_branch": "main",
+                 "event": "workflow_dispatch", "conclusion": "success", "created_at": now(timedelta(days=90))}]
+        gh.call = lambda method, path, body=None: {"workflow_runs": runs}
+        self.assertEqual((gh.signaled(7, HEAD), gh.signaled(7, HEAD, now(ppf.ASK_AGAIN))), (True, False))
 
     def test_judge_tells_a_head_whose_checks_run_from_one_whose_check_failed(self):
         owners = {"sjawhar"}
@@ -310,6 +348,14 @@ class PassTest(unittest.TestCase):
             self.assertIn(("edit", 7), [w[:2] for w in gh.writes])
             self.assertEqual([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.READY_WORKFLOW], [])
 
+    def test_a_failed_head_whose_check_passes_on_a_rerun_during_the_install_stays(self):
+        """A rerun keeps the head's sha, so the push lease cannot see it: the pass judges the head again before the push."""
+        failed = [CHECKS[0], dict(CHECKS[1], conclusion="failure")]
+        for gh in (FakeGitHub(pr=open_pr(), checks=failed), FakeGitHub(branch=HEAD, checks=failed)):
+            code, published = self.run_pass(gh, self.newer(), install=lambda root, gh=gh: setattr(gh, "checks", list(CHECKS)))
+            self.assertEqual((code, published), (0, []))
+            self.assertEqual([w[0] for w in gh.writes if w[0] in ("edit", "create", "close", "merge")], [])
+
     def test_a_refused_pull_request_create_asks_the_proxy_to_open_it_once_per_head(self):
         forbidden = urllib.error.HTTPError("create", 403, "Forbidden", {}, None)
         gh = FakeGitHub(dispatched={}, create_error=forbidden)
@@ -353,7 +399,7 @@ class PassTest(unittest.TestCase):
         self.run_pass(gh, self.newer())
         self.assertEqual(len([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]), 1)
         for age, asked in ((timedelta(minutes=10), 0), (timedelta(hours=2), 1)):
-            when = (datetime.now(timezone.utc) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+            when = now(age)
             again = FakeGitHub(branch=HEAD, create_error=forbidden, notices=[(notices[0], when)])
             self.run_pass(again, self.newer())
             self.assertEqual(len([w for w in again.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]), asked, age)

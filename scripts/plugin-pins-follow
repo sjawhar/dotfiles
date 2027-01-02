@@ -21,23 +21,27 @@ caused, a dispatch excepted):
      depend on whether one is open.) Only a failed head, a head whose pins main already holds, or a
      head whose merge GitHub refused gives way to step 2. When a code owner's latest review approves a
      green head, it is merged (squash, at that head) and the pass ends. When a green head has no such
-     approval, the pass starts plugin-pins-ready.yml once for that head; the run's title names the pull
-     request and the head, and the owner's proxy reads its end on Envoy
-     (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks the pull
-     request and approves it. A kept head gets the check workflows it lacks and, without a pull
-     request, one opened from its commit's message (see the refusal in step 2).
+     approval, the pass starts plugin-pins-ready.yml for that head, once and again each hour while no
+     approval comes; the run's title names the pull request and the head, and the owner's proxy reads
+     its end on Envoy (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed),
+     checks the pull request and approves it. A kept head gets the check workflows it lacks and,
+     without a pull request, one opened from its commit's message (see the refusal in step 2).
      When GitHub refuses the merge (405, 422), the pass starts plugin-pins-notice.yml, whose run
-     title says what was refused, comments why, closes the pull request and makes a fresh one from main
-     in step 2; a pass after a partial failure repeats only the steps not done.
+     title says what was refused, and comments why; in step 2 it pushes a fresh head from main, then
+     closes that pull request and opens a new one. Until that push the pull request stays open, so a
+     pass that fails before it finds the merge refused again; a pass after a partial failure repeats
+     only the steps not done.
   2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
      install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
-     (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease on the head step
-     1 judged (any other head stays), unless that branch already holds the same pin files. The
-     commit's message is the pull request's title and body. It opens the pull request if none is open,
-     and starts each check workflow that has no run at the branch head (a push by GitHub Actions starts
-     none). When GitHub refuses to open it (403: the repository does not let GitHub Actions open pull
-     requests), the pass starts plugin-pins-notice.yml for that head, asking the owner's proxy to open
-     the pull request from the branch: once, and again each hour while the head waits for it.
+     (omp/AGENTS.md), judges a failed head again (a rerun of its check keeps its sha, and may have
+     passed meanwhile; such a head stays), commits on plugin-pins/follow from main and pushes with a
+     lease on the head step 1 judged (any other head stays), unless that branch already holds the
+     same pin files. The commit's message is the pull request's title and body. It opens the pull
+     request if none is open, and starts each check workflow that has no run at the branch head (a
+     push by GitHub Actions starts none). When GitHub refuses to open it (403: the repository does not
+     let GitHub Actions open pull requests), the pass starts plugin-pins-notice.yml for that head,
+     asking the owner's proxy to open the pull request from the branch: once, and again each hour
+     while the head waits for it.
 Changes only the pin files means: one commit on a commit of main, which modifies only the four pin
 files (mode 100644), and in them only the pins of the four plugins; in bun.lock a package a moved
 plugin newly needs or no longer needs may come or go. The four check workflows must each have a
@@ -87,7 +91,9 @@ NOTICE_WORKFLOW = "plugin-pins-notice.yml"  # its run title tells the owner's pr
 REFUSED = {405, 422}  # GitHub refused the merge; 409 (the head moved) and any other answer leave the pull request
 CREATE_REFUSED = 403  # the repository does not let GitHub Actions open a pull request: the owner's proxy opens it
 EXISTS = 422  # a pull request from BRANCH is open already (the owner's proxy opened it)
-ASK_AGAIN = timedelta(hours=1)  # a head that waits for its pull request stays, so the owner's proxy is asked again
+# No newer release replaces a head that waits for its pull request or its approval, so the owner's
+# proxy is asked again after this long (it may have missed the ask, or acted on it and failed).
+ASK_AGAIN = timedelta(hours=1)
 # This pass's own workflows; plugin-pins-wake.yml runs on a review, so its check lands on the pull request's head.
 HELPER_WORKFLOWS = ("plugin-pins-follow.yml", "plugin-pins-wake.yml", READY_WORKFLOW, NOTICE_WORKFLOW)
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -302,12 +308,13 @@ class GitHub:
     def reviews(self, number: int) -> list[dict[str, Any]]:
         return self.pages(f"/pulls/{number}/reviews")
 
-    def signaled(self, number: int, sha: str) -> bool:
-        """Whether a run of main already told the owner's proxy about this pull request at sha."""
+    def signaled(self, number: int, sha: str, since: str = "") -> bool:
+        """Whether a run of main told the owner's proxy about this pull request at sha, at or after since
+        (a time as GitHub writes it; empty: ever)."""
         title = f"plugin pins ready: https://github.com/{self.repo}/pull/{number} at {sha}"
         runs = self.pages(f"/actions/workflows/{READY_WORKFLOW}/runs?branch=main&event=workflow_dispatch", "workflow_runs")
         return any(r.get("display_title") == title and r.get("head_branch") == "main" and r.get("event") == "workflow_dispatch"
-                   and r.get("conclusion") in (None, "success") for r in runs)
+                   and r.get("conclusion") in (None, "success") and (r.get("created_at") or "") >= since for r in runs)
 
     def dispatch(self, workflow: str, ref: str, inputs: dict[str, Any] | None = None) -> None:
         self.call("POST", f"/actions/workflows/{workflow}/dispatches", {"ref": ref, "inputs": inputs or {}})
@@ -588,12 +595,17 @@ def start_checks(gh: GitHub, head: str) -> list[str]:
     return started
 
 
+def ago(delta: timedelta) -> str:
+    """The time delta before now, as GitHub writes times (2027-01-02T18:00:00Z)."""
+    return (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def ask_to_open(gh: GitHub, head: str, error: urllib.error.HTTPError) -> None:
     """Asks the owner's proxy to open the pull request that GitHub refused to open: once for head, and
     again each ASK_AGAIN while the head waits for it, since no newer release replaces that head."""
     refused = f"GitHub refused to open a pull request from {BRANCH} at {head}:"
     why = f"{refused} HTTP {error.code} {error.reason}"
-    if gh.noticed(refused, (datetime.now(timezone.utc) - ASK_AGAIN).strftime("%Y-%m-%dT%H:%M:%SZ")):
+    if gh.noticed(refused, ago(ASK_AGAIN)):
         print(f"{why}; {NOTICE_WORKFLOW} asked the owner's proxy to open it less than {ASK_AGAIN} ago")
         return
     ask = f"Open one from {BRANCH} into main; its title and body are the head commit's message (gh pr create --head {BRANCH} --fill)"
@@ -622,8 +634,9 @@ def open_pull_request(gh: GitHub, head: str, title: str, body: str, retitle: boo
 def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install, publish_fn=publish,
              dry_run: bool = False) -> int:
     owners = code_owners((root / ".github/CODEOWNERS").read_text())
-    replaced = ""
+    replaced = ""  # why the open pull request gives way (its merge was refused); closed once the fresh head is pushed
     keep = ""  # why this pass keeps BRANCH's head, so that an approval applies to it
+    failed = False  # the head was judged failed: a rerun during the install may turn it
     pr = gh.open_pull()
     # BRANCH's head is judged with or without a pull request: opening one moves no branch, so no read
     # or push lease can see the owner's proxy open it just before a push. A head whose checks run or
@@ -635,6 +648,7 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
         stale = verdict.state is not State.FAILED and not moves(current_pins(root), head_pins(gh, head))
         if verdict.state is State.FAILED or stale:
             print(f"main already pins each plugin at or above {BRANCH} at {head}" if stale else verdict.reason)
+            failed = not stale
         elif verdict.state is State.PENDING:
             print(verdict.reason)
             keep = "a check of the head has not ended"
@@ -649,20 +663,21 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
                 if error.code not in REFUSED:
                     raise  # maybe merged (a 5xx): the next pass reads the pull request again
                 # GitHub refused the merge (a conflict with a newer main, a rule): a person need not act.
-                # This pass closes the pull request and opens a fresh one from main; the owner's proxy
-                # is told once, by a plugin-pins-notice run, and approves the new head as usual.
-                # Each step is skipped when done, so a pass after a partial failure repeats only the rest.
-                failed = f"the merge of {pr['html_url']} at {head} was refused: HTTP {error.code} {error.reason}"
-                print(failed)
+                # This pass pushes a fresh head from main, then closes the pull request and opens a new
+                # one; the owner's proxy is told once, by a plugin-pins-notice run, and approves the new
+                # head as usual. The pull request stays open until the fresh head is pushed, so a pass
+                # that fails before then finds it open, and its merge refused again. Each step is
+                # skipped when done, so a pass after a partial failure repeats only the rest.
+                replaced = f"the merge of {pr['html_url']} at {head} was refused: HTTP {error.code} {error.reason}"
+                print(replaced)
                 if not gh.noticed(f"the merge of {pr['html_url']} at {head} "):
-                    gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{failed}; plugin-pins-follow closes it and opens a fresh pull request from main"})
+                    gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{replaced}; plugin-pins-follow closes it and opens a fresh pull request from main"})
                 marker = f"<!-- plugin-pins-follow: merge refused at {head} -->"
                 if not any(marker in (c.get("body") or "") for c in gh.comments(pr["number"])):
-                    gh.comment(pr["number"], f"{failed}. plugin-pins-follow closes this pull request and opens a fresh one from main.\n\n{marker}")
-                gh.close_pull(pr["number"])
-                pr, replaced = None, failed
+                    gh.comment(pr["number"], f"{replaced}. plugin-pins-follow closes this pull request and opens a fresh one from main.\n\n{marker}")
         else:
-            if not gh.signaled(pr["number"], head):
+            # No newer release replaces a green head, so an approval that never came is asked for again.
+            if not gh.signaled(pr["number"], head, ago(ASK_AGAIN)):
                 gh.dispatch(READY_WORKFLOW, "main", {"pull_request": str(pr["number"]), "head": head})
                 print(f"started {READY_WORKFLOW} for {pr['html_url']} at {head}")
             keep = "every check of the head passed, and it waits for a code owner's approval"
@@ -688,8 +703,15 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
     if dry_run:
         print(f"dry run: would push {BRANCH}: {title}")
         return 0
+    if failed and head and (again := judge(gh, pr, owners, head)).state is not State.FAILED:
+        # A rerun keeps the head's sha, so the push lease cannot see a check that passed during the install.
+        print(f"{BRANCH} at {head} is no longer failed ({again.reason or 'every check passed'}): it stays for the next pass")
+        return 0
     # Replaces only the head judged above (failed, stale, or its merge refused), or none when BRANCH had none.
     head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced), head)
+    if replaced and pr:
+        gh.close_pull(pr["number"])
+        pr = None
     if pr and pushed:
         gh.edit_pull(pr["number"], title, body)
     elif not pr:
