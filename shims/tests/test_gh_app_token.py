@@ -121,6 +121,16 @@ def checked_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# A shim run as a process reaches the real api.github.com, where GITHUB_API points. A case that
+# runs past LIVENESS_INTERVAL after checked_now() (each shim process took 5 to 10 s in a loaded
+# pod) sent its fake cached token there in GET /rate_limit, got 401, dropped the token and minted
+# through the broker stub, and failed. These proxy variables make that request fail at once: no
+# answer keeps the cached token (live_cached_token), and no fake token leaves the machine. Port 0,
+# not the discard port 9: nothing can listen on port 0, so the connection is refused at once, where a
+# listener on 9 held the check open for 5 s.
+NO_NETWORK = {"HTTPS_PROXY": "http://127.0.0.1:0", "https_proxy": "http://127.0.0.1:0", "NO_PROXY": "", "no_proxy": ""}
+
+
 class GitHubStandIn:
     """GitHub's GET /rate_limit, the one call the shim makes with a cached token: 401 for a token
     in revoked, answers[token] for a token there ("not-http" for a reply that is not HTTP), 200
@@ -2404,7 +2414,7 @@ class CacheOffTheRootDisk(unittest.TestCase):
         log = cache / "decisions.log"
         os.mkfifo(log)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "USER": "no-such-user-gh-app-token-test",
-               "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1"}
+               "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1", **NO_NETWORK}
         try:
             result = subprocess.run([sys.executable, str(MODULE_PATH), "agent", "--owner", "acme"], env=env,
                                     capture_output=True, text=True, timeout=60, check=False)
@@ -2459,7 +2469,7 @@ class CacheOffTheRootDisk(unittest.TestCase):
         held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(held, fcntl.LOCK_EX)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "USER": "no-such-user-gh-app-token-test",
-               "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1"}
+               "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1", **NO_NETWORK}
 
         def writer():
             """The pid, other than this one, that has decisions.log open. Only processes of this
@@ -2566,6 +2576,7 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
             "CLIENT_STUB_LOG": str(self.client_log),
             "CLIENT_STUB_RESPONSE": BROKER_RESPONSE,
             "DOTFILES_DIR": str(DOTFILES),
+            **NO_NETWORK,
         }
 
     def cache_token(self, owner, token):

@@ -21,7 +21,7 @@ from typing import Literal
 
 from bounded_launch import BoundedTestCase, write_executable
 
-from test_gh_app_token import BROKER_RESPONSE, CLIENT_STUB, SECRETS_STUB
+from test_gh_app_token import BROKER_RESPONSE, CLIENT_STUB, NO_NETWORK, SECRETS_STUB
 
 SHIMS = Path(__file__).resolve().parents[1]
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -108,6 +108,7 @@ class RoutedPushCredential(BoundedTestCase):
             "REAL_HELPER": str(SHIMS / "gh-app-token"),
             "DOTFILES_DIR": str(DOTFILES),
             "OMP_SESSION_ID": SESSION,
+            **NO_NETWORK,
         }
 
     @staticmethod

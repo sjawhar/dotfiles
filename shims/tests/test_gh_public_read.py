@@ -45,7 +45,7 @@ from typing import cast
 
 from bounded_launch import BoundedTestCase, write_executable
 
-from test_gh_app_token import BROKER_RESPONSE, CLIENT_STUB, PUBLIC_READ_RESPONSE, SECRETS_STUB
+from test_gh_app_token import BROKER_RESPONSE, CLIENT_STUB, NO_NETWORK, PUBLIC_READ_RESPONSE, SECRETS_STUB
 
 SHIMS = Path(__file__).resolve().parents[1]
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -191,6 +191,10 @@ class GhPublicRead(BoundedTestCase):
             "GH_LOG": str(self.gh_log),
             "DOTFILES_DIR": str(DOTFILES),
             "OMP_SESSION_ID": SESSION,
+            # The real gh-app-token asks the real api.github.com about a cached token a minute old or more, and a
+            # case in a loaded pod gets there: its fake token got 401 and the case ran past its deadline. A request
+            # through NO_NETWORK's proxy fails at once, so the cached token stays and no fake token leaves the machine.
+            **NO_NETWORK,
         }
 
     @staticmethod
