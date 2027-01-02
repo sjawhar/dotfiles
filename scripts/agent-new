@@ -39,7 +39,7 @@ fi
 
 brief=""
 if [[ "$request" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
-    msg="Your task is dispatch://$request. Read it with \`dispatch read --issue $request\`, claim it, and finish it to the goal and acceptance its spec states."
+    msg="Your task is dispatch://$request. Read it with \`dispatch read $request\`, claim it, and finish it to the goal and acceptance its spec states."
     : "${name:=$(tr '[:upper:]' '[:lower:]' <<<"$request")}"
 elif [[ "$request" == @* || -f "$request" ]]; then
     file="${request#@}"
