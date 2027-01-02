@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """installers/codegraph-base.sh copies a Legion worker release's CodeGraph to the host for shims/codegraph.
 
-The release is one line, LEGION_WORKER_IMAGE: empty until a legion-worker image carries codegraph-base
-(dispatch://INFRA-6812), then its digest. The installer copies that image's /opt/codegraph and the Node binary it runs
+The release is one line, LEGION_WORKER_IMAGE: empty until a legion-worker image carries codegraph-base, then its
+digest. The installer copies that image's /opt/codegraph and the Node binary it runs
 on to ~/.local/share/codegraph-base/<digest>/codegraph (under HOME whatever XDG_DATA_HOME says, where shims/codegraph
 looks), with node a file of its own in place of the image's link to /opt/node/bin/node, checks the copy, and points
 current at it. The check runs in scratch of its own, offline, with an environment of its own and the system's tools:
-codegraph-base lists a scratch checkout of legion and of agent-infra, CodeGraph's CLI answers --version with a version
+codegraph-base lists a scratch checkout of legion and of each work repository the private overlay names
+(CODEGRAPH_BASE_REPOSITORIES), CodeGraph's CLI answers --version with a version
 on that Node, the launcher's init in each of those checkouts reaches the pod step and says base-missing, and init in a
 scratch checkout of another repository builds its index with stock CodeGraph. A second run changes nothing; a new pin
 adds a copy and moves current; an image without codegraph-base, whose CLI, pod step or stock engine does not run, or an
@@ -89,8 +90,10 @@ NODE = """#!/bin/sh
 [ -f "$1" ] || { echo "Error: Cannot find module '$1'" >&2; exit 1; }
 if [ "$2" = --version ]; then printf '%s\\n' "$FAKE_VERSION"; exit @VERSION_EXIT@; fi
 """
-# The repositories whose checkouts start from a base (spec R7); the stand-in config lists one per line.
-LISTED = ("github.com/cybermonklabs/legion", "github.com/theorem-labs/agent-infra")
+# The repositories whose checkouts start from a base (spec R7); the stand-in config lists one per line. legion is
+# public; WORK stands for the work repository that the private overlay's CODEGRAPH_BASE_REPOSITORIES names.
+WORK = "github.com/example-org/work-repo"
+LISTED = ("github.com/cybermonklabs/legion", WORK)
 # codegraph-base: it reads its config.json beside itself, or CODEGRAPH_BASE_CONFIG; classify says listed (0) for a
 # checkout whose origin the config names (in any case, as the real one reads it), unlisted (10) otherwise, and error
 # (2) with no config. While @HOLD@.orphan exists, the first classify of a run starts a process that ignores TERM and
@@ -200,6 +203,7 @@ class CodegraphBaseInstaller(unittest.TestCase):
     log: Path = Path()
     stubs: Path = Path()
     data: Path = Path()
+    overlay_env: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -213,6 +217,10 @@ class CodegraphBaseInstaller(unittest.TestCase):
         self.stubs = self.root / "stubs"
         executable(self.stubs / "docker", DOCKER)
         self.data = self.home / ".local" / "share" / "codegraph-base"
+        # The private overlay's env.sh, which names the work repository; a case without it removes it.
+        self.overlay_env = self.home / ".dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True)
+        _ = self.overlay_env.write_text(f"CODEGRAPH_BASE_REPOSITORIES={WORK}\n", encoding="utf-8")
 
     def image(self, digest: str, *, with_base: bool = True, with_cli: bool = True, with_intercept: bool = True,
               with_config: bool = True, with_engine: bool = True, with_parser: bool = True, version: str = "1.6.4",
@@ -255,13 +263,15 @@ class CodegraphBaseInstaller(unittest.TestCase):
             (self.images / f"{digest}.present").touch()
 
     def installer(self, pin: str, patch: tuple[str, str] | None = None) -> Path:
-        """A copy of the installer with PIN as its LEGION_WORKER_IMAGE line, beside the real lib.sh. PATCH, when given,
-        replaces its first text, which must be there, with its second."""
+        """A copy of the installer with PIN as its LEGION_WORKER_IMAGE line, beside the real lib.sh and
+        scripts/overlay-env.sh. PATCH, when given, replaces its first text, which must be there, with its second."""
         text = INSTALLER.read_text(encoding="utf-8")
         self.assertEqual(len(PIN.findall(text)), 1, "the installer has not exactly one LEGION_WORKER_IMAGE= line")
         copy = self.root / "dotfiles" / "installers" / "codegraph-base.sh"
         copy.parent.mkdir(parents=True, exist_ok=True)
         _ = shutil.copy(DOTFILES / "installers" / "lib.sh", copy.parent / "lib.sh")
+        (self.root / "dotfiles" / "scripts").mkdir(exist_ok=True)
+        _ = shutil.copy(DOTFILES / "scripts" / "overlay-env.sh", self.root / "dotfiles" / "scripts" / "overlay-env.sh")
         if patch is not None:
             self.assertIn(patch[0], text, "the installer no longer holds the text the patch replaces")
             text = text.replace(patch[0], patch[1], 1)
@@ -519,8 +529,8 @@ class CodegraphBaseInstaller(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
 
     def test_a_release_whose_config_leaves_out_a_listed_repository_is_refused(self) -> None:
-        """Host sessions start checkouts of both legion and agent-infra from a base (spec R7), so the check runs the pod
-        step in a scratch checkout of each: a config without one of them would build that one in full."""
+        """Host sessions start checkouts of legion and of each work repository from a base (spec R7), so the check runs
+        the pod step in a scratch checkout of each: a config without one of them would build that one in full."""
         for kept in LISTED:
             with self.subTest(kept=kept):
                 shutil.rmtree(self.data, ignore_errors=True)
@@ -534,9 +544,35 @@ class CodegraphBaseInstaller(unittest.TestCase):
         """GitHub names are not case-sensitive, and codegraph-base lists a checkout whatever case its config spells the
         name in: base-missing for github.com/cybermonklabs/Legion is the pod step."""
         self.image(DIGEST_A, repositories=tuple(repository.replace("/legion", "/Legion")
-                                                .replace("/agent-infra", "/Agent-Infra") for repository in LISTED))
+                                                .replace("/work-repo", "/Work-Repo") for repository in LISTED))
         result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_without_the_overlay_the_check_covers_legion_alone_and_says_so_once(self) -> None:
+        """The work repositories come from the private overlay. Without it, a release that lists legion alone passes
+        the check, and one line says which value is missing and where it comes from."""
+        self.overlay_env.unlink()
+        self.image(DIGEST_A, repositories=LISTED[:1])
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.data / "current"), DIGEST_A)
+        said = [line for line in result.stderr.splitlines() if "CODEGRAPH_BASE_REPOSITORIES" in line]
+        self.assertEqual(len(said), 1, result.stderr)
+        self.assertIn("covers github.com/cybermonklabs/legion alone", said[0])
+        self.assertIn("comes from the private overlay", said[0])
+
+    def test_a_work_repository_the_caller_names_wins_over_the_overlays(self) -> None:
+        """A value the caller exports wins: the check then needs the caller's repository listed, not the overlay's."""
+        other = "github.com/example-org/other-repo"
+        self.image(DIGEST_A)
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", CODEGRAPH_BASE_REPOSITORIES=other)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(other, result.stderr)
+        shutil.rmtree(self.images / DIGEST_A)
+        self.image(DIGEST_A, repositories=(LISTED[0], other))
+        result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}", CODEGRAPH_BASE_REPOSITORIES=other)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("CODEGRAPH_BASE_REPOSITORIES", result.stderr)
 
     def test_a_pod_step_that_exits_3_without_saying_base_missing_is_refused(self) -> None:
         self.image(DIGEST_A, missing="CodeGraph base: cannot read the base")

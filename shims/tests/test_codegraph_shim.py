@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""shims/codegraph runs the host's copy of a Legion worker release, and never in an agent box (dispatch://INFRA-6812).
+"""shims/codegraph runs the host's copy of a Legion worker release, and never in an agent box.
 
 On a host, installers/codegraph-base.sh puts the /opt/codegraph of a pinned legion-worker image under
 ~/.local/share/codegraph-base/<digest>/codegraph/ and points ~/.local/share/codegraph-base/current at <digest>. Its

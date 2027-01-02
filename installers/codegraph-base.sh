@@ -2,8 +2,10 @@
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=scripts/overlay-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/overlay-env.sh"
 # installers/codegraph-base.sh: the host's copy of a Legion worker release's CodeGraph, which shims/codegraph runs for
-# the host's own sessions, and never in an agent box (dispatch://INFRA-6812; spec R7 and R31).
+# the host's own sessions, and never in an agent box (spec R7 and R31).
 #
 # In that release, /opt/codegraph/bin/codegraph is the Legion launcher: in a checkout of a repository its
 # codegraph-base lists, the first index comes from the base of the default branch and stock sync, not a full build.
@@ -49,8 +51,19 @@ dest="$root/$digest"
 # The checks run the system's tools (git, timeout, and python3 for the launcher's build lock) from the PATH that
 # `command -p` uses: a shim or a wrapper earlier on the caller's PATH could read the caller's HOME or configuration.
 probe_path=/usr/bin:/bin
-# The repositories whose checkouts start from a base (spec R7); a release must list both.
-listed_repositories=(github.com/cybermonklabs/legion github.com/theorem-labs/agent-infra)
+# The repositories whose checkouts start from a base (spec R7); a release must list each. The work repositories come from
+# the private overlay's CODEGRAPH_BASE_REPOSITORIES (space-joined, as github.com/<owner>/<name>), and a value the
+# caller exports wins. Without them the check covers legion alone, and says so once.
+listed_repositories=(github.com/cybermonklabs/legion)
+work_repositories="${CODEGRAPH_BASE_REPOSITORIES:-}"
+[[ -n "$work_repositories" ]] || work_repositories="$(dotfiles_overlay_value CODEGRAPH_BASE_REPOSITORIES)" \
+    || work_repositories=""
+read -ra work_listed <<< "$work_repositories"
+if ((${#work_listed[@]})); then
+    listed_repositories+=("${work_listed[@]}")
+else
+    dotfiles_overlay_missing "codegraph-base: the check covers github.com/cybermonklabs/legion alone. The work repositories that host sessions also start from a base (CODEGRAPH_BASE_REPOSITORIES)"
+fi
 probe="" probe_pid="" launching="" stopping=""
 
 # in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): the system's PATH; HOME, TMPDIR, the build
