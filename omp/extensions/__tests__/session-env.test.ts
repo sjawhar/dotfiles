@@ -273,8 +273,9 @@ describe("the Python eval kernel's environment", () => {
 			throw new Error(`${client} is missing: run \`bun install --frozen-lockfile\` in ${plugins}`);
 		expect((await Bun.file(path.join(client, "package.json")).json()).version).toBe(pinned);
 		const bundle = await Bun.file(path.join(client, "dist", "envoy.js")).text();
-		const list = bundle.match(/(?<![\w$])(?:var\s+)?BROKER_VARIABLES\s*=\s*\[([^\]]*)\]/);
-		expect(list).not.toBeNull();
+		const lists = Array.from(bundle.matchAll(/(?<![\w$.])(?:var\s+)?BROKER_VARIABLES\s*=\s*\[([^\]]*)\]/g));
+		expect(lists).toHaveLength(1);
+		const list = lists[0];
 		const unresolved: string[] = [];
 		const read = (list?.[1] ?? "")
 			.split(",")
