@@ -74,12 +74,11 @@ Every restart and every refusal goes to the box's owner and over Envoy to the ho
 session's role. A restart line names every `--dir` its resume gave the box: a box with too few of
 them looks healthy and fails hours later at one path (CURL, 2026-11-04).
 
-The box's owner hears a refusal in Slack's #fleet-alerts (`--owner fleet-alerts`, the default), and
-a restart is only counted there (`--level record`). Both go through
+The box's owner hears it in Slack's #fleet-alerts (`--owner fleet-alerts`, the default), through
 scripts/fleet-alert beside this file as program devbox-offbox-watch, under the key
-devbox-offbox-watch/<watched host>/<kind>, with /<about> after it for a notice about sessions or one
-process of the merge train: the alert sink posts one line per key and UTC day. <about> is that
-process, the one session, or the set of them (session_set), so another episode for other sessions the same day is a post of its own; the two
+devbox-offbox-watch/<watched host>/<kind>, with /<about> after it for a notice about sessions: the
+alert sink posts one line per key and UTC day. <about> is the one session, or the set of them
+(session_set), so another episode for other sessions the same day is a post of its own; the two
 that speak every pass, report-only and defer-budget, name the run instead. dispatch://INFRA-7300's
 approved R2 has alerts reach each fan through Slack, and no alert route names a fan's role. A role
 topic or a session id given with --owner or BOX_HEALTH_OWNER hears it over Envoy instead.
@@ -130,9 +129,6 @@ FLEET_ALERTS = "fleet-alerts"
 FLEET_ALERT_PROGRAM = "devbox-offbox-watch"
 FLEET_ALERT_URL = "https://github.com/sjawhar/dotfiles/blob/main/scripts/devbox-offbox-watch.md#when-a-notice-comes"
 FLEET_ALERT_TIMEOUT = 120
-ENDS = {"box-up": "box-down", "stall-over": "stall", "train-gate-back": "train-gate-gone",
-        "train-proc-back": "train-proc-gone"}
-RECORDS = {"restart", "after-sent"}
 DEFAULT_OWNER = FLEET_ALERTS
 DEFAULT_CHIEF = "notifications.role.chief-of-staff"
 DEFAULT_TRAIN_OWNER = "notifications.role.legion-linux-controller"
@@ -374,8 +370,7 @@ class Reporter:
         """Tell each target TEXT: FLEET_ALERTS posts it in #fleet-alerts under a key of KIND, and of
         ABOUT (the session a notice is about) when one is given; a session id hears it over Envoy,
         and so does a role topic's live holder, or FALLBACK_ROLE's for a role nobody holds live
-        (holder). True when #fleet-alerts took it, or, where it is no target, when every target did:
-        a notice that is said once counts as said only then, so the next pass says it again."""
+        (holder). True when every target took it."""
         targets = [t for t in dict.fromkeys(targets) if t]
         log(f"[{kind}] -> {', '.join(targets) or 'nobody'}: {text}")
         now = time.time()
@@ -392,13 +387,11 @@ class Reporter:
         if self.dry_run:
             return False
         failed = []
-        posted = False
         readings: dict[str, tuple[str, str]] = {}
         told: dict[str, tuple[bool, str]] = {}
         for target in targets:
             if target == FLEET_ALERTS:
                 why = self.post(kind, about, text)
-                posted = not why
                 if why:
                     log(f"  COULD NOT POST to #fleet-alerts: {why}: {text}")
                     failed.append(f"#fleet-alerts: {why}")
@@ -423,8 +416,6 @@ class Reporter:
                 failed.append(f"{target}: {detail}")
         if failed:
             self.keep(kind, text, failed)
-        if FLEET_ALERTS in targets:
-            return posted
         return bool(targets) and not failed
 
     def holder(self, role: str, readings: dict[str, tuple[str, str]]) -> tuple[str, str]:
@@ -473,16 +464,12 @@ class Reporter:
         return True, f"{answer['event_id']} to {answer['topic']}"
 
     def post(self, kind: str, about: str, text: str) -> str:
-        """Send TEXT to #fleet-alerts through scripts/fleet-alert, under the key
-        devbox-offbox-watch/<watched host>/KIND[/ABOUT], where a kind in ENDS takes the key of the
-        notice that it ends: "" when Pub/Sub took it, else why not, which names fleet-alert's exit
-        status and its last line on stderr."""
-        key = (f"{FLEET_ALERT_PROGRAM}/{self.host.split('.')[0]}/{ENDS.get(kind, kind)}"
-               + (f"/{about}" if about else ""))
+        """Post TEXT in #fleet-alerts through scripts/fleet-alert, under the key
+        devbox-offbox-watch/<watched host>/KIND[/ABOUT]: "" when Pub/Sub took it, else why not,
+        which names fleet-alert's exit status and its last line on stderr."""
+        key = f"{FLEET_ALERT_PROGRAM}/{self.host.split('.')[0]}/{kind}" + (f"/{about}" if about else "")
         try:
             done = subprocess.run([str(FLEET_ALERT), "--program", FLEET_ALERT_PROGRAM, "--key", key,
-                                   "--level", "record" if kind in RECORDS else "notification",
-                                   "--state", "cleared" if kind in ENDS else "firing",
                                    "--url", FLEET_ALERT_URL, "--message-file", "-"],
                                   input=text, capture_output=True, text=True, errors="replace",
                                   timeout=FLEET_ALERT_TIMEOUT)
@@ -534,12 +521,11 @@ def session_state(state: dict, session: str) -> dict:
 
 
 def once(record: dict, key: str, on: bool) -> bool:
-    """Whether `key` is on and not yet said. The caller stores in record[key] whether its notice went
-    out, and it stays said until `key` has been off. The dedupe behind "report every refusal" that
-    keeps a standing refusal from being a message every 5 minutes."""
-    if not on:
-        record[key] = False
-    return on and not record.get(key)
+    """True the first time `key` is on, then False until it has been off. The dedupe behind
+    "report every refusal" that keeps a standing refusal from being a message every 5 minutes."""
+    was = bool(record.get(key))
+    record[key] = on
+    return on and not was
 
 
 def check_box(facts: dict[str, str], state: dict, report: Reporter, now: float,
@@ -547,30 +533,27 @@ def check_box(facts: dict[str, str], state: dict, report: Reporter, now: float,
     """Is sami-devbox in a writeback stall? Alerts when one holds for STALL_ALERT_SECONDS."""
     try:
         pressure = float(facts.get("pressure_io_full_avg10", ""))
-        read = True
     except ValueError:
-        pressure, read = 0.0, False
+        pressure = 0.0
     blocked = [entry.split(":", 1)[1] for entry in facts.get("writeback_d_procs", "").split(",")
                if ":" in entry]
     detail = stall_reason(blocked, pressure)
     stalled = bool(detail)
     if not stalled:
-        if not read and state["stall_since"] is not None:
-            return True, "/proc/pressure/io could not be read, so the stall is not seen to be over"
         if state["stall_alerted"]:
-            state["stall_alerted"] = not report.send(
-                        [owner, chief], "stall-over",
+            report.send([owner, chief], "stall-over",
                         f"{host} is out of its writeback stall as of {utc(now)}"
                         f" (/proc/pressure/io full avg10={pressure}, no umount or fusermount3 in state D)."
                         f" devbox-offbox-watch is restarting registry sessions again.")
         state["stall_since"] = None
+        state["stall_alerted"] = False
         return False, ""
     if state["stall_since"] is None:
         state["stall_since"] = now
     held = now - state["stall_since"]
     if held >= STALL_ALERT_SECONDS and not state["stall_alerted"]:
-        state["stall_alerted"] = report.send(
-                    [owner, chief], "stall",
+        state["stall_alerted"] = True
+        report.send([owner, chief], "stall",
                     f"{host} WRITEBACK STALL: it answers ssh but has been stalled for"
                     f" {minutes(held)} min, since {utc(state['stall_since'])}. Evidence: {detail}."
                     f" devbox-offbox-watch is refusing every restart while it holds -- a resume now"
@@ -585,7 +568,7 @@ TRAIN_PROCESSES = {
     "snapshot_loop": "operator/snapshot.sh --loop",
 }
 
-TRAIN_RESTART = ("Restart it in its agents:* tmux window, per"
+TRAIN_RESTART = ("restart it in its agents:* tmux window, per"
                  " redesign/merge-train/HANDOFF.md. This watch starts nothing and has killed"
                  " nothing.")
 
@@ -600,7 +583,7 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
     present = facts.get("train_present", "no")
     if present != "yes":
         if once(train, "unreadable", present == "unreadable"):
-            train["unreadable"] = report.send([train_owner, owner], "train-unreadable",
+            report.send([train_owner, owner], "train-unreadable",
                         f"MERGE TRAIN NOT READABLE: {train_dir} exists on the box and"
                         f" devbox-offbox-probe could not read it, so NOTHING about the train was"
                         f" checked this pass -- not the runner, not the gate, not the three"
@@ -613,7 +596,7 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
 
     alive = facts.get("train_lock_pid_alive", "unknown")
     if once(train, "lock_dead", alive == "no"):
-        train["lock_dead"] = report.send(targets, "train-runner-gone",
+        report.send(targets, "train-runner-gone",
                     f"MERGE TRAIN RUNNER GONE: {train_dir}/runner.lock names a pid that is not"
                     f" running on the box. Lock: {lock or '(empty)'}. {open_items} queue item(s)"
                     f" are open. To take over, per the train's README (\"Taking over\"): start"
@@ -623,39 +606,41 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
                     f" Then relay the outbox after each landing. {rule}")
 
     gate = facts.get("train_gate_pid_alive", "unreadable")
-    if gate == "no" and not train.get("gate_dead"):
-        train["gate_dead"] = report.send(
-                    targets, "train-gate-gone",
+    gate_was_dead = bool(train.get("gate_dead"))
+    train["gate_dead"] = gate == "no"
+    if gate == "no" and not gate_was_dead:
+        report.send(targets, "train-gate-gone",
                     f"MERGE TRAIN GATE GONE: {train_dir}/gate.lock names a pid that is not"
                     f" running on the box. Lock: {facts.get('train_gate_lock', '') or '(empty)'}."
-                    f" {open_items} queue item(s) are open. The gate is the train's test gate."
+                    f" {open_items} queue item(s) are open. The gate is the train's test gate:"
                     f" {TRAIN_RESTART}")
-    elif gate == "yes" and train.get("gate_dead"):
-        train["gate_dead"] = not report.send(
-                    targets, "train-gate-back",
+    elif gate_was_dead and gate == "yes":
+        report.send(targets, "train-gate-back",
                     f"MERGE TRAIN GATE BACK: {train_dir}/gate.lock names a running pid again"
                     f" ({facts.get('train_gate_lock', '') or '(empty)'}).")
 
-    gone = set(train.get("procs_missing") or [])
-    for name, process in TRAIN_PROCESSES.items():
-        reading = facts.get(f"train_proc_{name}")
-        if reading == "no" and name not in gone:
-            if report.send(targets, "train-proc-gone",
-                           f"MERGE TRAIN PROCESS GONE: no process on the box matches {process}."
-                           f" Train dir {train_dir}; {open_items} queue item(s) are open."
-                           f" {TRAIN_RESTART}", about=name):
-                gone.add(name)
-        elif reading == "yes" and name in gone:
-            if report.send(targets, "train-proc-back",
-                           f"MERGE TRAIN PROCESS BACK: {process} is running again.", about=name):
-                gone.discard(name)
-    train["procs_missing"] = sorted(gone)
+    missing = sorted(name for name in TRAIN_PROCESSES
+                     if facts.get(f"train_proc_{name}") == "no")
+    previously = list(train.get("procs_missing") or [])
+    train["procs_missing"] = missing
+    if missing and missing != previously:
+        gone = ", ".join(TRAIN_PROCESSES[name] for name in missing)
+        report.send(targets, "train-procs-gone",
+                    f"MERGE TRAIN PROCESS GONE: no process on the box matches {gone}"
+                    f" ({len(missing)} of {len(TRAIN_PROCESSES)} standing train processes)."
+                    f" Train dir {train_dir}; {open_items} queue item(s) are open. For each:"
+                    f" {TRAIN_RESTART}")
+    elif previously and not missing:
+        report.send(targets, "train-procs-back",
+                    f"MERGE TRAIN PROCESSES BACK: all {len(TRAIN_PROCESSES)} standing train"
+                    f" processes are running again (was:"
+                    f" {', '.join(TRAIN_PROCESSES[name] for name in previously)}).")
 
     unreadable = [f"gate.lock ({train_dir}/gate.lock)"] if gate == "unreadable" else []
     unreadable += [TRAIN_PROCESSES[name] for name in TRAIN_PROCESSES
                    if facts.get(f"train_proc_{name}") == "unreadable"]
     if once(train, "unreadable", bool(unreadable)):
-        train["unreadable"] = report.send([train_owner, owner], "train-unreadable",
+        report.send([train_owner, owner], "train-unreadable",
                     f"MERGE TRAIN CHECK COULD NOT LOOK: devbox-offbox-probe could not read"
                     f" {'; '.join(unreadable)} on the box, so those facts are unknown this pass"
                     f" -- not alive, not dead. Everything else about the train was checked"
@@ -665,7 +650,7 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
     if mtime and open_items.isdigit() and int(open_items) > 0:
         idle = now - float(mtime)
         if once(train, "events_idle", idle >= TRAIN_IDLE_SECONDS):
-            train["events_idle"] = report.send(targets, "train-stuck",
+            report.send(targets, "train-stuck",
                         f"MERGE TRAIN STUCK: {train_dir} has {open_items} open queue item(s)"
                         f" ({facts.get('train_queue_states', '').strip()}) and events.tsv has had no"
                         f" new line for {minutes(idle)} min -- its last is from"
@@ -824,8 +809,8 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         state["ssh_last_error"] = str(error)[:300]
         log(f"{args.host} did not answer: {error}")
         if state["ssh_fail_streak"] >= 2 and not state["ssh_alerted"]:
-            state["ssh_alerted"] = report.send(
-                        [args.owner, args.chief], "box-down",
+            state["ssh_alerted"] = True
+            report.send([args.owner, args.chief], "box-down",
                         f"{args.host} DOWN: it has not answered ssh within {args.ssh_timeout} s on"
                         f" {state['ssh_fail_streak']} runs in a row, the last at {utc(now)}"
                         f" ({state['ssh_last_error']}). Nothing on it can be restarted and nothing"
@@ -835,13 +820,12 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         return 1
 
     if state["ssh_alerted"]:
-        state["ssh_alerted"] = not report.send(
-                    [args.owner, args.chief], "box-up",
+        report.send([args.owner, args.chief], "box-up",
                     f"{args.host} answers ssh again as of {utc(now)}, after"
                     f" {state['ssh_fail_streak']} failed runs. devbox-offbox-watch is checking the"
                     f" registry's sessions again.")
-    if not state["ssh_alerted"]:
-        state["ssh_fail_streak"] = 0
+    state["ssh_fail_streak"] = 0
+    state["ssh_alerted"] = False
 
     shadow["reached"] = "probed"
     facts, entries = parse_probe(probe.stdout)
@@ -923,7 +907,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
     if scan_failed:
         names = ", ".join(f"{e['title']} ({e['session']})" for e in dead)
         if once(state, "scan_failed_reported", True):
-            state["scan_failed_reported"] = report.send([args.owner], "refuse-untestable",
+            report.send([args.owner], "refuse-untestable",
                         f"NOT RESTARTED, {len(dead)} session(s) that look dead on {args.host}:"
                         f" {names}. The second liveness test did not run ({scan_failed}), and a box"
                         f" that cannot be asked is not an empty box. A resumed copy of a session"
@@ -973,7 +957,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         if held:
             record["blocked"] = True
             if once(record, "duplicate_reported", True):
-                record["duplicate_reported"] = report.send(targets, "refuse-duplicate",
+                report.send(targets, "refuse-duplicate",
                             f"NOT RESTARTED {title} ({session}): omp-session-live says it is dead,"
                             f" but {len(held)} live process(es) on {args.host} name it"
                             f" -- {'; '.join(held[:5])}. A restart could make a duplicate, so none"
@@ -988,7 +972,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             record["blocked"] = True
             if once(record, "blocked_reported", True):
                 dirs = record.get("last_dirs") or []
-                record["blocked_reported"] = report.send(targets, "refuse-flap",
+                report.send(targets, "refuse-flap",
                             f"NOT RESTARTED {title} ({session}): it died again {minutes(since)} min"
                             f" after devbox-offbox-watch restarted it at"
                             f" {utc(record['last_restart'])}. A second restart is not made."
@@ -1006,8 +990,10 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             record.setdefault("stall_hold_since", now)
             holding = now - record["stall_hold_since"]
             if holding >= STALL_HOLD_MAX:
+                record["blocked"] = True
+                record.pop("stall_hold_since", None)
                 if once(record, "stall_handover_reported", True):
-                    record["stall_handover_reported"] = report.send(targets, "stall-handover",
+                    report.send(targets, "stall-handover",
                                 f"HELD TOO LONG, now yours: {title} ({session}) has been dead and"
                                 f" held by the writeback-stall gate for {minutes(holding)} min"
                                 f" ({stall_detail}). devbox-offbox-watch stops holding it and"
@@ -1017,9 +1003,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                                 f" {describe_dirs(entry['resume'])}."
                                 f" Why it matters: {entry.get('owner_note', '(the entry says nothing)')}",
                                 about=session)
-                if record["stall_handover_reported"]:
-                    record["blocked"] = True
-                    record.pop("stall_hold_since", None)
                 continue
             left_for_stall.append(f"{title} ({session})")
             refused_ids["stall"].append(session)
@@ -1034,12 +1017,12 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
 
         tmux, stream, invalid = placement(entry)
         if invalid and record.get("refused_window") != invalid:
-            if report.send(targets, "refuse-window",
+            report.send(targets, "refuse-window",
                         f"REFUSED WINDOW for {title} ({session}): tmux={entry['tmux']} does not name"
                         f" one of {', '.join(STREAM_WINDOWS)}. Its restart uses {tmux}:chief instead;"
                         f" no window with the refused name is created. Correct the registry entry.",
-                        about=session):
-                record["refused_window"] = invalid
+                        about=session)
+            record["refused_window"] = invalid
         elif not invalid:
             record.pop("refused_window", None)
 
@@ -1070,19 +1053,19 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                       f" sami-rocqperf).", about=this_run)
 
     if once(state, "stall_refusal_reported", bool(left_for_stall)):
-        state["stall_refusal_reported"] = report.send([args.owner], "refuse-stall",
-                    f"NOT RESTARTED, {len(left_for_stall)} dead session(s) on {args.host}, which is"
-                    f" in a writeback stall: {', '.join(left_for_stall)}. Evidence: {stall_detail}."
-                    f" A resume hangs there instead of starting -- a restarter"
+        report.send([args.owner], "refuse-stall",
+                    f"NOT RESTARTED, {len(left_for_stall)} dead session(s) on {args.host}:"
+                    f" {', '.join(left_for_stall)}. The box is in a writeback stall"
+                    f" ({stall_detail}), where a resume hangs instead of starting -- a restarter"
                     f" without this rule would have made 87 useless resumes on 2026-11-04."
                     f" They are restarted on the first run after the stall clears. Nothing was"
                     f" killed.", about=session_set(refused_ids["stall"]))
     if once(state, "limit_reported", bool(left_for_limit)):
         ten = len([r for r in state["restarts"] if now - r["at"] < 600])
         hour = len([r for r in state["restarts"] if now - r["at"] < 3600])
-        state["limit_reported"] = report.send([args.owner], "refuse-limit",
-                    f"NOT RESTARTED, {len(left_for_limit)} dead session(s) on {args.host}, at the"
-                    f" restart limit: {', '.join(left_for_limit)}. {ten} restart(s)"
+        report.send([args.owner], "refuse-limit",
+                    f"NOT RESTARTED, {len(left_for_limit)} dead session(s) on {args.host}:"
+                    f" {', '.join(left_for_limit)}. The restart limit is reached: {ten} restart(s)"
                     f" in the last 10 min (limit {RESTARTS_PER_10_MIN}) and {hour} in the last hour"
                     f" (limit {RESTARTS_PER_HOUR}). devbox-offbox-watch has stopped restarting."
                     f" It starts again by itself once those windows empty, so if this repeats,"
@@ -1090,16 +1073,16 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     about=session_set(refused_ids["limit"]))
     if left_for_budget:
         report.send([args.owner], "defer-budget",
-                    f"DEFERRED TO THE NEXT RUN for want of time, {len(left_for_budget)} dead session(s) on"
-                    f" {args.host}: {', '.join(left_for_budget)}. Under {MIN_USEFUL_SECONDS} s remained of the unit's"
+                    f"DEFERRED TO THE NEXT RUN, {len(left_for_budget)} dead session(s) on"
+                    f" {args.host}: {', '.join(left_for_budget)}. This run had no wall-clock room"
+                    f" left: under {MIN_USEFUL_SECONDS} s remained of the unit's"
                     f" {UNIT_TIMEOUT_SECONDS} s (TimeoutStartSec). Nothing is wrong with"
                     f" these sessions; the next run in 5 min restarts them. If the SAME session is"
                     f" deferred run after run, the liveness leg has outgrown the budget -- measure"
                     f" a run and either make it cheaper or raise both limits together.", about=this_run)
     if once(state, "box_restart_reported", bool(left_for_box_restart)):
-        state["box_restart_reported"] = report.send([args.owner], "refuse-box-restart",
-                    f"NOT RESTARTED, {len(left_for_box_restart)} session(s) on {args.host} whose box is"
-                    f" starting again by itself:"
+        report.send([args.owner], "refuse-box-restart",
+                    f"NOT RESTARTED, {len(left_for_box_restart)} dead session(s) on {args.host}:"
                     f" {'; '.join(left_for_box_restart)}. Each one's box is being relaunched in"
                     f" place right now (`agentbox restart` hangs omp up and spawns a fresh one in"
                     f" the same container, and in that gap the session is dead by every reading"
@@ -1109,7 +1092,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" {BOX_RESTART_SECONDS} s, so a relaunch that died leaves the session"
                     f" restartable. Nothing was killed.", about=session_set(refused_ids["box_restart"]))
     if once(state, "unknown_reported", bool(left_for_unknown)):
-        state["unknown_reported"] = report.send([args.owner], "refuse-unknown",
+        report.send([args.owner], "refuse-unknown",
                     f"NOT RESTARTED, {len(left_for_unknown)} session(s) on {args.host} that no reading"
                     f" shows live: {'; '.join(left_for_unknown)}. omp-session-live gave no answer about"
                     f" them, and an answer it could not give is not \"dead\": an omp on SQL storage"

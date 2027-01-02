@@ -110,7 +110,7 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run one pass against a stand-in box and collect every notice it sent."""
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(watch.Reporter, "send",
-                        lambda self, targets, kind, text, about="": sent.append((kind, text)) or True)
+                        lambda self, targets, kind, text, about="": sent.append((kind, text)))
     state_path = tmp_path / "state.json"
 
     def run(live: str, probe: str | None = None, state: dict | None = None,
@@ -393,8 +393,7 @@ def test_a_box_notice_is_posted_once_to_fleet_alerts(
     notification = post["notification"]
     assert (notification["program"], notification["key"]) == ("devbox-offbox-watch", STALL_REFUSAL_KEY)
     assert opens_a_section(notification["url"]), notification["url"]
-    assert notification["subject"].startswith(
-        "NOT RESTARTED, 1 dead session(s) on sami-devbox, which is in a writeback stall: UTIL"), notification
+    assert notification["subject"].startswith("NOT RESTARTED, 1 dead session(s) on sami-devbox: UTIL"), notification
     assert f"told #fleet-alerts: {notification['subject'].removesuffix('…')}" in capsys.readouterr().out
     assert not record.exists(), record.read_text()
     assert not (tmp_path / "undelivered").exists()
@@ -445,92 +444,6 @@ def test_a_notice_about_one_session_is_posted_under_a_key_that_names_it(
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
     assert not record.exists(), record.read_text()
-
-
-def levels(gcloud: Path) -> list[tuple[str, str, str]]:
-    return [(note["key"].removeprefix("devbox-offbox-watch/sami-devbox/"), note["level"], note["state"])
-            for note in (post["notification"] for post in published(gcloud))]
-
-
-def test_the_end_of_a_box_alert_goes_out_as_cleared_under_the_key_of_the_alert(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    gcloud, _ = stand_ins(tmp_path, monkeypatch)
-    stalled = {"stall_since": time.time() - 3600}
-    stalled_pass(tmp_path, monkeypatch, state=stalled, live=live_text(f"live {SESSION} 1"), probe=probe_text(pressure_io_full_avg10="9.4"))
-    opened = levels(gcloud)
-    assert ("stall", "notification", "firing") in opened, opened
-    kept = json.loads((tmp_path / "state.json").read_text())
-    stalled_pass(tmp_path, monkeypatch, state=kept, live=live_text(f"live {SESSION} 1"),
-                 probe=probe_text(pressure_io_full_avg10="unknown"))
-    assert levels(gcloud) == opened, "a pass that could not read the pressure ends nothing"
-    ends = json.loads((tmp_path / "state.json").read_text()) | {"ssh_alerted": True, "ssh_fail_streak": 3}
-    stalled_pass(tmp_path, monkeypatch, state=ends, live=live_text(f"live {SESSION} 1"), probe=probe_text())
-    assert [note for note in levels(gcloud)[len(opened):] if note[2] == "cleared"] == [
-        ("box-down", "notification", "cleared"), ("stall", "notification", "cleared")]
-
-
-class SilentBox(FakeBox):
-    def ask_probe(self, *_args, **_kwargs) -> subprocess.CompletedProcess:
-        raise RuntimeError("no answer")
-
-
-def test_an_alert_that_was_not_posted_is_sent_again_and_only_a_posted_one_is_ended(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Four faults hold while the first post of each fails, then while it works, and then end."""
-    gcloud, _ = stand_ins(tmp_path, monkeypatch)
-    report = watch.Reporter(tmp_path, False, "sami-devbox")
-    state = watch.load_state(tmp_path / "none.json")
-    bad = {"pressure_io_full_avg10": "9.4", "train_present": "yes", "train_gate_pid_alive": "no",
-           **{f"train_proc_{name}": "yes" for name in watch.TRAIN_PROCESSES}, "train_proc_revert_watch": "no"}
-    good = bad | {"pressure_io_full_avg10": "0.1", "train_gate_pid_alive": "yes", "train_proc_revert_watch": "yes"}
-
-    def one_pass(facts: dict[str, str], at: float, works: bool) -> list[tuple[str, str, str]]:
-        monkeypatch.setenv("STUB_GCLOUD_PUBLISH_EXIT", "0" if works else "1")
-        before = len(published(gcloud))
-        watch.check_box(facts, state, report, at, "sami-devbox", "fleet-alerts", "")
-        watch.check_train(facts, state, report, at, "/srv/train", "fleet-alerts", "")
-        return levels(gcloud)[before:] if works else []
-
-    alerts = ["stall", "train-gate-gone", "train-proc-gone/revert_watch"]
-    one_pass(bad, 1.0e9, works=False)
-    one_pass(bad, 1.0e9 + 3600, works=False)
-    one_pass(good, 1.0e9 + 3900, works=True)
-    assert levels(gcloud)[-1][2] == "firing", "an alert that nobody saw has no end"
-    one_pass(bad, 1.0e9 + 4200, works=False)
-    assert one_pass(bad, 1.0e9 + 9000, works=True) == [(alert, "notification", "firing") for alert in alerts]
-    assert one_pass(bad, 1.0e9 + 9300, works=True) == []
-    one_pass(good, 1.0e9 + 9600, works=False)
-    assert one_pass(good, 1.0e9 + 9900, works=True) == [(alert, "notification", "cleared") for alert in alerts]
-    assert one_pass(good, 1.0e9 + 10200, works=True) == []
-
-
-def test_a_box_that_is_down_is_told_again_until_posted_and_its_end_once(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    gcloud, _ = stand_ins(tmp_path, monkeypatch)
-    args = ["--state", str(tmp_path / "state.json"), "--chief", ""]
-    monkeypatch.setattr(watch, "Remote", lambda *a, **k: SilentBox("", ""))
-    for status in ("1", "1", "0", "0"):
-        monkeypatch.setenv("STUB_GCLOUD_PUBLISH_EXIT", status)
-        assert watch.main(args) == 1
-    assert levels(gcloud) == [("box-down", "notification", "firing")] * 2, "the refused one, then the posted one"
-    monkeypatch.setattr(watch, "Remote", lambda *a, **k: FakeBox(probe_text(), live_text(f"live {SESSION} 1")))
-    for status in ("1", "0", "0"):
-        monkeypatch.setenv("STUB_GCLOUD_PUBLISH_EXIT", status)
-        assert watch.main(args) == 0
-    assert levels(gcloud)[2:] == [("box-down", "notification", "cleared")] * 2
-
-
-@pytest.mark.parametrize("kind, about, sent", [
-    ("restart", SESSION, (f"restart/{SESSION}", "record", "firing")),
-    ("after-sent", SESSION, (f"after-sent/{SESSION}", "record", "firing")),
-    ("train-gate-back", "", ("train-gate-gone", "notification", "cleared")),
-    ("train-proc-back", "snapshot_loop", ("train-proc-gone/snapshot_loop", "notification", "cleared")),
-])
-def test_a_report_is_a_record_and_the_end_of_a_train_alert_is_cleared(
-        kind: str, about: str, sent: tuple[str, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    gcloud, _ = stand_ins(tmp_path, monkeypatch)
-    assert watch.Reporter(tmp_path, False, "sami-devbox").send(["fleet-alerts"], kind, "UTIL", about=about)
-    assert levels(gcloud) == [sent]
 
 
 def test_an_owner_given_as_a_session_id_hears_box_notices_over_envoy(

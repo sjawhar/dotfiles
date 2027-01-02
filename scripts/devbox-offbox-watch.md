@@ -1,15 +1,15 @@
 # devbox-offbox-watch
 
-A watch of sami-devbox that runs **off sami-devbox**, never on it. Today it runs on
-sami-rocqperf, armed by `installers/devbox-offbox-watch.sh`, which refuses to arm on the machine
-it watches. sami-rocqperf is being shut down, so the same watch is moving into a CronJob in the
-dispatch cluster (agent-infra `monitoring/offboxwatch.go`, dispatch://INFRA-993).
+A watch of sami-devbox for a machine **off sami-devbox**. It runs nowhere: the machines that ran it
+are deleted. Do not start it again before this is repaired: it counts an alert as sent also when its
+post to #fleet-alerts failed, so nobody hears of that fault. `installers/devbox-offbox-watch.sh` arms
+it, and refuses on the machine it watches.
 
 Five files, all in `scripts/`:
 
 | File | Where it runs |
 | --- | --- |
-| `devbox-offbox-watch` | sami-rocqperf, and the cluster's pod. Decides everything; sends every message. |
+| `devbox-offbox-watch` | the machine that watches. Decides everything; sends every message. |
 | `devbox-offbox-probe` | sami-devbox. Read-only: the stall signals, the merge train's state, the registry. |
 | `devbox-offbox-act` | sami-devbox. `live`, `restart`, `await`, and `probe` under the forced command. Kills nothing. |
 | `devbox-offbox-shadow-compare` | anywhere. Reads two watchers' pass logs and says where they differ. |
@@ -17,11 +17,11 @@ Five files, all in `scripts/`:
 
 ## The two transports
 
-**Over ssh stdin, from sami-rocqperf.** The remote halves travel on stdin instead of being called
+**Over ssh stdin.** The remote halves travel on stdin instead of being called
 from the box's `~/.dotfiles`, so the watch can never run against a copy of itself that is a
 publish behind.
 
-**Under a forced command, from the dispatch cluster.** A pod has no way to ship a script: its key
+**Under a forced command, from a pod.** A pod has no way to ship a script: its key
 in sami-devbox's `~/.ssh/authorized_keys` carries
 `restrict,command="<pinned path>/devbox-offbox-act --forced"`, and a forced command gets no stdin
 of its own. `--forced-command` makes every call a verb instead: `probe`, `live <uuid>…`,
@@ -59,14 +59,8 @@ address every pass — and it is read once with `tailscale ip -4 <the node name>
 
 **Every message is also a log line.** Each alert and each refusal prints
 `OFFBOX-ALERT <json>` (kind, targets, the watched host, the text) on stdout as well as going to
-its targets. In the cluster there is no Envoy client in the pod at all and its state directory dies
-with the pass, so that line is the only thing that leaves a finished pod; a log monitor on the
-marker posts to `#fleet-alerts` and to the box-health role, and the job needs no second credential
-for it (agent-infra#2194). That monitor is agent-infra's `monitoring/offboxwatch.go`. Today it opens
-an incident for each kind of line it matches and sends a notification for it, at most one per
-300 s, to #fleet-alerts and, through the alert sink's box-health route, to INFRA's Legion controller
-(the Envoy role `legion-infra-controller`); the whole line stays in the pod's log. The targets this
-script names do not change it.
+its targets. A pod has no Envoy client and its state directory dies with the pass, so that line is
+the only thing that leaves a finished pod.
 
 ## Why it exists
 
@@ -190,7 +184,7 @@ box with too few of them looks healthy and fails hours later at one path (CURL, 
 ## When a notice comes
 
 The line in #fleet-alerts says what the watch saw on the watched box. When a box that was down or
-stalled works again, the same post says so, and nothing is left to do. The whole text is in the
+stalled works again, a post of its own says so, and nothing is left to do. The whole text is in the
 watch's own log, on the machine that runs the watch and not on the watched box:
 
 ```sh
@@ -205,6 +199,7 @@ journalctl --user -u devbox-offbox-watch --since -1d -g fleet-alerts
   refuses when it cannot tell whether the session runs, and a resume then makes a second copy. Only
   the status 1 says that the session is dead. Then repair what the text names, or resume the session
   by hand with the `resume=` line of its entry in the restart registry.
+- **A session was restarted:** nothing is left to do.
 - **The merge train:** the text names the process that is gone and the file that says how to start it.
 
 ## Where notices go
@@ -215,18 +210,13 @@ as program `devbox-offbox-watch`. dispatch://INFRA-7300's approved R2 has alerts
 through Slack, and no alert route names a fan's role; `superfans/alert-areas.yaml` in
 theorem-labs/agent-infra gives the program its fan. The alert sink posts the first 200 characters of
 the message with a link to "When a notice comes", one line per key and UTC day. The key is
-`devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about one process
-of the train or about sessions: the process, the session's id for a notice about one (its restart, a refusal of it alone, its after message
+`devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about sessions:
+the session's id for a notice about one (its restart, a refusal of it alone, its after message
 sent), and for a notice about several (`refuse-untestable`, `refuse-stall`, `refuse-limit`,
 `refuse-box-restart`) their set, the one id or `<n>-sessions-<digest of the sorted ids>`, so an
 episode for other sessions the same day is a post of its own. `report-only` and `defer-budget`,
 which speak every pass, take the run's UTC stamp instead, `run-<YYYYmmddTHHMMSSZ>`, so every pass
-posts. An end goes out as `cleared` under the key of the notice that it ends, so the sink closes that
-post: `box-up` ends `box-down`, `stall-over` ends `stall`, `train-gate-back` ends `train-gate-gone`,
-and `train-proc-back/<process>` ends `train-proc-gone/<process>`. The same fault later that day opens
-the post again, with a reply. An end comes only for a notice that #fleet-alerts took, and only on a
-reading: a pass that could not read the fact changes nothing. A restart and its after message ask
-nobody for anything, so they go out as `record`: the sink counts them and posts nothing.
+posts. A box that goes down twice in one UTC day is posted once.
 
 The route is fleet-alert's own default, so the machine the watch runs on needs nothing installed
 for it beyond `gcloud`, `jq` and `timeout`; `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the
@@ -248,9 +238,8 @@ and the merge train's to the Verified Linux lead's, roles that no session held
 Envoy's hub runs on a node of its own, off sami-devbox, so an alert about a dead sami-devbox still
 goes out; the installer prints which host the hub is and warns if it ever becomes sami-devbox. A
 post fleet-alert could not make, and a message Envoy refuses, is written to
-`~/.local/state/devbox-offbox-watch/undelivered/<time>-<kind>.txt` on sami-rocqperf, and the
-journal says so. A notice that #fleet-alerts did not take counts as not said: while its cause holds,
-the next pass says it again.
+`~/.local/state/devbox-offbox-watch/undelivered/<time>-<kind>.txt` on the machine that watches, and the
+journal says so.
 
 A role is read before it is told: `envoy role --json <role>`, Envoy's own role record, as the fan
 watch reads it. A holder whose `holder_state` is `live` hears the notice. A role that no live
@@ -266,7 +255,7 @@ one of those sessions reached nobody.
 ## Report-only
 
 It restarts nothing while `DEVBOX_OFFBOX_REPORT_ONLY` is set (the drop-in
-`~/.config/systemd/user/devbox-offbox-watch.service.d/report-only.conf` on sami-rocqperf) or
+`~/.config/systemd/user/devbox-offbox-watch.service.d/report-only.conf` on the machine that watches) or
 `--report-only` is given. Every run then logs what it would have restarted and sends the box's owner one
 message naming each session with its tmux stream target, cwd, `--dir` list and resume line. The
 target uses `chief` if absent on the server. Alerts and refusals
@@ -280,16 +269,13 @@ dead, what it would have restarted and what it refused. Every pass writes one, t
 included. `--shadow-log -` prints the line as `SHADOW-PASS <json>` instead, which is how a pod's
 pass reaches a reader — a finished pod's log is all there is of it.
 
-That is how the cluster watcher is judged before it is armed: it runs in report-only mode beside
-the sami-rocqperf one for a day, and `devbox-offbox-shadow-compare` pairs the two files pass by
+That is how a new watcher is judged before it is armed: it runs in report-only mode beside
+the old one for a day, and `devbox-offbox-shadow-compare` pairs the two files pass by
 pass (within 150 s) and prints a line per pair, `AGREE` or `DISAGREE` with the difference, plus a
 summary and an exit status.
 
 ```sh
-kubectl --context gke_theorem-agent-infra_us-west1_dispatch -n devbox-offbox-watch \
-    logs --since=25h -l app=devbox-offbox-watch --all-containers --prefix >cluster.log
-ssh sami-rocqperf cat .local/state/devbox-offbox-watch/shadow.jsonl >rocqperf.jsonl
-devbox-offbox-shadow-compare --window 24 --min-passes 288 cluster.log rocqperf.jsonl
+devbox-offbox-shadow-compare --window 24 --min-passes 288 <one watcher's file> <the other's>
 ```
 
 ## Why a run is short

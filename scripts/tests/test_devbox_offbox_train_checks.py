@@ -182,7 +182,7 @@ class Recorder:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
 
-    def send(self, targets, kind, text, about="") -> bool:
+    def send(self, targets, kind, text) -> bool:
         self.sent.append((kind, text))
         return True
 
@@ -234,34 +234,24 @@ def test_an_unreadable_gate_is_its_own_alert_and_never_an_all_clear() -> None:
 def test_a_missing_process_alerts_once_names_the_set_and_clears() -> None:
     down = facts_for(train_proc_snapshot_loop="no")
     sent, _ = passes(down, down, facts_for())
-    assert kinds(sent) == ["train-proc-gone", "train-proc-back"], sent
+    assert kinds(sent) == ["train-procs-gone", "train-procs-back"], sent
     assert "operator/snapshot.sh --loop" in sent[0][1]
     assert "agents:* tmux window" in sent[0][1] and "starts nothing" in sent[0][1]
     assert "operator/snapshot.sh --loop" in sent[1][1]
 
 
-def test_each_process_has_an_alert_and_an_end_of_its_own() -> None:
+def test_a_growing_missing_set_is_a_new_fact() -> None:
     one = facts_for(train_proc_snapshot_loop="no")
     two = facts_for(train_proc_snapshot_loop="no", train_proc_revert_watch="no")
-    sent, _ = passes(one, one, two, two, one, facts_for())
-    assert kinds(sent) == ["train-proc-gone", "train-proc-gone", "train-proc-back", "train-proc-back"], sent
-    assert ["revert_watch" in text for _, text in sent] == [False, True, True, False], sent
+    sent, _ = passes(one, one, two, two, facts_for())
+    assert kinds(sent) == ["train-procs-gone", "train-procs-gone", "train-procs-back"], sent
+    assert "operator/revert_watch.py" in sent[1][1]
 
 
 def test_an_unreadable_process_reading_is_not_a_missing_process() -> None:
     sent, _ = passes(facts_for(train_proc_revert_watch="unreadable"))
     assert kinds(sent) == ["train-unreadable"], sent
     assert "operator/revert_watch.py" in sent[0][1]
-
-
-@pytest.mark.parametrize("fact, name", [("train_gate_pid_alive", "gate"), ("train_proc_revert_watch", "proc")])
-def test_an_unreadable_pass_does_not_end_the_alert_and_the_next_good_one_does(fact: str, name: str) -> None:
-    gone, unread = facts_for(**{fact: "no"}), facts_for(**{fact: "unreadable"})
-    sent, _ = passes(gone, unread)
-    assert kinds(sent) == [f"train-{name}-gone", "train-unreadable"], sent
-    sent, _ = passes(gone, unread, gone, unread, facts_for(), facts_for())
-    assert [kind for kind in kinds(sent) if kind != "train-unreadable"] == [
-        f"train-{name}-gone", f"train-{name}-back"], sent
 
 
 def test_all_five_alive_says_nothing() -> None:
