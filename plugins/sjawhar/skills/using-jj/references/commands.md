@@ -57,11 +57,11 @@ The ownership and descendant checks in SKILL.md, section 3, apply to every rewri
 
 ## Identity
 
-jj refuses to push a commit with no author or committer. If none is configured, get the user's authorization for the identity, then set it before the first commit:
+jj refuses to push a commit with no author or committer. If none is configured, get the user's authorization for the identity, then set it before the first commit, with the repository's own identity tool if it has one, otherwise:
 
 ```bash
-jj config set --user user.name "Your Name"   # or --repo
-jj config set --user user.email "you@example.com"
+jj config set --repo user.name "Your Name"
+jj config set --repo user.email "you@example.com"
 JJ_USER="Your Name" JJ_EMAIL="you@example.com" jj new -m "message"   # one command
 ```
 
