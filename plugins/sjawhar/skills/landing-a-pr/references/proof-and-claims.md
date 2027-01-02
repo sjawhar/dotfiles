@@ -4,7 +4,7 @@ Read before you certify end-to-end evidence, refresh `## Verification`, or make 
 
 ## Proof rows
 
-What a change must prove, and the fields each `## Verification` row records, are in `opening-a-pr`'s step 4 reference (`opening-a-pr/references/proof.md`). Add to each row: the full tested sha with the base, version and configuration it ran with; the assertion that decides the scenario, not a job name; the exact command or driver; and each blind spot or blocked or skipped part, with its exact cause.
+What a change must prove, and the fields each `## Verification` row records, are in `opening-a-pr`'s step 4 reference (`opening-a-pr/references/proof.md`). Add to each row: the full tested sha with the base, version and configuration it ran with; the assertion that decides the scenario, not a job name; the exact command or driver; and each blind spot or blocked or skipped part, with its exact cause. A `POST-DEPLOY` row records its check, expected result and job, and gets the tested sha and outcome when `post-merge` reads the result.
 
 A static check, a preview, an unrelated green deployment or a unit suite that does not drive the affected path is groundwork, not this proof. A focused test or CI job that drives it, with a control, is proof.
 

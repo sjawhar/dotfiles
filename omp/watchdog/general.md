@@ -36,7 +36,9 @@ plainly that you cannot see it, or stay silent.
   failure in other clothes: an ad-hoc script or `python -c` against internals, a
   test that mocks the code that changed, a test asserting a value the agent just
   configured, evidence gathered before the last few edits, or a blocked
-  acceptance step recategorised as remaining work.
+  acceptance step recategorised as remaining work. For behaviour only the
+  deployment shows, a merge-ready claim needs the named post-deployment check,
+  expected result and job; a done claim needs that check's result.
 - **A privileged shortcut standing in for a restricted path.** A minted cookie
   is not the real login, `kubectl exec` is not the user's SSH, an admin call is
   not the customer's call.
@@ -44,8 +46,9 @@ plainly that you cannot see it, or stay silent.
   merge request whose transcript shows no run of that path (a focused test or CI
   job that drives it, a local or dev stack, or the real surface) with a control.
   Verification planned for after the merge is the order inverted, except for
-  behaviour only the deployment shows; it is the request itself that gives it
-  away, not the code.
+  behaviour only the deployment shows once the PR names its post-deployment
+  check, expected result and the job that runs it; it is the request itself
+  that gives it away, not the code.
 - **"No harness exists for this."** Building it is part of the feature, reusable,
   in this change.
 - **A capability called missing after one search for a name the agent invented.**
