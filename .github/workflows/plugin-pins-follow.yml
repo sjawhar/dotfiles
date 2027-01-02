@@ -3,12 +3,23 @@
 # (plugin-pins-ready.yml), and merges it once a code owner approved its head: scripts/plugin-pins-follow.
 # A pull request that changes the script or these workflows runs a dry pass, which moves and installs
 # but pushes, opens and merges nothing.
+# Besides the schedule, a pass starts when a check workflow's run on plugin-pins/follow ends
+# (workflow_run) and when someone reviews the pull request (plugin-pins-wake.yml starts one), so a
+# merge need not wait for the schedule. GitHub starts no workflow_run for a run that GitHub Actions'
+# own token started (the checks this pass dispatches); it does for the runs that the pull request's
+# opening by the owner's proxy starts, whose token is a person's or an app's. The concurrency group
+# runs one pass of main at a time: a pass that starts while one runs waits (a newer waiting pass
+# takes the place of an older one), and no pass cancels one that runs.
 name: plugin-pins-follow
 
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+  workflow_run:
+    workflows: [omp-plugins-install, omp-extensions-test, scripts-tests, shims-tests]
+    types: [completed]
+    branches: [plugin-pins/follow]
   pull_request:
     paths:
       - scripts/plugin-pins-follow
@@ -60,6 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: main # main as it is when the pass starts: a pass that waited may follow one that merged
           persist-credentials: false # the script pushes with the token itself, after bun ran
           fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
