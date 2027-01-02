@@ -15,6 +15,7 @@ minimum_release_age_excludes = [
   "forward",
   "secrets",
   "agent-secrets",
+  "envoy",
 ]
 idiomatic_version_file_enable_tools = ["rust"]
 
@@ -113,6 +114,7 @@ shfmt = "3.14.1"
 forward = "github:sjawhar/forward"
 secrets = "github:sjawhar/forward"
 agent-secrets = "github:sjawhar/legion"
+envoy = "github:cybermonklabs/legion"
 mautrix-instagram = "github:mautrix/meta"
 
 [tools.forward]
@@ -130,6 +132,14 @@ platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum
 platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:4f0faf1746cbace90648c915e263dd9ecad668dc1755590d64d84551d5c875e2" }
 platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:b38b473f871cdd03aa2d3f0d85d760aefa4fe40344e0903d4f8d6d698282a2de" }
 platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:d0407193064c705257969620ed73601f43f9e5d980efc9073bd457506ad279c2" }
+
+# Release candidate placeholder. Replace the tag and all four checksums with the published release.
+[tools.envoy]
+version = "legion-cli-v0.0.0-phasec1"
+platforms.linux-x64   = { asset_pattern = "legion-cli-linux-amd64.tar.gz", checksum = "sha256:62a11d9cdbf5a1071ce7b93767b5e48aa8723b4a8b1b47c9835c70ff89152bf8" }
+platforms.linux-arm64 = { asset_pattern = "legion-cli-linux-arm64.tar.gz", checksum = "sha256:c98e2792dc3a04faa455454407cfaefcae83014a38485ee4012977934d079bbe" }
+platforms.macos-x64   = { asset_pattern = "legion-cli-darwin-amd64.tar.gz", checksum = "sha256:ff351ed40f63bf048b802cb090d147dc1e5b3b83f1cc8121f9945325a3377244" }
+platforms.macos-arm64 = { asset_pattern = "legion-cli-darwin-arm64.tar.gz", checksum = "sha256:cfcb047e43a6e3e3ec0490de7678297a6f4a3a8408413ccc70e1573f7d0cfdeb" }
 
 [tools."github:sjawhar/mailbox"]
 version = "2.4.0"

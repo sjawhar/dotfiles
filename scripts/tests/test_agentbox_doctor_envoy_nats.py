@@ -47,7 +47,15 @@ def run_check(
         if not link.is_symlink():
             link.symlink_to(bun)
         path = f"{bin_dir}:{path}"
-    env = {"HOME": str(file.parent), "PATH": path, "DOTFILES_DIR": str(dotfiles_dir), **route}
+    envoy_cli = shutil.which("envoy")
+    assert envoy_cli, "install the pinned Envoy binary before running the doctor tests"
+    bin_dir = file.parent / "envoy-bin"
+    bin_dir.mkdir(exist_ok=True)
+    link = bin_dir / "envoy"
+    if not link.is_symlink():
+        link.symlink_to(envoy_cli)
+    env = {"HOME": str(file.parent), "DOTFILES_DIR": str(dotfiles_dir), **route,
+           "PATH": f"{bin_dir}:{route.get('PATH', path)}"}
     script = (
         f'source "{AGENTBOX}"\n'
         + 'ok() { echo "ok   $*"; }; fail() { echo "FAIL $*"; }\n'
@@ -349,7 +357,7 @@ def test_file_seed_command_uses_config_directory(tmp_path: Path) -> None:
         assert out == probe_pass(server) + "ok   natsSeed command prints a seed\n", out
         _ = seed_file.rename(cwd / seed_file.name)
         out = run_check(file, config, cwd=cwd)
-    assert_file_seed_failure(out, server, file, "envoy.natsSeed's command", seed)
+    assert_file_seed_failure(out, server, file, "envoy.natsSeed: the command exited", seed)
 
 
 def assert_unusable_file_seed(tmp_path: Path, value: str, reason: str, private_value: str) -> None:
@@ -369,16 +377,16 @@ def assert_file_seed_failure(out: str, server: str, file: Path, reason: str, pri
 
 def test_file_seed_command_rejects_nonzero_exit(tmp_path: Path) -> None:
     seed = "test-seed-marker"
-    assert_unusable_file_seed(tmp_path, f"!echo {seed}; exit 1", "envoy.natsSeed's command", seed)
+    assert_unusable_file_seed(tmp_path, f"!echo {seed}; exit 1", "envoy.natsSeed: the command exited with status 1", seed)
 
 
 def test_file_seed_command_rejects_internal_whitespace(tmp_path: Path) -> None:
-    assert_unusable_file_seed(tmp_path, "!echo a b", "envoy.natsSeed's command", "a b")
+    assert_unusable_file_seed(tmp_path, "!echo a b", "envoy.natsSeed: the command printed more than one line", "a b")
 
 
 def test_literal_file_seed_rejects_internal_nbsp(tmp_path: Path) -> None:
     seed = "test\u00a0seed-marker"
-    assert_unusable_file_seed(tmp_path, seed, "envoy.natsSeed holds whitespace or a control character", "seed-marker")
+    assert_unusable_file_seed(tmp_path, seed, "envoy.natsSeed: holds whitespace or a control character", "seed-marker")
 
 
 def test_literal_and_empty_file_seed_keep_their_diagnostics(tmp_path: Path) -> None:
@@ -528,7 +536,7 @@ def assert_unusable_bearer_stops_envoy(
 def test_missing_bearer_file_stops_envoy(tmp_path: Path) -> None:
     marker = "missing-token-path-marker"
     assert_unusable_bearer_stops_envoy(
-        tmp_path, {}, marker, reason="ENVOY_TOKEN_FILE names a file that could not be read",
+        tmp_path, {}, marker, reason="ENVOY_TOKEN_FILE: names a file that could not be read",
         ENVOY_TOKEN_FILE=str(tmp_path / marker),
     )
 
@@ -581,7 +589,7 @@ def test_bearer_command_uses_config_directory(tmp_path: Path) -> None:
         _ = token_file.rename(cwd / token_file.name)
         out = run_check(file, command, cwd=cwd, **METADATA_ROUTE)
     line, = out.splitlines()
-    assert line.startswith(f"FAIL {file}: envoy.token's command"), out
+    assert line.startswith(f"FAIL {file}: envoy.token: the command exited"), out
     assert line.endswith(": box sessions have no Envoy"), out
     assert token not in out
 
@@ -675,12 +683,12 @@ def test_case_12_listener_with_a_url_the_plugin_refuses_fails(tmp_path: Path) ->
 def test_refuses_unrecognized_envoy_key_before_checking_inbound(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
     out = run_check(file, {"inbound": "listener", "extra": 1}, **METADATA_ROUTE)
-    assert out == f"FAIL {file}: unrecognized envoy key(s): envoy.extra: box sessions have no Envoy\n"
+    assert out == f"FAIL {file}: envoy.extra: Unrecognized key: box sessions have no Envoy\n"
 
 
 def test_a_refused_file_is_named_before_ENVOY_URL_and_the_listener_address(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
-    expected = f"FAIL {file}: unrecognized envoy key(s): envoy.extra: box sessions have no Envoy\n"
+    expected = f"FAIL {file}: envoy.extra: Unrecognized key: box sessions have no Envoy\n"
     envoy = {"inbound": "listener", "url": "http://hub.example:9020", "extra": 1}
     assert run_check(file, envoy, **METADATA_ROUTE) == expected
     assert run_check(file, envoy, ENVOY_URL="http://127.0.0.256:9020", **METADATA_ROUTE) == expected
@@ -720,7 +728,6 @@ def run_listener_with_http_url_stub(tmp_path: Path, body: str) -> str:
     scripts = dotfiles / "scripts"
     scripts.mkdir(parents=True)
     (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
-    (scripts / "envoy").symlink_to(DOTFILES / "scripts" / "envoy")
     helper = scripts / "http-url"
     _ = helper.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     helper.chmod(0o700)

@@ -6,5 +6,6 @@ ConditionPathIsDirectory=/mnt/nvme/%u/tmp
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-Environment=PATH=%h/.local/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.local/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=MISE_DATA_DIR=%h/.mise
 ExecStart=%h/.dotfiles/devbox/session-scratch-reap --tmp

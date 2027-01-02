@@ -65,7 +65,7 @@ def main() -> None:
             say("the head is this session's own commit, nobody told")
             return
         sent = subprocess.run(
-            ["envoy", "send", "--message-file", "-", session],
+            ["envoy", "session", "send", session, "--message-file", "-"],
             input=text, capture_output=True, text=True, timeout=60,
         )
         if sent.returncode == 0:

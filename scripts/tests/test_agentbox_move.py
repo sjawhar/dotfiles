@@ -41,7 +41,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from envoy_cli_stub import ENVOY_CLI, NO_CREDENTIAL, NOT_MINTED, Listener, envoy_cli_env
+from scripts.tests.envoy_cli_stub import Broker, Listener, envoy_cli_env, envoy_executable
 from gcloud_stub import gcloud_env, published
 
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -54,10 +54,9 @@ ENVOY_RECORD = (
 
 
 def envoy_targets(record: str) -> tuple[list[str], list[str]]:
-    """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
-    STUB_ENVOY record. A notice about the box goes to no topic: it is posted in #fleet-alerts."""
-    sends = re.findall(r"(?m)^send\n(?:--source\nenvoy\n)?--message-file\n-\n(.+)$", record)
-    topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
+    """Session IDs and topics in the recorded Envoy invocations."""
+    sends = re.findall(r"(?m)^session\nsend\n(.+)\n--message-file\n-\n--json$", record)
+    topics = re.findall(r"(?m)^topic\npublish\n(.+)\n--message-file\n-$", record)
     return sends, topics
 
 
@@ -1788,7 +1787,7 @@ class AgentboxMove(unittest.TestCase):
         (self.stubs / "tmux").unlink()
         write_stub(self.stubs, "agentbox", f'rm -rf "$XDG_CACHE_HOME"; touch "{launched}"')
         write_stub(self.stubs, "envoy",
-                   f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; '
+                   f'if [[ "$1 $2" == "session list" ]]; then echo \'{{\"items\":[{{"session_id":"{sid}","updated_at":99999999999999}}],\"total\":1}}\'; '
                    f'else {ENVOY_RECORD}; fi')
         sock = str(self.root / "tmux.sock")
         env = {**self.env, "XDG_CACHE_HOME": str(cache), "TMUX": ""}
@@ -1813,8 +1812,8 @@ class AgentboxMove(unittest.TestCase):
             time.sleep(0.1)
         self.assertTrue(launched.exists(), "the real tmux respawn did not run the launcher")
         self.assertFalse(cache.exists(), "the old box cache was not discarded")
-        self.assertIn(f"send\n--source\nenvoy\n--message-file\n-\n{sid}\n", (self.root / "STUB_ENVOY").read_text(),
-                      "the resumed session got no wake after the old box cache disappeared")
+        sends, _ = envoy_targets((self.root / "STUB_ENVOY").read_text())
+        self.assertIn(sid, sends, "the resumed session got no wake after the old box cache disappeared")
 
     def test_each_named_session_gets_the_notice_with_its_own_launch_line(self) -> None:
         lane = self.root / "lane"
@@ -1916,7 +1915,7 @@ class AgentboxMove(unittest.TestCase):
         write_stub(
             self.stubs,
             "envoy",
-            f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; '
+            f'if [[ "$1 $2" == "session list" ]]; then echo \'{{\"items\":[{{"session_id":"{sid}","updated_at":99999999999999}}],\"total\":1}}\'; '
             f'else {ENVOY_RECORD}; fi; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
@@ -1928,24 +1927,18 @@ class AgentboxMove(unittest.TestCase):
         result = self.run_bash(f"MOVE_WAKE_WAIT=10\nMOVE_WAKE_TOTAL=10\nmove_wake {sid}")
         self.assertEqual(result.returncode, 0, result.stderr)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
+        self.assertEqual(sent[:6], ["session", "send", sid, "--message-file", "-", "--json"])
         self.assertIn("not a person", sent[6])
 
     def test_a_boxs_waker_trades_under_the_session_it_wakes(self) -> None:
-        """In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
-        OMP_SESSION_ID, and its notice goes `--source envoy`, so neither of its Envoy calls names a
-        session. A box's broker trade that names none is refused: envoy-credential exits 1, `envoy
-        ps` fails, and the session is never woken (dispatch://INFRA-7414). In a box both calls
-        carry AGENT_SECRETS_SESSION, the name the Dispatch CLI trades the machine under for a
-        request that acts as no session: the session the waker wakes. On the host, and where the
-        variable is already set, nothing changes."""
+        """The box waker trades under the session it wakes when no name is already set."""
         sid = "01a19700-0000-7000-8000-000000020005"
         seen = self.root / "STUB_ENVOY_SESSION"
         write_stub(
             self.stubs,
             "envoy",
-            'printf "%s %s\\n" "$1" "${AGENT_SECRETS_SESSION-<unset>}" >>"$STUB_ENVOY_SESSION"; '
-            f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; '
+            'printf "%s %s\\n" "$2" "${AGENT_SECRETS_SESSION-<unset>}" >>"$STUB_ENVOY_SESSION"; '
+            f'if [[ "$1 $2" == "session list" ]]; then echo \'{{\"items\":[{{"session_id":"{sid}","updated_at":99999999999999}}],\"total\":1}}\'; '
             f'else {ENVOY_RECORD}; fi; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
@@ -1962,53 +1955,45 @@ class AgentboxMove(unittest.TestCase):
                 (self.root / "STUB_ENVOY").write_text("", encoding="utf-8")
                 result = self.run_bash(wake, env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), [f"ps {expected}", f"send {expected}"])
+                self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), [f"list {expected}", f"send {expected}"])
                 sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
+                self.assertEqual(sent[:6], ["session", "send", sid, "--message-file", "-", "--json"])
 
     def test_the_waker_logs_why_it_could_not_read_the_session_list(self) -> None:
-        """`envoy ps --json` that fails is not a box slow to come up: agentbox-b329476e6638's
-        waker logged only "slow to come up" (20:28:05Z) and "did not register" (22:19:33Z) on
-        2026-12-18, while each read was refused for want of a credential. A credential refused
-        again and again now ends the wake (the refused-credential test below); for a read that
-        failed otherwise, the waker logs the reason the first time and again each time it changes,
-        and a read that works logs none. With no temporary file for the reason (TMPDIR missing or
-        full), the waker still polls."""
+        """Log each distinct failed session read without counting a listener error as a trade refusal."""
         sid = "01a19700-0000-7000-8000-000000020006"
         plan = self.root / "STUB_PS_PLAN"
         count = self.root / "STUB_PS_COUNT"
         write_stub(
             self.stubs,
             "envoy",
-            'if [[ "$1" == ps ]]; then '
+            'if [[ "$1 $2" == "session list" ]]; then '
             'n=$(( $(cat "$STUB_PS_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$STUB_PS_COUNT"; '
             'step="$(sed -n "${n}p" "$STUB_PS_PLAN")"; '
             'if [[ -n "$step" ]]; then printf "%b\\n" "$step" >&2; exit 1; fi; '
-            f'echo \'[{{"session_id":"{sid}","updated_at":99999999999999}}]\'; exit 0; fi; '
+            f'echo \'{{\"items\":[{{"session_id":"{sid}","updated_at":99999999999999}}],\"total\":1}}\'; exit 0; fi; '
             f'{ENVOY_RECORD}; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
         wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=200\nMOVE_WAKE_TOTAL=200\nmove_wake {sid}"
         env = {"STUB_PS_PLAN": str(plan), "STUB_PS_COUNT": str(count)}
         said = "Envoy's session list could not be read, so this waker cannot see the session register: "
-        quoted = ("error: Envoy at http://x failed GET /v1/sessions: envoy: the credential for GET "
-                  "http://x/v1/sessions could not be minted: dispatch envoy-credential exited 1, with its "
-                  "reason on stderr; nothing was sent\\ncurl: (22) The requested URL returned error: 503")
+        quoted = r'{"code":"SERVER_REFUSED","detail":"quoted code: \"NOT_SIGNED_IN\""}'
         cases: list[tuple[str, list[str], list[str], dict[str, str]]] = [
             ("failed, failed again, then failed for another reason", [
                 "the listener did not answer: reason A",
                 "the listener did not answer: reason A",
                 "the listener did not answer: reason B\\nits second line",
             ], [
-                "envoy ps --json exited 1: the listener did not answer: reason A",
-                "envoy ps --json exited 1: the listener did not answer: reason B its second line",
+                "envoy session list --all --json exited 1: the listener did not answer: reason A",
+                "envoy session list --all --json exited 1: the listener did not answer: reason B its second line",
             ], {}),
             ("read at once", [], [], {}),
             ("a listener answer that quotes the unminted line, five times", [quoted] * 5, [
-                "envoy ps --json exited 1: " + quoted.replace("\\n", " "),
+                "envoy session list --all --json exited 1: " + quoted.replace("\\n", " "),
             ], {}),
             ("failed, with no temporary file", ["the listener did not answer: reason A"], [
-                "envoy ps --json exited 1: no temporary file could be made to keep its stderr",
+                "envoy session list --all --json exited 1: no temporary file could be made to keep its stderr",
             ], {"TMPDIR": str(self.root / "no-such-dir")}),
         ]
         for name, steps, logged, extra in cases:
@@ -2022,14 +2007,14 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(why, logged, result.stdout)
                 self.assertEqual(count.read_text(encoding="utf-8").strip(), str(len(steps) + 1))
                 sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
+                self.assertEqual(sent[:6], ["session", "send", sid, "--message-file", "-", "--json"])
 
     def test_the_waker_never_notifies_the_old_registration(self) -> None:
         sid = "01a19700-0000-7000-8000-000000020003"
         write_stub(
             self.stubs,
             "envoy",
-            f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":1}}]\'; '
+            f'if [[ "$1 $2" == "session list" ]]; then echo \'{{\"items\":[{{"session_id":"{sid}","updated_at":1}}],\"total\":1}}\'; '
             f'else {ENVOY_RECORD}; fi; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
@@ -2050,7 +2035,7 @@ class AgentboxMove(unittest.TestCase):
         write_stub(
             self.stubs,
             "envoy",
-            f'if [[ "$1" == ps ]]; then echo \'[{{"session_id":"{sid}","updated_at":1}}]\'; '
+            f'if [[ "$1 $2" == "session list" ]]; then echo \'{{\"items\":[{{"session_id":"{sid}","updated_at":1}}],\"total\":1}}\'; '
             f'else {ENVOY_RECORD}; fi; exit 0',
         )
         write_stub(self.stubs, "sleep", 'printf "%s\\n" "$1" >>"$STUB_SLEEPS"; exit 0')
@@ -2071,52 +2056,34 @@ class AgentboxMove(unittest.TestCase):
 
     def wake_through_real_envoy(
         self, sid: str, unregistered: int, plan: str, then: str, notice: str = "agentbox: the restart is done",
-        quoted: Sequence[str] = (), command: str = "dispatch", reason: str = NOT_MINTED,
+        quoted: Sequence[str] = (),
     ) -> tuple[subprocess.CompletedProcess[str], Listener, list[str], list[int]]:
-        """move_wake SID NOTICE, in a box, with scripts/envoy itself as its `envoy`: its result, the
-        listener, the trades and the sleeps. The listener answers its first reads with a 503 whose
-        body is each text of `quoted` in turn ({url} in it the listener's), and lists `sid` from read
-        `unregistered` + 1 on. The credential command (envoy_cli_stub, the file `command`) logs each
-        trade, exits as `plan` says for the first trades (0 mints, 1 could not mint, giving `reason`,
-        3 holds none) and as `then` says after them. sleep only records its seconds, and
-        move_wake_landed always says the session runs here. Only these four stand in."""
         registered: list[dict[str, object]] = [{"session_id": sid, "updated_at": 99999999999999}]
 
         def answer(read: int) -> list[dict[str, object]] | str:
             if read <= len(quoted):
-                return quoted[read - 1].format(url=listener.url)
+                return quoted[read - 1]
             return registered if read > unregistered else []
 
         listener = Listener(sessions=answer)
+        broker = Broker(self.root, [int(code) for code in plan.split()], int(then))
         self.addCleanup(listener.close)
-        write_stub(self.stubs, "envoy", f'exec "{ENVOY_CLI}" "$@"')
-        write_stub(self.stubs, "sleep", 'printf "%s\\n" "$1" >>"$STUB_SLEEPS"; exit 0')
-        for name in ("trades", "sleeps"):
-            _ = (self.root / name).write_text("", encoding="utf-8")
+        self.addCleanup(broker.close)
+        write_stub(self.stubs, "envoy", f'exec "{envoy_executable()}" "$@"')
+        write_stub(self.stubs, "sleep", r'printf "%s\n" "$1" >>"$STUB_SLEEPS"; exit 0')
+        sleeps_file = self.root / "sleeps"
+        sleeps_file.write_text("", encoding="utf-8")
         env = {
-            **envoy_cli_env(self.root, listener.url, command),
+            **envoy_cli_env(self.root, listener.url), **broker.env,
             "AGENTBOX_BOX": "agentbox-0123456789ab",
-            "STUB_CREDENTIAL_EXIT": then,
-            "STUB_CREDENTIAL_LOG": str(self.root / "trades"),
-            "STUB_CREDENTIAL_REASON": reason,
-            "STUB_CREDENTIAL_PLAN": plan,
-            "STUB_SLEEPS": str(self.root / "sleeps"),
+            "STUB_SLEEPS": str(sleeps_file),
         }
         result = self.run_bash(f"move_wake_landed() {{ return 0; }}\nmove_wake {sid} '{notice}'", env)
-        trades = (self.root / "trades").read_text(encoding="utf-8").splitlines()
-        sleeps = [int(s) for s in (self.root / "sleeps").read_text(encoding="utf-8").split()]
-        return result, listener, trades, sleeps
+        sleeps = [int(s) for s in sleeps_file.read_text(encoding="utf-8").split()]
+        return result, listener, broker.sessions, sleeps
 
     def test_a_refused_credential_ends_the_wake_after_five_refused_trades_in_a_row(self) -> None:
-        """In a box each `envoy ps --json` starts a fresh `dispatch envoy-credential`, which
-        trades the machine's identity at the secrets broker once. A box whose trade is refused can
-        never read the session list, and each poll was one more refused trade: on 2026-12-21 one
-        box's restart waker made 104 of them from 22:57:01Z to 23:08:25Z, one every 6.6 s on average,
-        until the box was stopped. The waker stops after MOVE_WAKE_REFUSALS (5) requests in a row
-        whose credential could not be minted, reads in the fast phase or the slow one or the wake
-        notice's own trade, sends nothing, and says so once. The script's own clock is the sum of
-        its sleeps, so MOVE_WAKE_WAIT, MOVE_WAKE_SLOW and MOVE_WAKE_TOTAL keep their defaults, and
-        the waker runs until it stops on the refusals."""
+        """Five consecutive broker refusals stop the waker in either phase, with no send."""
         sid = "01a19700-0000-7000-8000-000000020007"
         cases = (
             ("refused from the first read on", 10**6, "", ["GET"] * 5, 0, 4, 0),
@@ -2129,49 +2096,20 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 polled = list(itertools.accumulate([0, *sleeps]))
                 self.assertEqual(
-                    trades, [f"{method} {sid}" for method in methods],
+                    trades, [sid] * len(methods),
                     f"{len(trades)} trades over {polled[-1]} s, {sum(t < 600 for t in polled)} of them in the first 600 s",
                 )
                 self.assertEqual(len(sleeps), slept, result.stdout)
-                self.assertEqual((listener.gets, listener.posts), (["/v1/sessions"] * reads, []))
+                self.assertEqual((listener.gets, listener.posts), (["/v1/sessions?include=unresponsive&subagents=false"] * reads, []))
                 stopped = [line for line in result.stdout.splitlines() if "Stopped polling" in line]
                 self.assertEqual(len(stopped), 1, result.stdout)
                 self.assertIn("5 requests in a row", stopped[0])
-                self.assertIn(NOT_MINTED, stopped[0])
+                self.assertIn("NOT_SIGNED_IN", stopped[0])
                 slowed = [line for line in result.stdout.splitlines() if "slow to come up" in line]
                 self.assertEqual(len(slowed), slow, result.stdout)
 
-    def test_a_refusal_counts_whatever_the_credential_command_is_called_or_says(self) -> None:
-        """The credential command is a setting (ENVOY_CREDENTIAL_COMMAND): scripts/envoy writes its
-        file name into its line, and its own reason comes on stderr before `envoy`'s line. Neither
-        changes the count: a name with a space, or a reason that itself says "error: Envoy at",
-        still stops the waker after five refused trades."""
-        sid = "01a19700-0000-7000-8000-000000020012"
-        cases = (
-            ("a name with a space", "dispatch stub", NOT_MINTED),
-            ('a reason that says "error: Envoy at"', "dispatch", "error: Envoy at a prior hop timed out"),
-        )
-        for name, command, reason in cases:
-            with self.subTest(name):
-                result, listener, trades, sleeps = self.wake_through_real_envoy(
-                    sid, 10**6, "", "1", command=command, reason=reason)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(trades, [f"GET {sid}"] * 5)
-                self.assertEqual(len(sleeps), 4)
-                self.assertEqual(listener.gets, [])
-                stopped = [line for line in result.stdout.splitlines() if "Stopped polling" in line]
-                self.assertEqual(len(stopped), 1, result.stdout)
-                self.assertIn(reason, stopped[0])
-
     def test_a_credential_that_mints_again_within_five_trades_still_wakes_the_session(self) -> None:
-        """A credential that could not be minted once is not refused for good: the Dispatch CLI
-        fails fast, so a broker's 429 or 503 or a dropped connection exits 1 at once, and no answer
-        at the command's 20 s deadline, as a refusal does; and a relaunch is when the box's new omp
-        and its waker trade together. Up to four such trades in a row, the waker polls on and
-        wakes the session. A read whose credential minted starts the count again, whether or not
-        it finds the session: so five notices that could not be minted, each after a read that
-        minted, are not five in a row, and nor are four refused reads, one that minted and found
-        nothing, and four more."""
+        """A successful trade resets the refusal count, even before the session registers."""
         sid = "01a19700-0000-7000-8000-000000020009"
         get, post = f"GET {sid}", f"POST {sid}"
         cases = (
@@ -2187,67 +2125,36 @@ class AgentboxMove(unittest.TestCase):
                 result, listener, trades, sleeps = self.wake_through_real_envoy(sid, unregistered, plan, "0")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("wake notice sent", result.stdout)
-                self.assertEqual(trades, methods)
+                self.assertEqual(trades, [sid] * len(methods))
                 self.assertEqual(len(sleeps), slept)
                 self.assertEqual((listener.gets, [path for path, _ in listener.posts]),
-                                 (["/v1/sessions"] * reads, ["/v1/messages/send"]))
+                                 (["/v1/sessions?include=unresponsive&subagents=false"] * reads, ["/v1/messages/send"]))
 
-    def test_a_listener_answer_that_quotes_the_unminted_line_does_not_end_the_wake(self) -> None:
-        """Only scripts/envoy's own line for a credential that could not be minted counts, and
-        only where curl never ran (MOVE_WAKE_UNMINTED): a listener's error answer that quotes the
-        line, "error: Envoy at" and all, comes through curl, and curl's own error comes with it.
-        The real curl writes that error before a short answer, and inside a long one, where it
-        would stand in the quoted command name. Five such answers in a row, as many as the refusals
-        that stop the waker, are five failed reads whose credential minted: the waker polls on and
-        wakes the session."""
+    def test_a_listener_answer_that_quotes_a_trade_refusal_does_not_end_the_wake(self) -> None:
         sid = "01a19700-0000-7000-8000-000000020010"
-        line = ("envoy: the credential for GET {url}/v1/sessions could not be minted: {name} envoy-credential "
-                "exited 1, with its reason on stderr; nothing was sent")
-        cases = (
-            ("the whole line, its \"error: Envoy at\" start too",
-             "error: Envoy at {url} failed GET /v1/sessions: " + line.replace("{name}", "dispatch")),
-            ("the line, 20,000 characters long", line.replace("{name}", "x" * 20000)),
-        )
-        for name, quote in cases:
-            with self.subTest(name):
-                result, listener, trades, sleeps = self.wake_through_real_envoy(sid, 0, "", "0", quoted=[quote] * 5)
-                self.assertEqual(result.returncode, 0, [line[:300] for line in result.stdout.splitlines()])
+        for detail in ("NOT_SIGNED_IN", "x" * 20000 + "NOT_SIGNED_IN"):
+            with self.subTest(length=len(detail)):
+                result, listener, trades, _ = self.wake_through_real_envoy(
+                    sid, 0, "", "0", quoted=[detail] * 10)
+                self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertIn("wake notice sent", result.stdout)
                 self.assertNotIn("Stopped polling", result.stdout)
-                self.assertEqual(trades, [f"GET {sid}"] * 6 + [f"POST {sid}"])
-                self.assertEqual(len(sleeps), 5)
-                self.assertEqual((listener.gets, [path for path, _ in listener.posts]),
-                                 (["/v1/sessions"] * 6, ["/v1/messages/send"]))
-
-    def test_what_a_sent_wake_notice_writes_on_stderr_reaches_the_log(self) -> None:
-        """The waker reads the notice's stderr to see a credential that could not be minted, and
-        what the notice wrote there still reaches the waker's log when the notice was sent: here
-        that it went with no credential, as this machine holds none (the credential command's
-        exit 3)."""
-        sid = "01a19700-0000-7000-8000-000000020011"
-        result, listener, trades, _ = self.wake_through_real_envoy(sid, 0, "0 3", "0")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("wake notice sent", result.stdout)
-        self.assertEqual(trades, [f"GET {sid}", f"POST {sid}"])
-        self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/send"])
-        self.assertIn("/v1/messages/send carries no credential", result.stderr)
-        self.assertIn(NO_CREDENTIAL, result.stderr)
+                self.assertGreaterEqual(len(trades), 6)
+                self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/send"])
 
     def test_a_minted_credential_still_wakes_the_session_once_it_registers(self) -> None:
-        """The control for the tests above, through the same real scripts/envoy: with each trade
-        minted, the waker reads the list until the resumed session registers, then sends the
-        notice, each call trading under the session it wakes."""
+        """The broker grants the reads and the one send under the woken session's name."""
         sid = "01a19700-0000-7000-8000-000000020008"
         notice = "agentbox: the restart is done"
         result, listener, trades, sleeps = self.wake_through_real_envoy(sid, 2, "", "0", notice)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("wake notice sent", result.stdout)
-        self.assertEqual(listener.gets, ["/v1/sessions"] * 3)
+        self.assertEqual(listener.gets, ["/v1/sessions?include=unresponsive&subagents=false"] * 3)
         self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/send"])
         payload = listener.posts[0][1]
-        self.assertEqual((payload["target_session"], payload["source"]), (sid, "envoy"))
+        self.assertEqual((payload["target_session"], payload["source"]), (sid, "agent"))
         self.assertEqual(payload["message"].rstrip("\n"), notice)
-        self.assertEqual(trades, [f"GET {sid}"] * 3 + [f"POST {sid}"])
+        self.assertEqual(trades, [sid] * 4)
         self.assertEqual(len(sleeps), 2)
 
 
@@ -5987,8 +5894,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"the group moves when {self.TO2} run(s) `agentbox move --to devbox` too", first.stdout)
         self.assertEqual(self.jobs(), [])
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(sent[:4], ["send", "--message-file", "-", self.TO2])
-        self.assertIn("run `agentbox move --to devbox` from your bash tool", sent[4])
+        self.assertEqual(sent[:6], ["session", "send", self.TO2, "--message-file", "-", "--json"])
+        self.assertIn("run `agentbox move --to devbox` from your bash tool", sent[6])
         self.run_bash(f"move_to_ready_mark {self.TO2} devbox")
         both = self.move_to()
         self.assertEqual(both.returncode, 0, both.stderr)

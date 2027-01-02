@@ -261,14 +261,8 @@ die() { MOVE_SAID=1; echo "agentbox: $*" >&2; exit 1; }
 refuse() { MOVE_SAID=1; echo "agentbox: $*" >&2; exit 2; }
 
 envoy_send_text() {
-    local -a opts=()
-    while [[ "${1:-}" == --* ]]; do
-        [[ $# -ge 2 ]] || die "envoy_send_text: $1 takes a value"
-        opts+=("$1" "$2")
-        shift 2
-    done
     local sid="$1" text="$2"
-    envoy send ${opts[@]+"${opts[@]}"} --message-file - "$sid" <<<"$text"
+    envoy session send "$sid" --message-file - --json <<<"$text"
 }
 
 tell_box_owner() {
@@ -3127,7 +3121,7 @@ restart_box() {
         return 1
     fi
     if ! envoy_send_text "$BOX_SESSION_SID" "$RESTART_NOTICE" >/dev/null; then
-        echo "agentbox: $box: envoy send to $BOX_SESSION_SID failed; the session was not told to restart" >&2
+        echo "agentbox: $box: Envoy send to $BOX_SESSION_SID failed; the session was not told to restart" >&2
         return 1
     fi
     echo "agentbox: $box (session $BOX_SESSION_SID) notified; it restarts when it reaches a safe point"
@@ -4639,7 +4633,6 @@ MOVE_WAKE_WAIT="${AGENTBOX_WAKE_WAIT:-600}"
 MOVE_WAKE_SLOW="${AGENTBOX_WAKE_SLOW:-60}"
 MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
 MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
-MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 move_wake_landed() {
     local sid="$1" marker here
     marker="$MOVE_MARKER_INDEX/$sid"
@@ -4650,12 +4643,12 @@ move_wake_landed() {
     fi
     return 0
 }
-BOX_REGISTERED_ERROR=""
+BOX_REGISTERED_ERROR="" BOX_REGISTERED_PROBLEM=""
 box_registered() {
     local sid="$1" since="$2" seen listing err why="" status=0
-    BOX_REGISTERED_ERROR=""
+    BOX_REGISTERED_ERROR="" BOX_REGISTERED_PROBLEM=""
     err="$(mktemp 2>/dev/null)" || err=""
-    listing="$(envoy ps --json 2>"${err:-/dev/null}")" || status=$?
+    listing="$(envoy session list --all --json 2>"${err:-/dev/null}")" || status=$?
     if [[ -z "$err" ]]; then
         why="no temporary file could be made to keep its stderr"
     else
@@ -4663,12 +4656,13 @@ box_registered() {
         rm -f -- "$err"
     fi
     if (( status != 0 )); then
-        BOX_REGISTERED_ERROR="envoy ps --json exited $status: ${why:-it wrote nothing on stderr}"
+        BOX_REGISTERED_PROBLEM="$why"
+        BOX_REGISTERED_ERROR="envoy session list --all --json exited $status: ${why:-it wrote nothing on stderr}"
         BOX_REGISTERED_ERROR="${BOX_REGISTERED_ERROR//$'\n'/ }"
         return 1
     fi
     seen="$(jq -r --arg s "$sid" \
-        '[(if type == "array" then . else (.sessions // []) end)[] | select(.session_id == $s) | .updated_at // 0] | max // 0' \
+        '[.items[] | select(.session_id == $s) | .updated_at // 0] | max // 0' \
         <<<"$listing" 2>/dev/null || true)"
     (( ${seen:-0} > since )) && move_wake_landed "$sid"
 }
@@ -4680,13 +4674,14 @@ move_wake() {
         export AGENT_SECRETS_SESSION
     fi
     since="$(date +%s%3N)"
-    local said_why="" why limit nap refused=0 status
+    local said_why="" why problem limit nap refused=0 status
     while (( waited < MOVE_WAKE_TOTAL )); do
-        why=""
+        why="" problem=""
         if box_registered "$sid" "$since"; then
             refused=0
             status=0
-            why="$(envoy_send_text --source envoy "$sid" "$notice" 2>&1 >/dev/null)" || status=$?
+            why="$(envoy_send_text "$sid" "$notice" 2>&1 >/dev/null)" || status=$?
+            problem="$why"
             [[ -z "$why" ]] || printf '%s\n' "$why" >&2
             if (( status == 0 )); then
                 echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
@@ -4694,8 +4689,9 @@ move_wake() {
             fi
         else
             why="$BOX_REGISTERED_ERROR"
+            problem="$BOX_REGISTERED_PROBLEM"
         fi
-        if [[ "$why" != *"curl: ("* && "$why" =~ $MOVE_WAKE_UNMINTED ]]; then
+        if jq -e -s 'length == 1 and .[0].code == "NOT_SIGNED_IN"' <<<"$problem" >/dev/null 2>&1; then
             refused=$((refused + 1))
         else
             refused=0
@@ -5330,7 +5326,7 @@ cmd_move_notify() {
             echo "agentbox: would notify $sid (pane $pane, $at): $notice"
             continue
         fi
-        envoy_send_text "$sid" "$notice" >/dev/null || die "envoy send to $sid failed"
+        envoy_send_text "$sid" "$notice" >/dev/null || die "Envoy send to $sid failed"
         echo "agentbox: $sid (pane $pane, $at) notified; it moves when it reaches a safe point"
     done
 }
@@ -5475,7 +5471,7 @@ move_to_stop_services() {
     (( found )) || say "$sid: no service or scope of this session is left running here"
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target. On $me, these background services did not stop or could not be checked: ${left[*]}. Each one that still runs there may run twice, if the session starts it again on $target, until a person ends it. (An automated notice from agentbox.)"
-        envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
+        envoy_send_text "$sid" "$text" >/dev/null 2>&1 || true
         tell_box_owner "services-left/$sid" "$text"
     fi
     return 0
@@ -6105,7 +6101,7 @@ move_to_rsync() {
                 line="rsync $kind: ${label:-copying} for $((SECONDS - start))s: $(move_to_rsync_progress "$stats")"
                 say "$line"
                 for sid in ${MOVE_TO_ACTIVE_SIDS[@]+"${MOVE_TO_ACTIVE_SIDS[@]}"}; do
-                    envoy_send_text --source envoy "$sid" "agentbox: your move goes on. $line (An automated notice from agentbox.)" >/dev/null 2>&1 || true
+                    envoy_send_text "$sid" "agentbox: your move goes on. $line (An automated notice from agentbox.)" >/dev/null 2>&1 || true
                 done
             done
         ) &
@@ -7638,7 +7634,7 @@ cmd_move_to() {
             notice="${notice//%GROUP%/${MOVE_TO_GROUP[*]}}"
             notice="${notice//%PID%/$m}"
             if $dry; then echo "agentbox: would ask $s to run \`agentbox move --to $target\` at its safe point"; continue; fi
-            envoy_send_text "$s" "$notice" >/dev/null || echo "agentbox: envoy send to $s failed" >&2
+            envoy_send_text "$s" "$notice" >/dev/null || echo "agentbox: Envoy send to $s failed" >&2
         done
         echo "agentbox: this session is ready; the group moves when ${waiting[*]} run(s) \`agentbox move --to $target\` too (each was asked over Envoy). Go on with your work until then; the last of them hangs this session up."
         return 0
@@ -7823,7 +7819,7 @@ move_to_hold() {
     deadline=$((SECONDS + MOVE_TO_HOLD_WAIT))
     for s in "$@"; do
         printf 'target=%s\ndeadline=%s\npid=%s\n' "$target" "$(( $(date +%s) + MOVE_TO_HOLD_WAIT ))" "$BASHPID" >"$MOVE_TO_HOLD/$s"
-        envoy_send_text --source envoy "$s" "agentbox: your move to $target is ready to hang you up (checks, clones and the first copy are done). Go on working; \`agentbox move --go\` is the ONLY moment this move stops you, and nothing stops until you run it. Run it at your next safe point within $((MOVE_TO_HOLD_WAIT / 60)) min; it hangs this session up and resumes it on $target. If you do not, the move is refused with nothing hung up, and the copy stays on $target for the next try. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
+        envoy_send_text "$s" "agentbox: your move to $target is ready to hang you up (checks, clones and the first copy are done). Go on working; \`agentbox move --go\` is the ONLY moment this move stops you, and nothing stops until you run it. Run it at your next safe point within $((MOVE_TO_HOLD_WAIT / 60)) min; it hangs this session up and resumes it on $target. If you do not, the move is refused with nothing hung up, and the copy stays on $target for the next try. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
     done
     say "holding before the hang-up: waiting up to $((MOVE_TO_HOLD_WAIT / 60)) min for \`agentbox move --go\` from $*"
     while :; do
@@ -7946,20 +7942,20 @@ move_to_run() {
         local sid="$1" why="$2" text lead
         text="agentbox: the move of session $sid to $target FAILED and the session is DOWN on $me: $why (An automated notice from agentbox.)"
         say "$sid: DOWN: $why"
-        envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
+        envoy_send_text "$sid" "$text" >/dev/null 2>&1 || true
         tell_box_owner "move-down/$sid" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
-        [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
+        [[ -z "$lead" ]] || envoy_send_text "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     move_refused() {
         local why="$1" text lead sid
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
-        for sid in "$@"; do envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true; done
+        for sid in "$@"; do envoy_send_text "$sid" "$text" >/dev/null 2>&1 || true; done
         tell_box_owner "$(move_refused_key "$target" "$@")" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
-        [[ -z "$lead" ]] || envoy_send_text --source envoy "$lead" "$text" >/dev/null 2>&1 || true
+        [[ -z "$lead" ]] || envoy_send_text "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     MOVE_TO_RESUMED=()
@@ -8049,7 +8045,7 @@ move_to_run() {
             [[ -e "$MOVE_TO_HOLD/$s2" ]] || continue
             rm -f "$MOVE_TO_HOLD/$s2"
             hold_withdrawn=1
-            envoy_send_text --source envoy "$s2" "agentbox: the move to ${MOVE_TO_TARGET:-the target} was STOPPED while it waited for your \`agentbox move --go\`. The hold is withdrawn: do NOT run --go, nothing will hang you up, and this session stays here. Ask for the move again when you want it. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
+            envoy_send_text "$s2" "agentbox: the move to ${MOVE_TO_TARGET:-the target} was STOPPED while it waited for your \`agentbox move --go\`. The hold is withdrawn: do NOT run --go, nothing will hang you up, and this session stays here. Ask for the move again when you want it. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
         done
         (( hold_withdrawn == 0 )) || say "the hold was withdrawn and every member told (stopped by signal $1)"
         say "stopped by signal $1; state: $MOVE_TO_STATE. The relauncher is gone: check each session (${MOVE_TO_ACTIVE_SIDS[*]-}) - it may be down here, or on ${MOVE_TO_TARGET:-the target} with its marker here" >&2
@@ -8669,6 +8665,20 @@ run_envoy_helper() {
     return "$status"
 }
 
+read_envoy_config_field() {
+    local file="$1" field="$2" detail
+    if ! run_envoy_helper envoy config view --config "$file" --fields "$field" --json; then
+        if detail="$(jq -er ".detail | strings" <<<"$error" 2>/dev/null)"; then
+            error="$detail"
+        fi
+        return 1
+    fi
+    if ! helper_output="$(jq -er --arg field "$field" ".[\$field] | strings" <<<"$helper_output" 2>/dev/null)"; then
+        error="Envoy gave no $field verdict"
+        return 1
+    fi
+}
+
 # Use the conflict, choice, bearer and route already read by check_envoy_inbound.
 check_envoy_listener() {
     local bearer
@@ -8763,14 +8773,14 @@ check_envoy_nats() {
         seed_source=NATS_NKEY_SEED
     elif jq -e ".envoy | has(\"natsSeed\")" "$ej" >/dev/null 2>&1; then
         compare_nats_servers "$ej" NATS_NKEY_SEED_FILE || return 0
-        if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" seed-check "$ej"; then
-            fail "${error#envoy: }: box sessions take no inbound messages"
+        if ! read_envoy_config_field "$ej" seed; then
+            fail "$error: box sessions take no inbound messages"
             return 0
         fi
         case "$helper_output" in
             literal|command|empty) ;;
             *)
-                fail "envoy seed-check gave no verdict: box sessions take no inbound messages"
+                fail "Envoy gave no seed verdict: box sessions take no inbound messages"
                 return 0
                 ;;
         esac
@@ -8833,9 +8843,14 @@ check_envoy_inbound() {
     local LC_ALL=C.UTF-8 whitespace
     printf -v whitespace "%b" " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
-    local error helper_output requests parsed="" protocol=http host=127.0.0.1
-    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" config-check "$ej"; then
-        fail "${error#envoy: }: box sessions have no Envoy"
+    local error helper_output requests parsed="" protocol=http host=127.0.0.1 problems
+    if ! run_envoy_helper envoy config check --config "$ej" --json; then
+        if problems="$(jq -er ".problems | join(\"; \") | select(length > 0)" <<<"$error" 2>/dev/null)"; then
+            error="$ej: $problems"
+        elif problems="$(jq -er ".detail | strings" <<<"$error" 2>/dev/null)"; then
+            error="$problems"
+        fi
+        fail "$error: box sessions have no Envoy"
         return 0
     fi
     requests="$(jq -c "
@@ -8906,8 +8921,8 @@ check_envoy_inbound() {
         fi
     fi
     broker_route_gap
-    if ! run_envoy_helper "$DOTFILES_DIR/scripts/envoy" bearer-check "$ej"; then
-        fail "${error#envoy: }: box sessions have no Envoy"
+    if ! read_envoy_config_field "$ej" bearer; then
+        fail "$error: box sessions have no Envoy"
         return 0
     fi
     case "$helper_output" in
@@ -8919,7 +8934,7 @@ check_envoy_inbound() {
             fi
             ;;
         *)
-            fail "envoy bearer-check gave no verdict: box sessions have no Envoy"
+            fail "Envoy gave no bearer verdict: box sessions have no Envoy"
             return 0
             ;;
     esac
@@ -9043,12 +9058,12 @@ fi
 # cmd_doctor compares the two (PROBE_FUNCS). Nothing is judged here, where the answer of the
 # host is not known.
 probe_run secrets dockerhub aws google gcloud gke
-# Envoy and Dispatch as a box session reads them: the envoy.json `envoy config-path` names (for a
+# Envoy and Dispatch as a box session reads them: the envoy.json `envoy config view --fields path` names (for a
 # session without a profile of its own, the neutral file of the host, agentbox/mounts), the switch
 # of each section, the listener through `envoy` itself (the URL in the file or the default, through
 # the entrypoint relay, with the bearer in the file), the NATS by name, and the NATS credential
 # as the plugin reads it.
-if ! ej="$("$DOTFILES_DIR/scripts/envoy" config-path 2>&1)"; then
+if ! ej="$(envoy config view --fields path 2>&1)"; then
     fail "$ej: box sessions have no Dispatch or Envoy"
 elif [ ! -r "$ej" ]; then
     fail "envoy.json $ej unreadable: box sessions have no Dispatch or Envoy"
@@ -9060,7 +9075,7 @@ else
     esac
     case "$(jq -r ".envoy.enabled" "$ej" 2>/dev/null)" in
         true)
-            out="$(ENVOY_MAX_TIME=3 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "envoy api answers ($(jq length <<<"$out") sessions)" || fail "envoy api: $(head -1 <<<"$out")"
+            out="$(timeout 3 envoy session list --all --json 2>&1)" && ok "envoy api answers ($(jq .total <<<"$out") sessions)" || fail "envoy api: $(head -1 <<<"$out")"
             check_envoy_inbound "$ej"
             ;;
         false) echo "note box: $ej turns Envoy off";;

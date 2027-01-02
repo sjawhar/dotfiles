@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+checkout="${self%/shims/envoy}"
+config="$checkout/mise.toml"
+pinned_mise() {
+    MISE_GLOBAL_CONFIG_FILE="$config" mise "$@" </dev/null
+}
+
+if ! binary="$(pinned_mise which -C / envoy --tool envoy 2>/dev/null)"; then
+    binary="$(
+        install_log="$(mktemp)" || exit 1
+        trap 'rm -f -- "$install_log"' EXIT
+        if pinned_mise install -C / envoy >"$install_log" 2>&1 &&
+            pinned_mise which -C / envoy --tool envoy 2>>"$install_log"; then
+            exit 0
+        fi
+        cat -- "$install_log" >&2
+        exit 1
+    )" || binary=""
+fi
+if [[ ! -x "$binary" || "$binary" -ef "$self" ]]; then
+    printf 'envoy: cannot resolve the pin in %s. Run mise install envoy from that checkout.\n' "$config" >&2
+    exit 127
+fi
+
+# Timers omit the login shell's broker environment.
+if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}${AGENT_SECRETS_KEY_DIR:-}" &&
+      -r "$checkout/agent-secrets/machine-route.sh" ]]; then
+    # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
+    # shellcheck disable=SC1091
+    . "$checkout/agent-secrets/machine-route.sh"
+    while IFS= read -r line; do
+        name="${line%%=*}"
+        if [[ -z "${!name:-}" ]]; then
+            export "$name=${line#*=}"
+        fi
+    done < <(machine_broker_route)
+fi
+if [[ -n "${AGENT_SECRETS_MACHINE_IDENTITY:-}" && -z "${AGENT_SECRETS_URL:-}" &&
+      -r "$checkout/agent-secrets/broker-url.sh" ]]; then
+    # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
+    # shellcheck disable=SC1091
+    DOTFILES_DIR="$checkout" . "$checkout/agent-secrets/broker-url.sh"
+fi
+exec "$binary" "$@"

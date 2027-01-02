@@ -214,7 +214,7 @@ Every session on sami-devbox runs in an agent box (spec R2). Run each line on sa
 
 ```sh
 agent-new --repo <repo> --name <N> @<brief>   # start: worktree ~/src/<repo>-<N>, a box, tmux window agents:<N>
-tmux capture-pane -p -t agents:<N>; agentbox ls; envoy ps | grep '<repo>-<N>'   # see
+tmux capture-pane -p -t agents:<N>; agentbox ls; envoy session list --all | grep '<repo>-<N>'   # see
 tmux kill-window -t agents:<N>; agent-workspace rm ~/src/<repo>-<N>   # stop: the box closes, its knives claims go; then the tree
 ```
 

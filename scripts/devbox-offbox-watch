@@ -84,7 +84,7 @@ approved R2 has alerts reach each fan through Slack, and no alert route names a 
 topic or a session id given with --owner or BOX_HEALTH_OWNER hears it over Envoy instead.
 
 Named Envoy recipients default to roles. Before a direct send the watch reads each role's holder
-from Envoy's role record (`envoy role --json`, GET /v1/roles/<role>): a holder whose holder_state is
+from Envoy's role record (`envoy role view ROLE --json`, GET /v1/roles/<role>): a holder whose holder_state is
 live hears it. A role that no live session holds -- unclaimed, lapsed, or held by a session that is
 not live -- sends the notice to the holder of FALLBACK_ROLE, superfan-cloud, instead, and the log
 names the unheld role in one line. A send succeeds only with a nonempty event_id and that session's
@@ -117,7 +117,6 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ENVOY = HERE / "envoy"
 FLEET_ALERT = HERE / "fleet-alert"
 PROBE = HERE / "devbox-offbox-probe"
 ACT = HERE / "devbox-offbox-act"
@@ -133,7 +132,6 @@ DEFAULT_CHIEF = "notifications.role.chief-of-staff"
 DEFAULT_TRAIN_OWNER = "notifications.role.legion-linux-controller"
 ROLE_TOPIC = "notifications.role."
 FALLBACK_ROLE = "superfan-cloud"
-NO_HOLDER = ("unclaimed", "holder_lapsed")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "devbox-offbox-watch"
 
 PRESSURE_LIMIT = 5.0
@@ -328,12 +326,12 @@ def session_set(sessions: list[str]) -> str:
 
 def role_reading(role: str) -> tuple[str, str]:
     """('live', holder), ('absent', why) or ('failed', why) for ROLE, from Envoy's role record:
-    `envoy role --json`, GET /v1/roles/<role> with the listener's own credential. These are the
+    `envoy role view ROLE --json`, GET /v1/roles/<role> with the listener's own credential. These are the
     fan watch's rules (agent-infra envoy-cluster/fanwatch/watch.py, role_reading): a 200 whose
     holder_state is live names a live holder; a 200 of any other state, and the listener's 404 for
     an unclaimed or lapsed role, names none; every other answer, and no answer, is a failed read."""
     try:
-        done = subprocess.run([str(ENVOY), "role", "--json", role],
+        done = subprocess.run(["envoy", "role", "view", role, "--json"],
                               capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
         return "failed", f"role {role} could not be read: {error}"
@@ -342,16 +340,18 @@ def role_reading(role: str) -> tuple[str, str]:
             record = json.loads(done.stdout)
         except ValueError:
             record = None
-        holder = record.get("holder") if isinstance(record, dict) else None
-        if not isinstance(holder, str) or not holder:
+        if not isinstance(record, dict) or not isinstance(holder := record.get("holder"), str) or not holder:
             return "failed", (f"role {role} could not be read: an answer that names no holder:"
                               f" {done.stdout.strip()[:200]}")
         if record.get("holder_state") == "live":
             return "live", holder
         return "absent", f"its holder {holder} is {record.get('holder_state') or 'of no stated state'}"
-    reason = re.search(r'"reason"\s*:\s*"([a-z_]+)"', done.stderr)
-    if "returned error: 404" in done.stderr and reason and reason.group(1) in NO_HOLDER:
-        return "absent", reason.group(1)
+    try:
+        problem = json.loads(done.stderr)
+    except ValueError:
+        problem = None
+    if isinstance(problem, dict) and problem.get("code") == "ROLE_NOT_HELD":
+        return "absent", str(problem.get("detail") or "no live holder")
     detail = (done.stderr or done.stdout).strip()[:400]
     return "failed", f"role {role} could not be read: exit {done.returncode}: {detail}"
 
@@ -435,7 +435,7 @@ class Reporter:
             readings[FALLBACK_ROLE] = role_reading(FALLBACK_ROLE)
         state, fallback = readings[FALLBACK_ROLE]
         if state == "live":
-            log(f"  role {role} has no live holder ({detail}); its notice goes to {FALLBACK_ROLE} instead")
+            log(f"  role {role} is unavailable: {detail.rstrip(".")}. Its notice goes to {FALLBACK_ROLE} instead")
             return fallback, ""
         if state == "failed":
             return "", f"role {role} has no live holder ({detail}), and {fallback}"
@@ -443,11 +443,10 @@ class Reporter:
                     f" ({fallback})")
 
     def tell(self, session: str, text: str) -> tuple[bool, str]:
-        """Send TEXT to SESSION with `envoy send`: (True, the receipt's event id and topic) when the
+        """Send TEXT to SESSION with `envoy session send`: (True, the receipt's event id and topic) when the
         receipt confirms it, else (False, why not)."""
         try:
-            done = subprocess.run([str(ENVOY), "send", "--source", "envoy",
-                                   "--message-file", "-", session],
+            done = subprocess.run(["envoy", "session", "send", session, "--message-file", "-", "--json"],
                                   input=text, capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as error:
             return False, str(error)

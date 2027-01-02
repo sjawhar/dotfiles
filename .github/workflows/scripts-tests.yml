@@ -37,8 +37,8 @@ jobs:
           apt: zsh socat inotify-tools postgresql-client
           tools: >-
             github:sjawhar/jj github:sjawhar/knives yq bun http:tmux
-            github:colbymchenry/codegraph age github:sjawhar/oh-my-pi
-          binaries: jj knives yq bun tmux codegraph age
+            github:colbymchenry/codegraph age github:sjawhar/oh-my-pi envoy
+          binaries: jj knives yq bun tmux codegraph age envoy
       - name: the dev box's layout
         run: |
           set -euo pipefail
