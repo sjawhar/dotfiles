@@ -337,9 +337,9 @@ def leaves_out_used(absent: str | None, uses: tuple[str, ...] | None) -> bool:
 
 
 def refused_cut(e: urllib.error.HTTPError) -> bool:
-    """Whether E is Dispatch's HTTP 400 for an `as_of` that the list cannot answer: a code of CUT_REFUSED, or
-    QUERY_KEY_UNKNOWN naming `as_of` in its `key`, which a pod of the release before answers during a rolling
-    release."""
+    """Whether E is Dispatch's HTTP 400 for an `as_of` that the list cannot answer: a code of CUT_REFUSED,
+    INVALID_INPUT naming `as_of` in its `input`, or QUERY_KEY_UNKNOWN naming `as_of` in its `key`, which a pod of the
+    release before answers during a rolling release."""
     if e.code != 400:
         return False
     try:
@@ -348,7 +348,9 @@ def refused_cut(e: urllib.error.HTTPError) -> bool:
         return False
     if not isinstance(body, dict):
         return False
-    return body.get("code") in CUT_REFUSED or (body.get("code") == "QUERY_KEY_UNKNOWN" and body.get("key") == "as_of")
+    code = body.get("code")
+    return (code in CUT_REFUSED or (code == "INVALID_INPUT" and body.get("input") == "as_of")
+            or (code == "QUERY_KEY_UNKNOWN" and body.get("key") == "as_of"))
 
 
 def list_rows(path: str, query: dict[str, str], limit: int, uses: tuple[str, ...] | None = None) -> list[dict]:
@@ -359,10 +361,9 @@ def list_rows(path: str, query: dict[str, str], limit: int, uses: tuple[str, ...
     `total`. A row is kept once, by its `key`. The list can change while it is read: when a key repeats, the rows kept
     differ in number from the last page's `total`, or a later page's `total` differs from the first page's, the whole
     list is read again. When a later page names a member of USES that its cut leaves out (`Dispatch-As-Of-Absent`,
-    leaves_out_used) or its `as_of` is refused (HTTP 400, CUT_REFUSED, or QUERY_KEY_UNKNOWN naming `as_of`;
-    refused_cut), the whole list is read again at the present, with no `as_of` on any page of that read or a later
-    one; a page that leaves out only other members is kept. After LIST_READS reads in all, a RuntimeError names PATH,
-    `total` and the count of distinct keys."""
+    leaves_out_used) or its `as_of` is refused (HTTP 400; refused_cut), the whole list is read again at the present,
+    with no `as_of` on any page of that read or a later one; a page that leaves out only other members is kept. After
+    LIST_READS reads in all, a RuntimeError names PATH, `total` and the count of distinct keys."""
     at_cut = True
     for _ in range(LIST_READS):
         rows: dict[str, dict] = {}

@@ -22,7 +22,7 @@ const context = (transcript: string | undefined) => ({
 	agent: { kind },
 	hasUI: hasUI ?? false,
 	ui: { notify: (message: string) => notes.push(message) },
-	sessionManager: { getSessionFile: () => transcript },
+	sessionManager: { getSessionFile: () => transcript, getSessionId: () => transcript?.replace(/^.*[/_]|\.jsonl$/g, "") },
 });
 for (let i = 0; i < (starts ?? 1); i++) await handlers.get("session_start")?.(undefined, context(file));
 if (pauseMs) await Bun.sleep(pauseMs);

@@ -20,7 +20,6 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "no-offbox"
 TELEPORT = SCRIPT.parent / "omp-teleport"
 BACKUP = SCRIPT.parent / "backup-shared-state"
-GATE = SCRIPT.parents[1] / "devbox/bulk-copy/offbox-gate.py"
 
 
 def stub(directory: Path, name: str, body: str) -> None:
@@ -349,7 +348,7 @@ class NoOffbox(unittest.TestCase):
                     f.unlink()
 
     def test_a_tar_list_is_checked_entry_by_entry_without_a_walk(self) -> None:
-        """The bulk copy's form: tar --no-recursion lists of paths relative to the root."""
+        """The list form: tar --no-recursion lists of paths relative to the root."""
         self.patterns("embargo")
         self.tree("sami/ok")
         marked = self.tree("sami/nvme-cold/tmp/lanec/t51/runs")
@@ -368,62 +367,6 @@ class NoOffbox(unittest.TestCase):
         ok = self.root / "ok.list"
         ok.write_text("sami/ok/result.json\nsami/ok\n", encoding="utf-8")
         self.assertEqual(self.run_check("--root", str(self.data), "--from", str(ok)).returncode, 0)
-
-    def test_the_bulk_copy_gate_passes_only_empty_no_offbox_fixtures_and_their_pairs_under_an_exception(self) -> None:
-        """offbox-gate.py lets a shard go when each refusal is an empty `.no-offbox` file under an
-        exception path. theorem-session writes an empty `.local-only` beside each `.no-offbox`, so
-        such a pair passes too; an empty `.local-only` alone is a real marker, since `.local-only`
-        markers are written empty. Any other marker in its directory, or one of another type,
-        still refuses."""
-        except_file = self.root / "except"
-        except_file.write_text(f"path {self.data / 'fixtures'}\n", encoding="utf-8")
-        env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
-        env["HOME"] = str(self.home)
-        for name, markers, want in [
-            ("old", {".no-offbox": ""}, 0),
-            ("new", {".local-only": ""}, 1),
-            ("both", {".local-only": "", ".no-offbox": ""}, 0),
-            ("new-beside-a-real-old", {".local-only": "", ".no-offbox": "LANE-C, BET-357 evidence\n"}, 1),
-            ("new-with-text", {".local-only": "LANE-C, BET-357 evidence\n"}, 1),
-            ("new-directory", {".local-only/": ""}, 1),
-            ("new-dangling-link", {".local-only@": "missing"}, 1),
-            ("new-beside-an-old-link", {".local-only": "", ".no-offbox@": "missing"}, 1),
-        ]:
-            with self.subTest(name):
-                d = self.tree(f"fixtures/{name}")
-                for marker, content in markers.items():
-                    if marker.endswith("/"):
-                        (d / marker[:-1]).mkdir()
-                    elif marker.endswith("@"):
-                        (d / marker[:-1]).symlink_to(content)
-                    else:
-                        (d / marker).write_text(content, encoding="utf-8")
-                lst = self.root / f"{name}.list"
-                lst.write_bytes(f"fixtures/{name}/result.json".encode() + b"\0")
-                r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
-                                   capture_output=True, text=True, env=env, check=False, timeout=60)
-                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
-        outside = self.tree("elsewhere")
-        (outside / ".local-only").write_text("", encoding="utf-8")
-        lst = self.root / "elsewhere.list"
-        lst.write_bytes(b"elsewhere/result.json\0")
-        r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
-                           capture_output=True, text=True, env=env, check=False, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        top = self.tree("review")
-        _ = self.mark(top)
-        under = self.tree("review/fixtures/pair")
-        _ = (under / ".local-only").write_text("", encoding="utf-8")
-        _ = (under / ".no-offbox").write_text("", encoding="utf-8")
-        local_only = self.home / ".config/local-only"
-        local_only.mkdir(parents=True)
-        _ = (local_only / "allow").write_text(f"{top}\n", encoding="utf-8")
-        _ = except_file.write_text(f"path {top / 'fixtures'}\n", encoding="utf-8")
-        lst = self.root / "review.list"
-        _ = lst.write_bytes(b"review/fixtures/pair/result.json\0")
-        r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
-                           capture_output=True, text=True, env=env, check=False, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_a_directory_removed_during_the_walk_is_skipped_and_counted(self) -> None:
         """S3's move at 03:06Z on 2026-11-03: `no-offbox -- <repo>/.git` refused because another

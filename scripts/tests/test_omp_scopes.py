@@ -162,7 +162,7 @@ class OmpScopes(BoundedTestCase):
             result = self.scratch.run(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
         for profile in (None, "theorem"):
-            self.assertTrue((self.agent(profile) / "SAMI-RULES.md").exists())
+            self.assertTrue((self.agent(profile) / "RULES.md").exists())
         before = links.record(self.scratch.omp)
 
         other = links.dotfiles_tree(self.root / "other")
@@ -260,7 +260,7 @@ class OmpScopes(BoundedTestCase):
                           OMP_CONTEXT=box["OMP_CONTEXT"])
         self.assertEqual(box["OMP_CONTEXT"], "theorem")
         self.assert_context(fields, "theorem")
-        self.assertEqual((self.agent() / "SAMI-RULES.md").readlink(), host / ".claude" / "CLAUDE.md")
+        self.assertEqual((self.agent() / "RULES.md").readlink(), host / ".claude" / "CLAUDE.md")
         self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.theorem.json").read_bytes())
 
     def test_default_mcp_link_becomes_a_copy_and_local_edits_win(self) -> None:
@@ -296,37 +296,34 @@ class OmpScopes(BoundedTestCase):
 
     def test_one_launch_links_rules_and_managed_profiles_drop_claude_config_dir(self) -> None:
         """Most machines take a change through scripts/dotfiles-follow, which never runs
-        installers/omp.sh, so the shim links ~/.omp/agent/SAMI-RULES.md to .claude/CLAUDE.md itself
-        (omp/config.yml names it in contextFiles.extra) before it drops CLAUDE_CONFIG_DIR. A mirrored
-        profile then holds a copy of it and a profile with models.overlay.yml a link to it."""
+        installers/omp.sh, so the shim links ~/.omp/agent/RULES.md to .claude/CLAUDE.md itself before
+        it drops CLAUDE_CONFIG_DIR. A mirrored profile then holds a copy of it and a profile with
+        models.overlay.yml a link to it."""
         claude = str(self.root / "claude")
-        link = self.agent() / "SAMI-RULES.md"
+        link = self.agent() / "RULES.md"
         self.assertFalse(os.path.lexists(link))
         self.assertEqual(self.omp("--profile", "theorem", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
-        theorem_rules = self.agent("theorem") / "SAMI-RULES.md"
+        theorem_rules = self.agent("theorem") / "RULES.md"
         self.assertFalse(theorem_rules.is_symlink())
         self.assertEqual(theorem_rules.read_bytes(), link.read_bytes())
         self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         _ = links.shared_profile(self.scratch, "shared")
         self.assertEqual(self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
-        self.assertEqual((self.agent("shared") / "SAMI-RULES.md").readlink(), link)
+        self.assertEqual((self.agent("shared") / "RULES.md").readlink(), link)
 
-    def test_a_launch_without_readable_rules_keeps_claude_config_dir(self) -> None:
-        """With no .claude/CLAUDE.md to link to, CLAUDE_CONFIG_DIR is how the session gets Sami's
-        rules: the launch keeps it and says so once."""
-        claude = str(self.root / "claude")
+    def test_a_launch_without_a_readable_claude_md_says_so_once(self) -> None:
         (self.scratch.dotfiles / ".claude").unlink()
         (self.scratch.dotfiles / ".claude").mkdir()
         for args in ((), ("--profile", "theorem")):
             with self.subTest(args=args):
-                result = self.run_omp(*args, CLAUDE_CONFIG_DIR=claude)
+                result = self.run_omp(*args, CLAUDE_CONFIG_DIR=str(self.root / "claude"))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(fields_of(result.stdout)["CLAUDE"], claude)
-                self.assertEqual(result.stderr.count("CLAUDE_CONFIG_DIR"), 1, result.stderr)
+                self.assertEqual(fields_of(result.stdout)["CLAUDE"], "unset")
+                self.assertEqual(result.stderr.count("without the global CLAUDE.md"), 1, result.stderr)
 
     def test_a_rules_file_someone_put_there_stays_and_a_stale_link_moves(self) -> None:
-        link = self.agent() / "SAMI-RULES.md"
+        link = self.agent() / "RULES.md"
         _ = link.write_text("# Own rules\n", encoding="utf-8")
         self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=str(self.root / "claude"))["CLAUDE"], "unset")
         self.assertFalse(link.is_symlink())

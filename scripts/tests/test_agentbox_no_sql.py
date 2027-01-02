@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boxes share the machine's session database route when one is configured.
 
-Sami's https://dispatch.tail12ec1c.ts.net/issues/INFRA-3905#comment-24f0f5cb-e4e0-4106-8d5a-8f968c931424
+Sami's https://dispatch.theorem.dev/issues/INFRA-3905#comment-24f0f5cb-e4e0-4106-8d5a-8f968c931424
 decision supersedes INFRA-1720 R6. Exercise the real mount, relay and environment
 argument builders, with a stand-in for Docker and the host listeners.
 """
@@ -114,7 +114,7 @@ class SessionStoreInAgentbox(unittest.TestCase):
         checkout_script.chmod(0o755)
         agent = self.home / ".omp/agent"
         overlay = agent / "config.scopes.theorem.yml"
-        rules = agent / "SAMI-RULES.md"
+        rules = agent / "RULES.md"
         _ = overlay.write_text("skills: {customDirectories: [installed]}\n")
         rules.symlink_to(live / ".claude/CLAUDE.md")
         before = (overlay.read_bytes(), rules.readlink())

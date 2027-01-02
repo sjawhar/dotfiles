@@ -7,8 +7,7 @@
 #
 # The steps also run on sami-devbox itself. There (`hostname -s` is $VM) `remote` runs its command
 # in a local login shell started in $HOME, with the caller's environment: no SSH. Steps vm and host
-# reach the machine from outside, so they refuse there; step secrets copies nothing there, and step
-# speed is skipped there.
+# reach the machine from outside, so they refuse there; step secrets copies nothing there.
 #
 #   sami-devbox-provision [--from STEP] [--only STEP]
 #
@@ -38,8 +37,6 @@
 #              sami-rocqperf runs (EXTRA_INSTALLERS below).
 #   image      the agent-box image, built on the machine (`agentbox rebuild`).
 #   responder  the outside responder exists: the CronJob box-monitor in the dispatch cluster.
-#   speed      Tailscale SSH throughput from sami-rocqperf to sami-devbox, the path step 3's bulk
-#              copy takes.
 #   check      devbox/sami-devbox-check --mark-ready on the machine (A2). On a pass it writes the
 #              marker `agentbox move --to sami-devbox` requires.
 #
@@ -78,7 +75,7 @@ EXTRA_INSTALLERS=(
 
 AGENT_AZURE_CLIENT_ID=6133297b-4afa-4f36-ab55-67413835961e
 
-STEPS=(vm host dotfiles secrets tools broker install image responder speed check)
+STEPS=(vm host dotfiles secrets tools broker install image responder check)
 
 stamp() { date -u +%FT%TZ; }
 say() { echo "$(stamp) == $*"; }
@@ -232,21 +229,6 @@ step_responder() {
         || die "the responder is not deployed (agent-infra monitoring/responder.go): $s"
     say "responder CronJob box-monitor: $s"
     "${KUBE[@]}" logs "$("${KUBE[@]}" get jobs --sort-by=.metadata.creationTimestamp -o name | tail -1)" 2>&1 | sed 's/^/     /'
-}
-
-step_speed() {
-    local size_mib=4096 t0 t1 n
-    here && { say "step speed measures SSH to $VM from another machine; skipped on $VM"; return; }
-    for n in 1 4; do
-        t0=$(date +%s.%N)
-        for _ in $(seq "$n"); do
-            head -c "${size_mib}M" /dev/zero | "${SSH[@]}" 'cat >/dev/null' &
-        done
-        wait
-        t1=$(date +%s.%N)
-        say "ssh over Tailscale, $n stream(s) x $size_mib MiB: $(awk -v b=$((n * size_mib)) -v t0="$t0" -v t1="$t1" 'BEGIN { s = t1 - t0; printf "%.0f MiB/s (%.1f s)", b / s, s }')"
-    done
-    tailscale ping -c 5 "$VM" 2>&1 | tail -2
 }
 
 step_check() {

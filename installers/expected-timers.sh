@@ -147,14 +147,5 @@ while read -r line; do
     fi
 done < "$list"
 
-root_timer="$(dirname "${BASH_SOURCE[0]}")/agent-clean-timer.sh"
-if [[ -f "$root_timer" ]]; then
-    if [[ "$check" == yes ]]; then
-        bash "$root_timer" --check || failed=$((failed + 1))
-    else
-        bash "$root_timer" || failed=$((failed + 1))
-    fi
-fi
-
 echo "expected-timers: $already already armed, $armed armed now, $left left alone, $failed could not be armed, $retired retired timers disarmed, $services retired service links removed"
 [[ "$failed" -eq 0 ]]

@@ -1,7 +1,7 @@
 # Design: per-repo GitHub credential routing for agents
 
 **Date:** 2026-05-03
-**Status:** Ready for review
+**Status:** Superseded. An agent's call never falls through to the user's own login through the agent profile (§3, §6, §7, §9 and §11 say it does). Since 2026-12-30 (dispatch://INFRA-6812), for an owner the GitHub App does not cover, a git that inherits a caller's token in `GH_TOKEN` or `GITHUB_TOKEN` gets that token, also the installation token knives exports to gh, which reaches gh's child git. Otherwise an agent's gh call gets a read-only App token that reads public repositories and writes nothing, and so does a git that inherits `GH_APP_TOKEN_PUBLIC_READ=1` (a git that gh runs). Any other git credential request for such an owner that reaches the agent helper is refused. A git whose own config names another helper in its place never asks it: the session's `GIT_CONFIG_*` include of `gh-app-routes.gitconfig` (scripts/agent-session, scripts/agentbox) is read after every config file and clears a helper they name, but an include from a config file, or a `git -c`, does not. An agent's gh call that would reach GitHub on no token of its own is refused as well where the shim can tell: with `KNIVES_GH_BYPASS` set, with no knives on PATH, with a credential helper list that does not resolve to `!gh-app-token agent`, with an option ahead of the command words, or with a full URL in `gh api` whose host ends in github.com. `shims/gh-app-token`'s docstring and `shims/gh` say how.
 
 ## 1. Problem
 

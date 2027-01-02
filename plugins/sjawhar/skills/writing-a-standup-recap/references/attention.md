@@ -7,8 +7,8 @@ read it) or on the team page.
 ## What to count
 
 - His writes in Dispatch, the tracker where he and his agents keep issues: comments, answers to asks (an ask is an
-  agent's question to a person), and messages. Read them with the `dispatch_rows` function of
-  `~/.dotfiles/scripts/sami-said`, imported; running the whole tool takes longer than the recap allows. Count each
+  agent's question to a person), and messages. Read them with the reflect skill's `scripts/extract-dispatch-human.py`
+  (`--since` the window's start; `--help` names the rest), and drop the events after the window's end. Count each
   Dispatch id once. A message sent to several sessions is one Dispatch event per copy: count it once.
 - His typed turns to agents: the rows of `~/.omp/agent/history.db` in the window. Profiles share one database, so
   read one. Drop a text whose first line names an agent or a script. Drop drill and probe sessions too: sessions a

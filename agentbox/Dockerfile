@@ -7,26 +7,10 @@ RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \
     && echo agentbox > /etc/agentbox-identity \
     && install -D -m 0644 /home/legion/.bashrc /opt/agentbox/bashrc
 
-USER ubuntu
-RUN mise install gitleaks && /opt/mise/shims/gitleaks version
-USER root
-
-RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target=/tmp/private-names-pre-push \
-    --mount=type=bind,from=dotfiles-scripts,source=leak-check.sh,target=/tmp/leak-check.sh \
-    --mount=type=bind,source=pre-push-with-private-names,target=/tmp/pre-push-with-private-names \
-    set -eu; hooks=/opt/legion/githooks; \
-    if [ ! -e "$hooks/private-names" ]; then \
-        mv "$hooks/pre-push" "$hooks/pre-push.base"; \
-        install -m 0755 /tmp/private-names-pre-push "$hooks/private-names"; \
-        install -m 0644 /tmp/leak-check.sh "$hooks/leak-check.sh"; \
-        install -m 0755 /tmp/pre-push-with-private-names "$hooks/pre-push"; \
-    fi
-
 COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfiles/scripts/agent-secrets-session
 
 COPY --from=dotfiles-shims --chmod=0755 gh /opt/sami/dotfiles/shims/
-COPY --from=dotfiles-scripts --chmod=0755 gh-private-names /opt/sami/dotfiles/scripts/
-COPY --from=dotfiles-scripts --chmod=0644 leak-check.sh /opt/sami/dotfiles/scripts/
+COPY --from=dotfiles-scripts --chmod=0755 gh-expand-aliases /opt/sami/dotfiles/scripts/
 
 RUN chmod u+s /usr/bin/bwrap
 COPY agentbox_sandbox_skips.py /opt/agentbox/python/agentbox_sandbox_skips.py

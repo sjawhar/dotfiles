@@ -423,7 +423,7 @@ class WholeLists(unittest.TestCase):
         used = "updated_at"
         self.assertIn(used, E3["uses"])
         for fault, status in (("absent", 200), ("AS_OF_NOT_SERVED", 400), ("INVALID_AS_OF", 400),
-                              ("QUERY_KEY_UNKNOWN", 400)):
+                              ("INVALID_INPUT", 400), ("QUERY_KEY_UNKNOWN", 400)):
             with self.subTest(fault=fault):
                 absent, refuse = (absent_header(used), None) if fault == "absent" else (None, cut_refusal(fault))
                 fake = self.fake(cut=CUT, absent=absent, refuse=refuse)
@@ -433,15 +433,17 @@ class WholeLists(unittest.TestCase):
                 pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
                 self.assertEqual(pages, [(None, 200), (CUT, status), (None, 200), (None, 200), (None, 200)])
 
-    def test_list_rows_a_query_key_unknown_naming_another_key_fails_the_read(self) -> None:
+    def test_list_rows_a_refusal_naming_another_key_fails_the_read(self) -> None:
         self.assertEqual(REFUSAL["key"], "updated_since")
-        fake = self.fake(cut=CUT, refuse=REFUSAL)
-        with self.assertRaises(urllib.error.HTTPError) as e:
-            self.read(fake)
-        self.assertEqual(e.exception.code, 400)
-        self.assertEqual(fake.reads, 1)
-        pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
-        self.assertEqual(pages, [(None, 200), (CUT, 400)])
+        for refusal in (REFUSAL, {**cut_refusal("INVALID_INPUT"), "input": "limit"}):
+            with self.subTest(code=refusal["code"]):
+                fake = self.fake(cut=CUT, refuse=refusal)
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    self.read(fake)
+                self.assertEqual(e.exception.code, 400)
+                self.assertEqual(fake.reads, 1)
+                pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
+                self.assertEqual(pages, [(None, 200), (CUT, 400)])
 
     def test_list_rows_a_cut_that_leaves_out_only_unused_members_is_kept(self) -> None:
         absent = captured_absent()
