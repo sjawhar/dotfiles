@@ -237,8 +237,12 @@ class GitHub:
             page += 1
 
     def open_pull(self) -> dict[str, Any] | None:
+        """The open pull request from BRANCH into main. Any other open pull request from BRANCH raises:
+        then nothing here may change BRANCH or close a pull request."""
         owner = self.repo.split("/")[0]
         found = self.call("GET", f"/pulls?state=open&head={owner}:{BRANCH}")
+        if any(p["base"]["ref"] != "main" for p in found) or len(found) > 1:
+            raise ValueError(f"{BRANCH} has open pull requests {[p['html_url'] for p in found]}, not one into main")
         return found[0] if found else None
 
     def pull(self, number: int) -> dict[str, Any]:
@@ -344,9 +348,31 @@ def pins_only(path: str, old: str, new: str) -> str | None:
     try:
         if without_pins(path, old) != without_pins(path, new):
             return f"{path} changes more than the plugin pins"
-    except (ValueError, AttributeError) as error:
+        before, after = pin_values(path, old), pin_values(path, new)
+    except (ValueError, AttributeError, KeyError, TypeError) as error:
         return f"{path} is not the JSON this script writes: {error}"
+    for name, version in before.items():
+        new_version, old_version = parse(after.get(name, "")), parse(version)
+        if not new_version or not old_version or new_version < old_version:
+            return f"{path} pins {name} at {after.get(name)!r}, not a release at or above {version}"
     return None
+
+
+def pin_values(path: str, text: str) -> dict[str, str]:
+    """The versions the pin file pins. A pin that is not a release version, or a pi-legion tarball
+    that is not its release URL, raises."""
+    value = json.loads(text)
+    if path == str(SETTINGS):
+        return {CLAUDE: claude_version(value)}
+    if path == str(LOCK):
+        return {name: value["plugins"][name]["version"] for name in MOVED if name in value.get("plugins", {})}
+    deps = value["dependencies"]
+    pins = {name: deps[name] for name in NPM_PLUGINS}
+    legion = LEGION_SPEC.search(deps[LEGION])
+    if not legion or deps[LEGION] != LEGION_URL.format(v=legion.group(1)):
+        raise ValueError(f"{LEGION} is {deps[LEGION]!r}, not its release tarball")
+    pins[LEGION] = legion.group(1)
+    return pins
 
 
 def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> tuple[str | None, bool]:
@@ -424,16 +450,26 @@ def publish(root: Path, title: str) -> tuple[str, bool]:
             raise ValueError(f"{BRANCH} is at {tip}, a commit this script did not make: it stays")
     git(root, "-c", f"user.name={BOT}", "-c", f"user.email={BOT_EMAIL}", "commit", "-q", "-m", title, "--", *pins)
     token = base64.b64encode(f"x-access-token:{os.environ['GH_TOKEN']}".encode()).decode()
-    git(root, "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {token}", "push", "-q",
-        f"--force-with-lease=refs/heads/{BRANCH}:{tip}", "origin", f"HEAD:refs/heads/{BRANCH}")
+    # The credential goes to git by its environment, never its arguments, which an error prints.
+    env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+               GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {token}")
+    push = subprocess.run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{tip}", "origin",
+                           f"HEAD:refs/heads/{BRANCH}"], cwd=root, env=env, capture_output=True, text=True)
+    if push.returncode:
+        raise ValueError(f"git push of {BRANCH} failed with exit status {push.returncode}")
     return git(root, "rev-parse", "HEAD"), True
 
 
+RETRIED = {"cancelled", "startup_failure"}  # runs that ended before they judged anything
+
+
 def start_checks(gh: GitHub, head: str) -> list[str]:
-    """Starts each check workflow that has no run on BRANCH at head yet."""
+    """Starts each check workflow that has no run on BRANCH at head, or whose runs at head all ended
+    as cancelled or failed to start (3 runs at most). A real failure stays, for a person to read."""
     started = []
     for workflow in CI_WORKFLOWS:
-        if not gh.dispatched(workflow, head):
+        runs = gh.dispatched(workflow, head)
+        if not runs or (len(runs) < 3 and all(r.get("conclusion") in RETRIED for r in runs)):
             gh.dispatch(workflow, BRANCH)
             started.append(workflow)
     return started
