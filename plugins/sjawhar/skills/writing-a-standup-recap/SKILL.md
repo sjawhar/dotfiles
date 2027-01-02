@@ -34,8 +34,8 @@ be right without his edits. You are the editor: subagents draft and review, and 
    a served chart.
 8. Deliver where Sami reads: a reply in the standup room, the Dispatch message thread of his morning meeting with
    the chief of staff and the Legion controllers. Find its opening message with a `dispatch search` for
-   `department-heads standup room`, then post the reply with `dispatch message` as a reply to that message (its
-   `--help` gives the flags). The reply holds the link and at most three lines on
+   `department-heads standup room`, then post the reply with `dispatch comment reply <id>`, where `<id>` is that
+   message's ID (its `--help` gives the flags). The reply holds the link and at most three lines on
    how it was checked and what was left out. An artifact on an issue is not delivered.
 
 If Sami asked where his own attention went, read `references/attention.md` and give it to one analyst. That result
