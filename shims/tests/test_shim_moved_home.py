@@ -28,6 +28,7 @@ import pwd
 import re
 import shutil
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -37,19 +38,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SHIMS = ROOT / "shims"
 PASSWD_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-PIN = re.compile(r'^\s*"?(?P<key>[^"=\s]+)"?\s*=\s*"(?P<pin>[0-9][0-9A-Za-z.+-]*)"')
-SECTION = re.compile(r"^\s*\[([^]]*)\]")
+EXACT = re.compile(r"[0-9][0-9A-Za-z.+-]*")
 
 
 def pinned_version(tool: str, config: Path = ROOT / "mise.toml") -> str | None:
-    section = ""
-    for line in config.read_text(encoding="utf-8").splitlines():
-        if (header := SECTION.match(line)) is not None:
-            section = header.group(1)
-        elif (pin := PIN.match(line)) is not None and (section, pin.group("key")) in (
-                ("tools", tool), (f'tools."{tool}"', "version")):
-            return pin.group("pin")
-    return None
+    """The exact version CONFIG's [tools] pins for TOOL, written as a string or as a table's `version`."""
+    pin: object = tomllib.loads(config.read_text(encoding="utf-8")).get("tools", {}).get(tool)
+    if isinstance(pin, dict):
+        pin = pin.get("version")
+    return pin if isinstance(pin, str) and EXACT.fullmatch(pin) else None
 
 
 def machine_install(tool: str, binary: str) -> Path:
@@ -286,11 +283,15 @@ class CheckoutWithoutMise(MovedHome):
                          result.stderr)
 
 
+def machine_mise() -> str:
+    """This machine's own mise: the first on the test's PATH, else the installed checkout's."""
+    return shutil.which("mise") or str(PASSWD_HOME / ".dotfiles" / "bin" / "mise")
+
+
 def mise_which(binary: str) -> Path:
     """BINARY as this machine's own mise resolves its pin, under this run's HOME; the case is skipped
     without one."""
-    mise = shutil.which("mise") or str(PASSWD_HOME / ".dotfiles" / "bin" / "mise")
-    found = subprocess.run([mise, "which", "-C", "/", binary], capture_output=True, text=True, check=False)
+    found = subprocess.run([machine_mise(), "which", "-C", "/", binary], capture_output=True, text=True, check=False)
     if found.returncode != 0 or not found.stdout.strip():
         raise unittest.SkipTest(f"mise resolves no {binary} on this machine: {found.stderr.strip()}")
     return Path(found.stdout.strip())
@@ -393,11 +394,25 @@ class SiblingShimsInATestPane(MovedHome):
                 (self.bin / shim).unlink()
 
     def test_omp(self) -> None:
-        real = mise_which("omp")
+        # shims/omp hands the call to agent-session, which runs `mise install` of this checkout's whole mise.toml into
+        # the shim's mise data dir when it finds no omp on PATH: on 2027-01-02 a run in a copy of main installed that
+        # copy's knives and legion pins into ~/.mise. So the shim runs on a data dir of the case's own, which links only
+        # this machine's install of the pinned omp and its mise; the case fails without that install.
+        try:
+            real = machine_install("github:sjawhar/oh-my-pi", "omp")
+        except unittest.SkipTest as missing:
+            self.fail(str(missing))
+        data = self.root / "mise-data"
+        link = data / "installs" / real.relative_to(PASSWD_HOME / ".mise" / "installs")
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+        (data / "shims").mkdir()
+        (data / "shims" / "mise").symlink_to(machine_mise())
+        release = f"omp/{pinned_version('github:sjawhar/oh-my-pi')}"
         want = self.first_line([str(real), "--version"], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
-        env = {**self.pane(SHIMS / "omp", "omp"), "OMP_MEMORY_SCOPE": "off"}
-        got = self.first_line(["omp", "--version"], env)
-        self.assertEqual(got[:2], want[:2], got[2])
+        got = self.first_line(["omp", "--version"],
+                              self.pane(SHIMS / "omp", "omp", OMP_MEMORY_SCOPE="off", MISE_DATA_DIR=str(data)))
+        self.assertEqual((want[:2], got[:2]), ((0, release), (0, release)), f"{want[2]}\n{got[2]}")
 
     def test_codex_is_resolved(self) -> None:
         mise_which("codex")
