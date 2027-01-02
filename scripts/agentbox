@@ -5554,20 +5554,21 @@ move_to_running() {
     return 0
 }
 
-MOVE_OMP_RUN="${OMP_RUN_DIR:-$HOME/.omp/run}"
+# The omp 19 daemon directory of omp pid $1, as omp 19 finds it from that omp's environment and working directory
+# (omp_19_daemon in agentbox-relaunch.py). The move reads it before the hang-up ends that omp: the mover's own
+# environment can name another daemon. Prints nothing when there is no omp or it cannot be read.
+move_to_daemon_dir() {
+    [[ -n "$1" ]] && /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --omp-daemon "$PROC/$1" 2>/dev/null || true
+}
+# Each service of session $1 that has not ended in omp 19 daemon directory $2, one "<unit id>\t<name>\t<project dir>"
+# per line: a persisted or detached service outlives its session's omp. Fails when `omp ps` fails or prints no board,
+# and with 3 when no daemon answered and the store shows a service of the session as ended with the daemon: omp ps
+# prints that for a service that may still run.
 move_to_session_services() {
-    local sid="$1" meta dir name state owner
-    for meta in "$MOVE_OMP_RUN"/daemons/*/daemons/*/meta.json; do
-        [[ -r "$meta" ]] || continue
-        owner="$(jq -r '.daemon.owner // empty' "$meta" 2>/dev/null)" || continue
-        [[ "$owner" == "$sid" ]] || continue
-        state="$(jq -r '.daemon.state // empty' "$meta" 2>/dev/null)"
-        case "$state" in exited|stopped|failed|"") continue ;; esac
-        name="$(jq -r '.daemon.name // empty' "$meta" 2>/dev/null)"
-        [[ -n "$name" ]] || continue
-        dir="$(jq -r '.projectDir // empty' "${meta%/daemons/*/meta.json}/scope.json" 2>/dev/null)"
-        printf '%s\t%s\n' "$dir" "$name"
-    done
+    OMP_DAEMON_DIR="$2" omp ps --all --json | jq -r --arg sid "$1" '
+        (has("daemon") | not) as $offline | [.reports[].units[] | select(.kind == "proc" and .owner == $sid)] as $mine
+        | ($mine[] | select(.state != "exited" and .state != "failed") | [.id, .key, .scope.dir] | @tsv),
+          (if $offline and any($mine[]; .exitReason == "daemon exited") then "" | halt_error(3) else empty end)'
 }
 move_to_session_scopes() {
     systemctl --user list-units --type=scope --no-legend --plain 2>/dev/null \
@@ -5575,18 +5576,27 @@ move_to_session_scopes() {
 }
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
-    local sid="$1" dir name scope left=() found=0
+    local sid="$1" daemon="$2" box="${3:-}" services="" id name dir scope why="" rc=0 left=() found=0
     (( MOVE_TO_STOP_SERVICES )) || return 0
-    while IFS=$'\t' read -r dir name; do
-        [[ -n "$name" ]] || continue
+    if [[ -n "$box" ]]; then :    # the box ended with the hang-up, and its daemon and services with it
+    elif [[ -z "$daemon" ]]; then why="the environment of its omp could not be read"
+    else services="$(move_to_session_services "$sid" "$daemon")" || rc=$?; fi
+    case "$rc" in 0) ;; 3) why="no omp daemon answered omp ps" ;; *) why="omp ps --all --json failed" ;; esac
+    while IFS=$'\t' read -r id name dir; do
+        [[ -n "$id" ]] || continue
         found=1
-        if omp ps ${dir:+--dir "$dir"} stop "$name" --timeout 10 >/dev/null 2>&1; then
+        if OMP_DAEMON_DIR="$daemon" omp ps stop "$id" --timeout 10 >/dev/null 2>&1; then
             say "$sid: service $name (${dir:-this machine}) stopped here; it moved with the session"
         else
             left+=("$name (${dir:-this machine})")
             say "$sid: service $name (${dir:-this machine}) would NOT stop here"
         fi
-    done < <(move_to_session_services "$sid")
+    done <<<"$services"
+    if [[ -n "$why" ]]; then
+        found=1
+        left+=("services that could not be read${daemon:+ under $daemon} ($why)")
+        say "$sid: its services here are UNKNOWN: $why${daemon:+ ($daemon)}"
+    fi
     while IFS= read -r scope; do
         [[ -n "$scope" ]] || continue
         found=1
@@ -5599,7 +5609,7 @@ move_to_stop_services() {
     done < <(move_to_session_scopes "$sid")
     (( found )) || say "$sid: no service or scope of this session is left running here"
     if (( ${#left[@]} )); then
-        local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
+        local text="agentbox: session $sid moved to $target. On $me, these background services did not stop or could not be checked: ${left[*]}. Each one that still runs there may run twice, if the session starts it again on $target, until a person ends it. (An automated notice from agentbox.)"
         envoy_send_text --source envoy "$sid" "$text" >/dev/null 2>&1 || true
         tell_box_owner "services-left/$sid" "$text"
     fi
@@ -6195,7 +6205,10 @@ move_real_git() {
     printf 'git\n'
 }
 
-MOVE_TO_RSYNC_TICK="${AGENTBOX_MOVE_RSYNC_TICK:-300}"
+MOVE_TO_RSYNC_TICK=0
+if [[ "${AGENTBOX_MOVE_RSYNC_TICK:-300}" =~ ^\+?([0-9]+)$ ]]; then
+    MOVE_TO_RSYNC_TICK=$((10#${BASH_REMATCH[1]}))
+fi
 move_to_rsync_progress() {
     tr '\r' '\n' <"$1" 2>/dev/null | grep -E '[0-9]+%' | tail -1 | tr -s ' ' | sed 's/^ //'
 }
@@ -6224,10 +6237,12 @@ move_to_rsync() {
             trap 'exit 0' TERM INT
             exec {tick_fd}<> <(:)
             wait "$!" 2>/dev/null || true
+            n=0
             while :; do
                 waited=0
-                read -r -t "$MOVE_TO_RSYNC_TICK" -u "$tick_fd" || waited=$?
+                read -r -t 1 -u "$tick_fd" || waited=$?
                 (( waited > 128 )) || break
+                (( ++n % MOVE_TO_RSYNC_TICK == 0 )) || continue
                 line="rsync $kind: ${label:-copying} for $((SECONDS - start))s: $(move_to_rsync_progress "$stats")"
                 say "$line"
                 for sid in ${MOVE_TO_ACTIVE_SIDS[@]+"${MOVE_TO_ACTIVE_SIDS[@]}"}; do
@@ -7597,12 +7612,12 @@ move_to_member() {
     window="$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{session_name}:#{window_name}' 2>/dev/null || true)"
     jq -cn --arg sid "$sid" --argjson pid "$pid" --arg pane "$pane" --arg at "$at" --arg cwd "$cwd" \
         --arg resume "$MOVE_RESUME" --arg tmux_bin "$MOVE_TMUX_BIN" --argjson reroot "$reroot" \
-        --arg window "$window" \
+        --arg window "$window" --arg daemon "$(move_to_daemon_dir "$pid")" \
         --argjson spec "$(move_json_array "${MOVE_SPEC[@]}")" \
         --argjson flags "$(move_json_array ${MOVE_OMP_FLAGS[@]+"${MOVE_OMP_FLAGS[@]}"})" \
         --argjson tmux "$(move_json_array ${MOVE_TMUX[@]+"${MOVE_TMUX[@]}"})" \
         '{sid: $sid, pid: $pid, box: "", pane: $pane, at: $at, cwd: $cwd, resume: $resume, spec: $spec,
-          flags: $flags, tmux: $tmux, tmux_bin: $tmux_bin, reroot: $reroot, window: $window}'
+          flags: $flags, tmux: $tmux, tmux_bin: $tmux_bin, reroot: $reroot, window: $window, daemon: $daemon}'
 }
 
 move_to_job() {
@@ -8045,6 +8060,13 @@ move_to_wait_flight() {
     done
 }
 
+# Whether docker knows no container named $1 any more. A docker that does not answer says nothing about the box.
+move_to_box_gone() {
+    local err
+    err="$(docker inspect "$1" 2>&1 >/dev/null)" && return 1
+    [[ "${err,,}" == *"no such object"* || "${err,,}" == *"no such container"* ]]
+}
+
 move_to_run() {
     local job="$1" target group n i stamp me reason=""
     MOVE_TO_STATE="reading the job"
@@ -8306,8 +8328,8 @@ move_to_run() {
         if [[ -n "${boxes[i]}" ]]; then
             box_reclaim "${boxes[i]}"
             docker kill -s SIGHUP "${boxes[i]}" >/dev/null 2>&1 || true
-            while (( waited < MOVE_TO_HANGUP_WAIT )) && docker inspect "${boxes[i]}" >/dev/null 2>&1; do sleep 1; waited=$((waited + 1)); done
-            if docker inspect "${boxes[i]}" >/dev/null 2>&1; then alive+=("$i"); else down+=("$i"); fi
+            while (( waited < MOVE_TO_HANGUP_WAIT )) && ! move_to_box_gone "${boxes[i]}"; do sleep 1; waited=$((waited + 1)); done
+            if move_to_box_gone "${boxes[i]}"; then down+=("$i"); else alive+=("$i"); fi
         else
             if [[ "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" == omp ]]; then kill -HUP "${pids[i]}" 2>/dev/null || true; fi
             while (( waited < MOVE_TO_HANGUP_WAIT )) && kill -0 "${pids[i]}" 2>/dev/null; do sleep 1; waited=$((waited + 1)); done
@@ -8418,14 +8440,17 @@ move_to_run() {
             log_all "both-machines" "${all[@]}"
             return 1
         fi
-        local both
+        local both daemon
         both="$(move_to_running "" "${sids[@]}")"
         if [[ -n "$both" ]]; then
             say "found running here too, after the move: $(tr '\t\n' ' ;' <<<"$both")moves are halted, and nothing more is done to the group"
             log_all "both-machines" "${all[@]}"
             return 1
         fi
-        for ((i = 0; i < n; i++)); do move_to_stop_services "${sids[i]}"; done
+        for ((i = 0; i < n; i++)); do
+            daemon="$(jq -r ".members[$i].daemon // \"\"" "$job")"
+            move_to_stop_services "${sids[i]}" "$daemon" "${boxes[i]}"
+        done
         if ! move_to_git_native_complete "$target"; then
             say "$MOVE_TO_WHY; the sessions run on $target, and moves are halted"
             log_all "both-machines" "${all[@]}"

@@ -501,14 +501,13 @@ def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness, config_dir
     assert not h.record()
 
 
-def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:
+def test_dry_run_passes_over_a_record_omp_18_left(h: Harness) -> None:
+    """omp 19 keeps no meta.json records, so one that says running is what a killed omp 18 broker left behind."""
     h.start("idle")
     meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
     meta.parent.mkdir(parents=True)
     _ = meta.write_text('{"daemon":{"owner":"' + SID + '","name":"server","state":"running"}}')
-    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
-    assert not h.pending.exists()
-    assert not h.record()
+    assert "would relaunch" in h.launch(SID, "--dry-run")
 
 
 @pytest.mark.parametrize(("env", "daemon", "reason"), [
@@ -1332,3 +1331,76 @@ def test_dry_run_does_not_create_agentbox_scratch(h: Harness) -> None:
     assert "would relaunch" in h.launch(SID, "--dry-run")
     assert not scratch.exists()
     assert not h.pending.exists()
+
+
+LEDGER = r'''
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("relaunch", sys.argv[1])
+r = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = r
+spec.loader.exec_module(r)
+print(r.ledger_pending(Path(sys.argv[2]), 0))
+'''
+
+
+def ledger(tmp_path: Path, *lines: dict[str, object]) -> str:
+    """Whether the relaunch's job ledger reads a job still running in a transcript of LINES."""
+    transcript = tmp_path / "session.jsonl"
+    _ = transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    result = subprocess.run(["/usr/bin/python3", "-B", "-c", LEDGER, str(DOTFILES / "scripts/agentbox-relaunch.py"), str(transcript)],
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def tool_result(tool: str, details: dict[str, object]) -> dict[str, object]:
+    """A tool result whose output names async-result and quotes a launch line, as a job that reads transcripts prints:
+    a wait or kill report holds its jobs' output, so such a line in it starts no job."""
+    return {"type": "message", "message": {"role": "toolResult", "toolName": tool, "details": details, "content": [
+        {"type": "text", "text": "grep 'async-result\\|Backgrounded as job bg_7' session.jsonl"}]}}
+
+
+def ended(job: str) -> dict[str, object]:
+    return {"type": "custom_message", "customType": "async-result", "details": {"jobs": [{"jobId": job}]}}
+
+
+# omp 19's task call that spawns A (job a-1) and B (job b-2): jobId names the first job, jobIds every one (task/index.ts).
+SPAWNED = tool_result("task", {"async": {"state": "running", "jobId": "a-1", "jobIds": ["a-1", "b-2"], "type": "task"}})
+BG_7 = tool_result("bash", {"async": {"state": "running", "jobId": "bg_7", "type": "bash"}})
+
+
+def test_every_job_of_an_omp_19_task_call_is_pending_until_its_result(tmp_path: Path) -> None:
+    assert ledger(tmp_path, SPAWNED, ended("a-1")) == "True"
+    assert ledger(tmp_path, SPAWNED, ended("a-1"), ended("b-2")) == "False"
+
+
+@pytest.mark.parametrize(("status", "pending"), [("completed", "False"), ("failed", "False"), ("cancelled", "False"), ("running", "True")])
+def test_a_job_an_omp_19_wait_reports_ended_is_no_longer_pending(tmp_path: Path, status: str, pending: str) -> None:
+    """omp 19's wait takes the result of each job it reports ended, and no async-result follows for it (job-control.ts)."""
+    waited = tool_result("wait", {"op": "wait", "jobs": [{"id": "bg_7", "type": "bash", "status": status}]})
+    assert ledger(tmp_path, BG_7) == "True"
+    assert ledger(tmp_path, BG_7, waited) == pending
+
+
+def kill(rows: list[tuple[str, str]], cancelled: list[tuple[str, str]], op: str = "cancel") -> dict[str, object]:
+    """The result of omp 19's `write proc://<id>/kill`: the job report in details.proc (proc-protocol.ts)."""
+    return tool_result("write", {"proc": {"op": op, "jobs": [{"id": i, "type": "task", "status": s} for i, s in rows],
+                                          "cancelled": [{"id": i, "status": s} for i, s in cancelled]}})
+
+
+@pytest.mark.parametrize(("report", "pending"), [
+    pytest.param(kill([("b-2", "cancelled")], [("b-2", "cancelled")]), "False", id="killed"),
+    pytest.param(kill([("b-2", "completed")], [("b-2", "already_completed")]), "False", id="already-ended"),
+    pytest.param(kill([], [("b-2", "already_completed")]), "False", id="row-evicted"),
+    pytest.param(kill([("b-2", "running")], [("b-2", "cancelled")]), "True", id="kill-outlived"),
+    pytest.param(kill([("b-2", "running")], [("b-2", "already_completed")]), "True", id="killed-again-while-running"),
+    pytest.param(kill([], [("b-2", "not_found")]), "True", id="no-such-job"),
+    pytest.param(kill([("b-2", "cancelled")], [("b-2", "cancelled")], op="jobs"), "True", id="not-a-kill"),
+])
+def test_a_kill_report_ends_only_the_jobs_it_reports_ended(tmp_path: Path, report: dict[str, object], pending: str) -> None:
+    """B killed after A ended. The kill's report takes the result of each job it reports ended; a job it shows still
+    running (a child that outlived the kill) ends later with an async-result. A kill ends no job it does not name."""
+    assert ledger(tmp_path, SPAWNED, ended("a-1")) == "True"
+    assert ledger(tmp_path, SPAWNED, ended("a-1"), report) == pending
+    assert ledger(tmp_path, SPAWNED, report) == "True"

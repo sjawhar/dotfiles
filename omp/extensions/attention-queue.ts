@@ -6,6 +6,10 @@ const SCRIPT = process.env.TMUX_ATTENTION_SCRIPT ?? path.join(os.homedir(), ".do
 const PANE = process.env.TMUX_PANE;
 const SERVER = process.env.TMUX?.split(",")[1];
 const TERMINAL_REPLY = /^(?:\x1b\[(?:6;\d+;\d+t|\d+;\d+R|[IO]|<[\d;]*[Mm]))+$/;
+// omp 19's /reload replaces this extension while the session goes on, so a queued pane stays queued and the next
+// instance must still clear it on the person's next keypress. The process outlives the reload, so globalThis carries it.
+const KEPT: unique symbol = Symbol.for("dotfiles.attention-queue.kept-pane");
+const kept = globalThis as { [KEPT]?: string };
 
 type Ctx = {
 	agent: { kind: "main" | "sub" };
@@ -23,7 +27,8 @@ const answerable = (ctx: Ctx): boolean => ctx.agent.kind === "main" && ctx.mode 
 export default function (pi: ExtensionAPI) {
 	if (!PANE || !SERVER || !/^\d+$/.test(SERVER)) return;
 
-	let queued = false;
+	let queued = kept[KEPT] === PANE;
+	delete kept[KEPT];
 	let unsubscribe: (() => void) | undefined;
 	let lastStamp = 0;
 	const stamp = (): string => {
@@ -85,8 +90,11 @@ export default function (pi: ExtensionAPI) {
 		if (!answerable(ctx) || event.toolName !== "ask") return;
 		void drop(ctx);
 	});
-	pi.on("session_shutdown", (_event: unknown, ctx: Ctx) => {
+	pi.on("session_shutdown", (event: { reason?: string } | undefined, ctx: Ctx) => {
 		if (!answerable(ctx)) return;
-		return drop(ctx);
+		if (event?.reason !== "reload") return drop(ctx);
+		unsubscribe?.();
+		unsubscribe = undefined;
+		if (queued) kept[KEPT] = PANE;
 	});
 }

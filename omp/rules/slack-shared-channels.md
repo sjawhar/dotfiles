@@ -2,8 +2,7 @@
 description: Sending a Slack direct message to a person in Sami's name
 condition:
   - '"channel_id"\s*:\s*"[UD][A-Z0-9]{6,}"'
-  - '(mcp__slack_|slack\.)(slack_)?(send_message|send_message_draft|schedule_message)\b(\s+\W{0,6}|[^|;&]{0,400}channel[-_]id\W{0,12})[UD][A-Z0-9]{8,}\b'
-scope: "tool:eval, tool:mcp__slack_send_message, tool:mcp__slack_send_message_draft, tool:mcp__slack_schedule_message"
+scope: "tool:mcp__slack_send_message, tool:mcp__slack_send_message_draft, tool:mcp__slack_schedule_message"
 interruptMode: tool-only
 ---
 # Post in a shared channel, not a direct message
