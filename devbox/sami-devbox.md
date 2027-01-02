@@ -11,7 +11,7 @@ moves a session (step 5).
 | `devbox/gce-disks`, `gce-disks.service`, `gce-disks-ready.conf`, `gce-disks-ready.target`, `gce-disks-trash.service` | sami-devbox, root, every boot | the disks and their binds, the units that wait for them, and the deletion of the old scratch `/tmp` after a boot (`devbox/gce-disks`' header; each unit's comment; "The boot disk holds the OS only" below) |
 | `devbox/gce-host.sh` | sami-devbox, sudo, once | the root layer (its header lists each part) |
 | `devbox/sami-devbox-provision` | sami-rocqperf, or sami-devbox itself (its header says which steps) | the whole provisioning run, step by step (its header lists the steps) |
-| `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | the gateway's Flex tiers in omp's models, and no OpenAI route in the box's omp overlay, so `omp/config.yml`'s Codex-then-API-credits order holds (its header says why) |
+| `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | the gateway's Flex tiers in omp's models; no OpenAI route in the box's omp overlay, so `omp/config.yml`'s Codex-then-API-credits order holds; no `google-vertex` provider, which called Vertex AI past the model gateway, with each of its names in `omp/config.local.yml` moved to the same Gemini model of the `google` provider at the gateway (Gemini 3.1 Pro as `gemini-3.1-pro-preview-customtools`) or removed; it prints each entry it changes (its header says why) |
 | `devbox/sami-devbox-check` | sami-devbox | A2, and the disks half of A5 (its header lists its modes) |
 | `devbox/sami-devbox-drill` | sami-rocqperf | A5 and A6: `restart`, then `silence` |
 
