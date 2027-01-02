@@ -1,0 +1,171 @@
+"""scripts/plugin-pins-follow moves the pi-* plugin pins to their newest releases through one pull
+request, tells the owner's proxy when that pull request is green, and merges it only once a code
+owner approved its head."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LOADER = importlib.machinery.SourceFileLoader("plugin_pins_follow", str(ROOT / "scripts" / "plugin-pins-follow"))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+assert SPEC is not None
+ppf = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(ppf)
+
+HEAD = "a" * 40
+OLD_HEAD = "b" * 40
+CHECKS = [
+    {"name": "install", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+    {"name": "shard 1 of 5", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+]
+
+
+def copy_pin_files() -> Path:
+    root = Path(tempfile.mkdtemp())
+    for rel in (ppf.PACKAGE, ppf.LOCK, ppf.BUN_LOCK, ppf.SETTINGS, Path(".github/CODEOWNERS")):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, root / rel)
+    return root
+
+
+class FakeGitHub(ppf.GitHub):
+    def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False):
+        super().__init__("sjawhar/dotfiles", "token")
+        self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
+        self.writes: list[tuple] = []
+
+    def open_pull(self):
+        return self.pr
+
+    def call(self, method, path, body=None):
+        assert method == "GET" and path == f"/compare/main...{HEAD}", (method, path)
+        return {"files": [{"filename": f} for f in self.files_]}
+
+    def check_runs(self, sha):
+        return self.checks
+
+    def status(self, sha):
+        return {"state": "pending", "total_count": 0}
+
+    def reviews(self, number):
+        return self.reviews_
+
+    def signaled(self, number, sha):
+        return self.signaled_
+
+    def dispatch(self, workflow, ref, inputs=None):
+        self.writes.append(("dispatch", workflow, ref, inputs))
+
+    def merge(self, number, sha, title):
+        self.writes.append(("merge", number, sha))
+
+    def create_pull(self, title, body):
+        self.writes.append(("create", title))
+        return {"number": 7, "html_url": "https://github.com/sjawhar/dotfiles/pull/7"}
+
+    def edit_pull(self, number, title, body):
+        self.writes.append(("edit", number, title))
+
+    def close_pull(self, number):
+        self.writes.append(("close", number))
+
+
+def open_pr(head=HEAD):
+    return {"number": 7, "state": "open", "draft": False, "title": "plugins: x", "html_url": "https://github.com/sjawhar/dotfiles/pull/7",
+            "head": {"ref": ppf.BRANCH, "sha": head, "repo": {"full_name": "sjawhar/dotfiles"}}, "base": {"ref": "main"}}
+
+
+def review(login, state, commit=HEAD):
+    return {"user": {"login": login}, "state": state, "commit_id": commit}
+
+
+class MovesTest(unittest.TestCase):
+    def test_a_pin_moves_only_up_to_a_stable_release(self):
+        current = {"a": "49.2.5", "b": "17.0.10", "c": "52.2.10", "d": "36.2.3"}
+        latest = {"a": "49.2.10", "b": "17.0.9", "c": "53.0.0-rc.1", "d": "36.2.3"}
+        self.assertEqual(ppf.moves(current, latest), {"a": ("49.2.5", "49.2.10")})
+
+    def test_the_real_pins_are_read_and_moved_in_their_own_lines(self):
+        root = copy_pin_files()
+        current = ppf.current_pins(root)
+        self.assertEqual(set(current), {*ppf.NPM_PLUGINS, ppf.LEGION, ppf.CLAUDE})
+        before = {rel: (root / rel).read_text() for rel in (ppf.PACKAGE, ppf.LOCK, ppf.SETTINGS)}
+        move = {name: (old, "999.0.0") for name, old in current.items()}
+        ppf.apply_moves(root, move)
+        self.assertEqual({k: v for k, v in ppf.current_pins(root).items()}, {name: "999.0.0" for name in current})
+        deps = json.loads((root / ppf.PACKAGE).read_text())["dependencies"]
+        self.assertEqual(deps[ppf.LEGION], ppf.LEGION_URL.format(v="999.0.0"))
+        for rel, old_text in before.items():
+            new_lines, old_lines = (root / rel).read_text().splitlines(), old_text.splitlines()
+            self.assertEqual(len(new_lines), len(old_lines), rel)
+            changed = sum(a != b for a, b in zip(old_lines, new_lines))
+            expected = {ppf.PACKAGE: 3, ppf.LOCK: 2, ppf.SETTINGS: 1}[rel]  # omp-plugins.lock.json has no pi-legion entry
+            self.assertEqual(changed, expected, rel)
+
+    def test_knives_keeps_its_full_sha(self):
+        full = '    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#' + "e" * 40 + '", {}, "x"],'
+        short = '    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#eeeeeee", {}, "x"],'
+        self.assertEqual(ppf.keep_knives_sha(f"a\n{full}\nb\n", f"a\n{short}\nc\n"), f"a\n{full}\nc\n")
+
+
+class PassTest(unittest.TestCase):
+    def run_pass(self, gh, latest=None, dry_run=False):
+        root = copy_pin_files()
+        published = []
+        latest = latest if latest is not None else ppf.current_pins(root)
+        code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None,
+                            publish_fn=lambda r, title: published.append(title) or True, dry_run=dry_run)
+        return code, published
+
+    def newer(self):
+        pins = ppf.current_pins(copy_pin_files())
+        return dict(pins, **{"@sjawhar/pi-envoy": "999.0.0"})
+
+    def test_a_code_owner_approval_of_the_green_head_merges_it_at_that_head(self):
+        gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")])
+        self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
+        self.assertEqual(gh.writes, [("merge", 7, HEAD)])
+
+    def test_a_green_head_without_a_code_owner_approval_tells_the_proxy_once(self):
+        for reviews in ([], [review("someone", "APPROVED")], [review("sjawhar", "APPROVED", OLD_HEAD)],
+                        [review("sjawhar", "APPROVED"), review("sjawhar", "CHANGES_REQUESTED")]):
+            gh = FakeGitHub(pr=open_pr(), reviews=reviews)
+            self.run_pass(gh)
+            self.assertIn(("dispatch", ppf.READY_WORKFLOW, "main", {"pull_request": "7", "head": HEAD}), gh.writes, reviews)
+            self.assertNotIn("merge", [w[0] for w in gh.writes])
+        told = FakeGitHub(pr=open_pr(), signaled=True)
+        self.run_pass(told)
+        self.assertEqual([w for w in told.writes if w[0] == "dispatch"], [])
+
+    def test_a_pull_request_that_changes_more_or_is_not_green_gets_neither(self):
+        for gh in (FakeGitHub(pr=open_pr(), files=[str(ppf.PACKAGE), "scripts/x"], reviews=[review("sjawhar", "APPROVED")]),
+                   FakeGitHub(pr=open_pr(), checks=[dict(CHECKS[0], conclusion="failure")], reviews=[review("sjawhar", "APPROVED")]),
+                   FakeGitHub(pr=open_pr(), checks=[dict(CHECKS[0], app={"slug": "other"})], reviews=[review("sjawhar", "APPROVED")]),
+                   FakeGitHub(pr=open_pr(), checks=CHECKS + [{"name": "shard 2 of 5", "status": "in_progress", "conclusion": None}])):
+            self.run_pass(gh)
+            self.assertEqual([w for w in gh.writes if w[0] in ("merge", "dispatch")], [])
+
+    def test_a_newer_release_opens_the_pull_request_and_starts_its_checks(self):
+        gh = FakeGitHub()
+        code, published = self.run_pass(gh, self.newer())
+        self.assertEqual(code, 0)
+        self.assertEqual(len(published), 1)
+        self.assertIn("pi-envoy 999.0.0", published[0])
+        self.assertEqual(gh.writes[0][0], "create")
+        self.assertEqual([w[1] for w in gh.writes[1:]], list(ppf.CI_WORKFLOWS))
+        self.assertTrue(all(w[2] == ppf.BRANCH for w in gh.writes[1:]))
+
+    def test_no_newer_release_closes_a_stale_pull_request_and_a_dry_run_writes_nothing(self):
+        gh = FakeGitHub(pr=open_pr(), checks=[])
+        self.run_pass(gh)
+        self.assertEqual(gh.writes, [("close", 7)])
+        dry = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")])
+        self.assertEqual(self.run_pass(dry, self.newer(), dry_run=True), (0, []))
+        self.assertEqual(dry.writes, [])

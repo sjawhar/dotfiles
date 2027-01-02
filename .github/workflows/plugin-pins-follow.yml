@@ -1,0 +1,66 @@
+# Moves the pi-* plugin pins (pi-envoy, pi-dispatch, pi-legion, claude-envoy) to their newest
+# releases through one pull request from plugin-pins/follow, tells the owner's proxy when it is green
+# (plugin-pins-ready.yml), and merges it once a code owner approved its head: scripts/plugin-pins-follow.
+# A pull request that changes the script or these workflows runs a dry pass, which moves and installs
+# but pushes, opens and merges nothing.
+name: plugin-pins-follow
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - scripts/plugin-pins-follow
+      - scripts/tests/test_plugin_pins_follow.py
+      - .github/workflows/plugin-pins-follow.yml
+      - .github/workflows/plugin-pins-ready.yml
+
+permissions: {}
+
+concurrency:
+  group: plugin-pins-follow-${{ github.event_name == 'pull_request' && github.run_id || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read # the open pull request from plugin-pins/follow, which a dry pass only reads
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - run: python3 -I -B scripts/plugin-pins-follow pass --dry-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: The moved pins install from an empty cache
+        run: git diff --stat && (cd omp/plugins && bun install --frozen-lockfile)
+
+  follow:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # push plugin-pins/follow; merge the pull request
+      pull-requests: write # open, edit, close and merge the pull request
+      actions: write # start plugin-pins-ready.yml and the checks a push by GitHub Actions does not start
+      checks: read # the check runs of the head
+      statuses: read # the commit statuses of the head
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: true # zizmor: ignore[artipacked] the job pushes plugin-pins/follow and uploads no artifact
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - run: python3 -I -B scripts/plugin-pins-follow pass
+        env:
+          GH_TOKEN: ${{ github.token }}
