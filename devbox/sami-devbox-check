@@ -20,6 +20,11 @@
 #                                   host. No log file, no marker.
 #   sami-devbox-check --logins      only the login lines, with the walk of every disk, on the
 #                                   host. No log file, no marker.
+#   sami-devbox-check --routes [MODELS]
+#                                   only the omp route lines (omp_routes_check): each provider,
+#                                   model and override of MODELS (default ~/.omp/agent/models.yml)
+#                                   calls the model gateway, and, for the default, omp offers no
+#                                   chat model of a provider off it. No log file, no marker.
 #
 # A2 asks that a NEW session on the machine runs in an agent box and reaches, from inside the
 # box, Google Cloud as the box's account, ACCOUNT below (also through a gcloud config dir a session brought from an
@@ -153,6 +158,7 @@ in_box() {
     fi
 
     gateway_check
+    omp_routes_check
     tools_check
     github_check "in the box"
     tq_check "in the box"
@@ -407,6 +413,75 @@ gateway_check() {
     [[ "$code" == 200 ]] && ok "model gateway: $url/v1/models with a freshly minted token: 200" || fail "model gateway: $url/v1/models with a freshly minted token answered $code"
     code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer x.y.z' "$url/v1/models" 2>&1)"
     [[ "$code" == 401 ]] && ok "model gateway: a forged token answers 401" || fail "model gateway: a forged token answered $code, want 401"
+}
+
+# Providers whose chat models omp may offer here though they are no provider of models.yml at the
+# model gateway: openai-codex is the ChatGPT subscription login, which the gateway cannot use. The
+# gateway records none of their calls; omp_routes_check counts their models in a note line.
+DIRECT_CHAT_PROVIDERS=(openai-codex)
+
+# omp_routes_check [MODELS]: each model call omp makes here goes to the model gateway, which records
+# it (dispatch://INFRA-9284). MODELS is the models.yml omp reads, ~/.omp/agent/models.yml, unless a
+# copy (a backup, say) is named to judge in its place. The gateway's address is the scheme, host and
+# port of models.local.yml's anthropic baseUrl, the one gateway_check reads. A FAIL line for each
+# provider, model or override of MODELS whose baseUrl is elsewhere, and for each provider with no
+# baseUrl at all, with which omp calls the vendor's own address: the google-vertex provider called
+# Vertex AI with the machine's Google login, and omp added its own Vertex catalog to the models the
+# entry named. Then, for the models.yml omp reads only, `omp models --json --kind all`: a FAIL line for
+# each provider with chat models that is no provider of MODELS at the gateway, as omp's built-in
+# google-vertex is whenever omp finds a Google login (an ADC file, with GOOGLE_CLOUD_PROJECT and
+# GOOGLE_CLOUD_LOCATION set), but for DIRECT_CHAT_PROVIDERS, which a note counts.
+omp_routes_check() {
+    local models="${1:-$HOME/.omp/agent/models.yml}" url addr providers out line rc bad=0 offered err
+    url="$(yq -r '.providers.anthropic.baseUrl // ""' "$DOTFILES_DIR/omp/models.local.yml" 2>/dev/null)"
+    addr="$(sed -nE 's|^([a-z]+://[^/?#]+).*|\1|p' <<<"$url")"
+    [[ -n "$addr" ]] || { fail "omp routes: no gateway address: the anthropic baseUrl of $DOTFILES_DIR/omp/models.local.yml is '$url'"; return; }
+    providers="$(yq -o=json -I0 '.providers // {}' "$models" 2>&1)" || { fail "omp routes: $models does not read: $(tail -1 <<<"$providers")"; return; }
+    out="$(jq -r --arg a "$addr" '
+        if type != "object" or length == 0 then "it names no provider, so nothing in it can be judged" else
+        to_entries[] | .key as $p | .value as $v
+        | (([$v.baseUrl?] + [($v.models? // [])[] | .baseUrl?] + [($v.modelOverrides? // {})[] | .baseUrl?]
+              | map(select(. != null) | tostring))[]
+            | select((. == $a or startswith($a + "/")) | not)
+            | "the \($p) provider calls \(.), not the model gateway at \($a)"),
+          (select($v.baseUrl? == null)
+            | if (($v.models? // []) | length) == 0 then "the \($p) provider names no address, so omp calls the vendor'"'"'s own"
+              else $v.models[] | select(.baseUrl? == null)
+                | "the \($p) provider and its model \(.id) name no address, so omp calls the vendor'"'"'s own" end)
+        end' <<<"$providers" 2>&1)" ||
+        { fail "omp routes: the providers of $models do not read: $(tail -1 <<<"$out")"; return; }
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && { fail "omp routes: $models: $line"; bad=1; }
+    done <<<"$out"
+    (( bad )) || ok "omp routes: each of the $(jq length <<<"$providers") providers of $models, with each model and override, calls the model gateway at $addr"
+    if [[ -n "${1:-}" ]]; then
+        note "omp routes: omp's own offer is read for the models.yml omp reads, not for $models"
+        return
+    fi
+    rc=0 err="$(mktemp)"
+    offered="$(timeout 180 omp models --json --kind all 2>"$err")" || rc=$?
+    (( rc == 0 )) || { fail "omp routes: omp models --json --kind all exited $rc: $(tail -1 "$err")"; rm -f "$err"; return; }
+    rm -f "$err"
+    out="$(jq -r --arg a "$addr" --argjson providers "$providers" --argjson direct "$(printf '%s\n' "${DIRECT_CHAT_PROVIDERS[@]}" | jq -Rsc 'split("\n") | map(select(. != ""))')" '
+        ($providers | to_entries | map(select((.value.baseUrl? // "" | tostring) as $u | $u == $a or ($u | startswith($a + "/"))) | .key)) as $gateway
+        | [.models[] | select(.kind == "chat")] | group_by(.provider)[] | {p: .[0].provider, n: length}
+        | if (.p as $p | $gateway | any(. == $p)) then "gateway \(.p) \(.n)"
+          elif (.p as $p | $direct | any(. == $p)) then "direct \(.p) \(.n)"
+          else "off \(.p) \(.n)" end' <<<"$offered" 2>&1)" ||
+        { fail "omp routes: omp models --json --kind all printed no model list: $(tail -1 <<<"$out")"; return; }
+    local kind p n at_gateway=()
+    while read -r kind p n; do
+        case "$kind" in
+            gateway) at_gateway+=("$p $n") ;;
+            direct) note "omp routes: omp offers $n chat models of $p, which does not call the model gateway, so the gateway records none of their calls" ;;
+            off) fail "omp routes: omp offers $n chat models of $p, which is no provider of models.yml at the model gateway, so each call to one skips the gateway" ;;
+        esac
+    done <<<"$out"
+    if (( ${#at_gateway[@]} )); then
+        ok "omp routes: omp offers the chat models of the gateway providers $(printf '%s, ' "${at_gateway[@]}" | sed 's/, $//')"
+    else
+        fail "omp routes: omp offers no chat model of a provider at the model gateway ($addr)"
+    fi
 }
 
 tq_check() {
@@ -948,8 +1023,9 @@ host() {
     local want="!$DOTFILES_DIR/scripts/gateway-token"
     missing="$(WANT="$want" yq '[.providers.anthropic.apiKey, .providers.openai.apiKey, .providers.google.apiKey] | all_c(. == strenv(WANT))' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == true ]] && ok "omp models.yml: anthropic, openai and google mint their gateway token per call ($want)" || fail "omp models.yml: a gateway entry does not use $want: $missing"
-    missing="$(yq -r '[.providers | keys | .[] | select(. != "anthropic" and . != "openai" and . != "google" and . != "google-vertex")] | join(" ")' "$HOME/.omp/agent/models.yml" 2>&1)"
-    [[ -z "$missing" ]] && ok "omp models.yml: only built-in provider ids" || fail "omp models.yml: custom provider ids declared: $missing"
+    missing="$(yq -r '[.providers | keys | .[] | select(. != "anthropic" and . != "openai" and . != "google")] | join(" ")' "$HOME/.omp/agent/models.yml" 2>&1)"
+    [[ -z "$missing" ]] && ok "omp models.yml: only the providers anthropic, openai and google" || fail "omp models.yml: providers besides anthropic, openai and google: $missing"
+    omp_routes_check
     missing="$(yq -r '[.providers[] | (.apiKey // "")] | map(select(test("/ossv-box/|/verified-grader/"))) | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 0 ]] && ok "omp models.yml: no provider reads a cached gateway credential file" || fail "omp models.yml: $missing provider(s) still read a cached gateway credential file"
     local routes_got
@@ -1022,6 +1098,7 @@ case "${1:-}" in
     --pins) knives_check; mise_check; (( fails == 0 )); exit $? ;;
     --root) host_rootfs; (( fails == 0 )); exit $? ;;
     --logins) host_logins; (( fails == 0 )); exit $? ;;
+    --routes) omp_routes_check "${2:-}"; (( fails == 0 )); exit $? ;;
     ""|--mark-ready) ;;
     *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" >&2; exit 2 ;;
 esac
