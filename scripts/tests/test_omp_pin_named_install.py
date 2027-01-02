@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """No dotfiles script names the oh-my-pi tool without a version.
 
-mise.toml pins omp with one row per OS: a Mac must not install the Linux row's darwin-arm64 build. mise 2026.10.11
-applies a row's `os` filter to a bare `mise install`, but `mise install github:sjawhar/oh-my-pi` installs every row
-(measured on Linux on 2027-01-01), so a script outside CI names an exact version (`github:sjawhar/oh-my-pi@<version>`)
-or names no tool. CI (.github/), tests, documents and mise.toml itself may name the bare key.
+When the Linux and macOS releases differ, mise.toml pins omp with one row per OS: a Mac must not install the Linux row's
+darwin-arm64 build. mise 2026.10.11 applies a row's `os` filter to a bare `mise install`, but `mise install
+github:sjawhar/oh-my-pi` installs every row (measured on Linux on 2027-01-01), so a script outside CI names an exact
+version (`github:sjawhar/oh-my-pi@<version>`) or names no tool. When both take one release, mise.toml has one entry:
+mise 2026.10.11 refuses two rows of one version ("multiple requests share the same install destination", measured
+2027-01-02). CI (.github/), tests, documents and mise.toml itself may name the bare key.
 """
 
 from __future__ import annotations

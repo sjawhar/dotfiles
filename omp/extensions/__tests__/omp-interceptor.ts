@@ -6,9 +6,10 @@ import type { Interceptor, Rule } from "../experiments/bash-gate-core";
 mock.module("@oh-my-pi/pi-utils", () => ({ logger: { debug() {}, warn() {}, error() {} }, parseFlag: (value: string) => ["1", "y", "yes", "true"].includes(value.toLowerCase()) }));
 
 const MISE_TOML = join(import.meta.dir, "../../../mise.toml");
-const pin = /^"github:sjawhar\/oh-my-pi" = \[\{ version = "(\d+\.\d+\.\d+)(?:-[^"]*)?", os = \["linux"\]/m.exec(readFileSync(MISE_TOML, "utf8"));
-if (!pin) throw new Error(`omp-interceptor: ${MISE_TOML} has no Linux "github:sjawhar/oh-my-pi" row`);
-export const OMP_VERSION = pin[1];
+// mise.toml pins omp as one entry when Linux and macOS take one release, and as one row per OS when they differ.
+const pin = /^"github:sjawhar\/oh-my-pi" = (?:\{ version = "(\d+\.\d+\.\d+)(?:-[^"]*)?"(?:, bump = false)? \}$|\[\{ version = "(\d+\.\d+\.\d+)(?:-[^"]*)?", os = \["linux"\])/m.exec(readFileSync(MISE_TOML, "utf8"));
+if (!pin) throw new Error(`omp-interceptor: ${MISE_TOML} has no "github:sjawhar/oh-my-pi" pin for Linux (one entry, or a row with os = ["linux"])`);
+export const OMP_VERSION = pin[1] ?? pin[2];
 
 function locate(subpath: string): string {
 	const specifier = `@oh-my-pi/pi-coding-agent@${OMP_VERSION}/${subpath}`;
