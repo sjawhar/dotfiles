@@ -51,27 +51,32 @@ dest="$root/$digest"
 probe_path=/usr/bin:/bin
 # The repositories whose checkouts start from a base (spec R7); a release must list both.
 listed_repositories=(github.com/cybermonklabs/legion github.com/theorem-labs/agent-infra)
-probe=""
+probe="" probe_pid=""
 
 # in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): the system's PATH; HOME, TMPDIR, the build
 # lock and the store inside the probe; no Node compile cache, telemetry or update check; no metadata server and an
 # empty file:// bucket; no git configuration or GIT_* setting of the caller, and git looks no higher than the probe;
-# stdin from /dev/null; at most 120 s.
+# stdin from /dev/null; at most 120 s. CMD runs under `timeout`, in a process group of its own, as a job whose PID is
+# probe_pid while it runs: a signal to the installer ends the `wait` at once, and the EXIT trap stops that job.
 in_probe() {
-    local dir="$1"
+    local dir="$1" status=0
     shift
-    (cd "$dir" && command -p env -i PATH="$probe_path" HOME="$probe/home" TMPDIR="$probe/tmp" LANG=C.UTF-8 \
-        NODE_DISABLE_COMPILE_CACHE=1 DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 \
+    (cd "$dir" && PATH="$probe_path" && exec env -i PATH="$probe_path" HOME="$probe/home" TMPDIR="$probe/tmp" \
+        LANG=C.UTF-8 NODE_DISABLE_COMPILE_CACHE=1 DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 \
         CODEGRAPH_BASES_METADATA=off CODEGRAPH_BASES_BACKEND="file://$probe/buckets" \
         CODEGRAPH_BASES_STORE="$probe/store" GIT_CEILING_DIRECTORIES="$probe" GIT_CONFIG_NOSYSTEM=1 \
-        GIT_CONFIG_GLOBAL=/dev/null timeout 120 "$@" < /dev/null)
+        GIT_CONFIG_GLOBAL=/dev/null timeout 120 "$@" < /dev/null) &
+    probe_pid=$!
+    wait "$probe_pid" || status=$?
+    probe_pid=""
+    return "$status"
 }
 
-# checkout NAME ORIGIN: a scratch checkout $probe/NAME, whose origin is ORIGIN, of one committed file.
+# checkout NAME ORIGIN FILE TEXT: a scratch checkout $probe/NAME, whose origin is ORIGIN, of one committed FILE.
 checkout() {
     local dir="$probe/$1"
     mkdir "$dir" && in_probe "$dir" git init -q . && in_probe "$dir" git remote add origin "$2" \
-        && echo probe > "$dir/README" && in_probe "$dir" git add README \
+        && printf '%s\n' "$4" > "$dir/$3" && in_probe "$dir" git add "$3" \
         && in_probe "$dir" git -c user.name=codegraph-base -c user.email=codegraph-base@localhost commit -qm probe
 }
 
@@ -89,8 +94,9 @@ first_line() {
 #   this host;
 # - the launcher's `init` in each of those checkouts runs the pod step and, with no base in the probe's empty bucket,
 #   says base-missing and exits 3, so the pod step's modules load;
-# - `init` in a scratch checkout of a repository that is not listed builds its index with stock CodeGraph (exit 0), so
-#   the engine that every other checkout on the host uses loads.
+# - `init` in a scratch checkout of a repository that is not listed builds its index with stock CodeGraph (exit 0), and
+#   `query` then finds the TypeScript function that checkout holds, so the engine and the parsers that every other
+#   checkout on the host uses load and index source code.
 check_copy() {
     local copy="$1/codegraph" path dir rc repository failed="" version said
     for path in bin/codegraph libexec/codegraph libexec/codegraph-base/codegraph-base libexec/codegraph-base/intercept \
@@ -111,9 +117,10 @@ check_copy() {
         return 1
     }
     mkdir "$probe/home" "$probe/tmp" "$probe/buckets" "$probe/store" "$probe/empty" \
-        && checkout unlisted https://github.com/codegraph-base/unlisted.git || failed=scratch
+        && checkout unlisted https://github.com/codegraph-base/unlisted.git probe.ts \
+            'export function codegraphBaseProbe(): number { return 1; }' || failed=scratch
     for repository in "${listed_repositories[@]}"; do
-        [[ -n "$failed" ]] || checkout "${repository##*/}" "https://$repository.git" || failed=scratch
+        [[ -n "$failed" ]] || checkout "${repository##*/}" "https://$repository.git" README probe || failed=scratch
     done
     [[ "$failed" != scratch ]] \
         || failed="check cannot make its scratch checkouts in $probe with the git in $probe_path"
@@ -133,7 +140,8 @@ check_copy() {
             || failed="codegraph-base classify of a scratch checkout of $repository exited $rc, not 0 (listed)"
     done
     if [[ -z "$failed" ]]; then
-        version="$(in_probe "$probe/empty" "$copy/libexec/codegraph" --version 2> /dev/null)" || version=""
+        in_probe "$probe/empty" "$copy/libexec/codegraph" --version > "$probe/version.out" 2> /dev/null || true
+        version="$(< "$probe/version.out")"
         if [[ ! "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
             failed="CodeGraph CLI does not answer --version with a version: its lib/dist/bin/codegraph.js is missing,"
             failed+=" or its Node does not run on this host"
@@ -156,10 +164,12 @@ check_copy() {
     if [[ -z "$failed" ]]; then
         dir="$probe/unlisted" rc=0
         in_probe "$dir" "$copy/bin/codegraph" init --yes "$dir" > /dev/null 2> "$probe/init.err" || rc=$?
-        if ((rc != 0)) || [[ ! -d "$dir/.codegraph" ]]; then
+        ((rc != 0)) || in_probe "$dir" "$copy/bin/codegraph" query --json --kind function codegraphBaseProbe \
+            > "$probe/query.out" 2> "$probe/init.err" || rc=$?
+        if ((rc != 0)) || ! grep -Eq '"name": *"codegraphBaseProbe"' "$probe/query.out"; then
             said="$(first_line "$probe/init.err")"
-            failed="stock CodeGraph did not index a scratch checkout of a repository that is not listed: init"
-            failed+=" exited $rc${said:+ ($said)}"
+            failed="stock CodeGraph did not index a scratch checkout of a repository that is not listed: init or"
+            failed+=" query exited $rc, or the query did not find the function codegraphBaseProbe${said:+ ($said)}"
         fi
     fi
     rm -rf -- "$probe"
@@ -172,6 +182,10 @@ check_copy() {
 
 staging="" container="" pulled=no
 cleanup() {
+    if [[ -n "$probe_pid" ]]; then
+        kill -TERM "$probe_pid" 2> /dev/null || true
+        wait "$probe_pid" 2> /dev/null || true
+    fi
     [[ -z "$container" ]] || docker rm -f "$container" > /dev/null 2>&1 || true
     [[ "$pulled" == no ]] || docker image rm "$image" > /dev/null 2>&1 || true
     [[ -z "$staging" ]] || rm -rf -- "$staging"
