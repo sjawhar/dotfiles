@@ -5,7 +5,8 @@ once its head is approved and every check of that head passed.
 The plugins: @sjawhar/pi-envoy and @sjawhar/pi-dispatch (exact npm versions in
 omp/plugins/package.json, with omp-plugins.lock.json), @sjawhar/pi-legion (its GitHub release
 tarball in package.json), and @sjawhar/claude-envoy (.claude/settings.json). A pin only moves up, to
-the registry's `latest`; a prerelease is never taken.
+npm's `latest` (pi-legion: the newest stable GitHub release that holds its tarball); a prerelease is
+never taken.
 
 `pass` is what .github/workflows/plugin-pins-follow.yml runs every 15 minutes, in a checkout of main:
   1. The open pull request from the branch plugin-pins/follow, if there is one and it changes only
@@ -15,10 +16,15 @@ the registry's `latest`; a prerelease is never taken.
      names the pull request and the head, and the owner's proxy reads its end on Envoy
      (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks the
      pull request and approves it.
-  2. When a pin of main is behind its newest release, the pass moves it, installs with bun (which
-     writes bun.lock), puts back knives' full sha in bun.lock (omp/AGENTS.md), commits on
-     plugin-pins/follow from main, force-pushes, opens the pull request if none is open, and starts
-     the checks that a push by GitHub Actions does not start.
+  2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
+     install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
+     (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease, unless that
+     branch already holds the same pin files. It opens the pull request if none is open, and starts
+     each check workflow that has no run at the branch head (a push by GitHub Actions starts none).
+Changes only the pin files means: one commit on a commit of main, which modifies only the four pin
+files (mode 100644), and in them only the pins of the four plugins; in bun.lock a package a moved
+plugin newly needs or no longer needs may come or go. The four check workflows must each have a
+successful workflow_dispatch run on the branch at the head.
 `check` (plugin-pins-ready.yml) judges a pull request and head as step 1 does, and exits 0 only when
 the owner's proxy may approve it.
 
@@ -28,6 +34,7 @@ Exit status: 0 done, 3 not ready (check), 1 error.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -140,40 +147,59 @@ def keep_knives_sha(old_lock: str, new_lock: str) -> str:
 
 
 def install(root: Path) -> None:
-    """bun install, which writes bun.lock; this script never moves knives, so its line from main stays."""
+    """bun install, which writes bun.lock; this script never moves knives, so its line from main stays.
+    No package's install script runs, and bun gets no GitHub token: the new releases are not yet
+    reviewed, and this job can push."""
+    env = {k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "GITHUB_TOKEN"}}
     old_lock = (root / BUN_LOCK).read_text()
-    subprocess.run(["bun", "install"], cwd=root / PACKAGE.parent, check=True)
+    subprocess.run(["bun", "install", "--ignore-scripts"], cwd=root / PACKAGE.parent, check=True, env=env)
     (root / BUN_LOCK).write_text(keep_knives_sha(old_lock, (root / BUN_LOCK).read_text()))
-    subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=root / PACKAGE.parent, check=True)
+    subprocess.run(["bun", "install", "--frozen-lockfile", "--ignore-scripts"], cwd=root / PACKAGE.parent, check=True, env=env)
 
 
-def http(method: str, url: str, body: dict[str, Any] | None = None, token: str | None = None) -> Any:
-    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+def http(method: str, url: str, body: dict[str, Any] | None = None, token: str | None = None, raw: bool = False) -> Any:
+    headers = {"Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, method=method, headers=headers,
                                      data=None if body is None else json.dumps(body).encode())
     with urllib.request.urlopen(request, timeout=30) as response:
-        raw = response.read()
-    return json.loads(raw) if raw else None
+        data = response.read()
+    if raw:
+        return data
+    return json.loads(data) if data else None
 
 
-def released(url: str) -> bool:
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
-            return response.status == 200
-    except urllib.error.HTTPError:
-        return False
+LEGION_TAG = re.compile(r"^pi-legion-v(\d+\.\d+\.\d+)$")
 
 
-def latest_releases() -> dict[str, str]:
-    """npm's `latest` of each plugin; pi-legion's only once its GitHub release holds the tarball."""
-    out = {}
-    for name in (*NPM_PLUGINS, LEGION, CLAUDE):
-        out[name] = http("GET", f"{NPM}/{name.replace('/', '%2f')}")["dist-tags"]["latest"]
-    if not released(LEGION_URL.format(v=out[LEGION])):
-        print(f"{LEGION} {out[LEGION]} is on npm, but its GitHub release has no tarball yet")
-        del out[LEGION]
+def legion_release(token: str | None) -> str | None:
+    """The highest pi-legion version with a published, stable cybermonklabs/legion release that holds
+    its tarball. An HTTP failure raises, so a lost answer moves no pin."""
+    best: tuple[int, int, int] | None = None
+    for page in (1, 2, 3):
+        releases = http("GET", f"{API}/repos/cybermonklabs/legion/releases?per_page=100&page={page}", token=token)
+        for release in releases:
+            match = LEGION_TAG.match(release.get("tag_name", ""))
+            if not match or release.get("draft") or release.get("prerelease"):
+                continue
+            version = match.group(1)
+            if f"sjawhar-pi-legion-{version}.tgz" not in {a.get("name") for a in release.get("assets", [])}:
+                continue
+            parsed = parse(version)
+            if parsed and (best is None or parsed > best):
+                best = parsed
+        if len(releases) < 100:
+            break
+    return ".".join(map(str, best)) if best else None
+
+
+def latest_releases(token: str | None = None) -> dict[str, str]:
+    """npm's `latest` of the npm plugins; pi-legion's newest stable GitHub release with its tarball."""
+    out = {name: http("GET", f"{NPM}/{name.replace('/', '%2f')}")["dist-tags"]["latest"] for name in (*NPM_PLUGINS, CLAUDE)}
+    if legion := legion_release(token):
+        out[LEGION] = legion
     return out
 
 
@@ -183,6 +209,21 @@ class GitHub:
 
     def call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         return http(method, f"{API}/repos/{self.repo}{path}", body, self.token)
+
+    def blob(self, path: str, ref: str) -> str:
+        return http("GET", f"{API}/repos/{self.repo}/contents/{path}?ref={ref}", token=self.token, raw=True).decode()
+
+    def mode(self, path: str, ref: str) -> str:
+        tree = self.call("GET", f"/git/trees/{ref}?recursive=1")
+        return next((e["mode"] for e in tree.get("tree", []) if e.get("path") == path), "")
+
+    def compare(self, head: str) -> dict[str, Any]:
+        return self.call("GET", f"/compare/main...{head}")
+
+    def dispatched(self, workflow: str, sha: str) -> list[dict[str, Any]]:
+        """The workflow_dispatch runs of workflow on BRANCH at sha."""
+        runs = self.call("GET", f"/actions/workflows/{workflow}/runs?head_sha={sha}&event=workflow_dispatch&per_page=20")["workflow_runs"]
+        return [r for r in runs if r.get("head_branch") == BRANCH and r.get("event") == "workflow_dispatch"]
 
     def pages(self, path: str, key: str | None = None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -203,9 +244,6 @@ class GitHub:
     def pull(self, number: int) -> dict[str, Any]:
         return self.call("GET", f"/pulls/{number}")
 
-    def files(self, number: int) -> list[str]:
-        return [f["filename"] for f in self.pages(f"/pulls/{number}/files")]
-
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.pages(f"/commits/{sha}/check-runs", "check_runs")
 
@@ -218,7 +256,7 @@ class GitHub:
     def signaled(self, number: int, sha: str) -> bool:
         """Whether a run of main already told the owner's proxy about this pull request at sha."""
         title = f"plugin pins ready: https://github.com/{self.repo}/pull/{number} at {sha}"
-        runs = self.call("GET", f"/actions/workflows/{READY_WORKFLOW}/runs?branch=main&event=workflow_dispatch&per_page=50")["workflow_runs"]
+        runs = self.pages(f"/actions/workflows/{READY_WORKFLOW}/runs?branch=main&event=workflow_dispatch", "workflow_runs")
         return any(r.get("display_title") == title and r.get("head_branch") == "main" and r.get("event") == "workflow_dispatch"
                    and r.get("conclusion") in (None, "success") for r in runs)
 
@@ -258,15 +296,84 @@ def approved(reviews: list[dict[str, Any]], head: str, owners: set[str]) -> bool
     return any(r.get("state") == "APPROVED" and r.get("commit_id") == head for r in latest.values())
 
 
+MOVED = (*NPM_PLUGINS, LEGION)
+
+
+def without_pins(path: str, text: str) -> Any:
+    """The file with the moving pins blanked, to compare a change against the pins alone."""
+    if path == str(BUN_LOCK):
+        return [line for line in text.splitlines() if not any(f'"{name}' in line for name in MOVED)]
+    value = json.loads(text)
+    if path == str(PACKAGE):
+        for name in MOVED:
+            value.get("dependencies", {}).pop(name, None)
+    elif path == str(LOCK):
+        for name in MOVED:
+            value.get("plugins", {}).get(name, {}).pop("version", None)
+    elif path == str(SETTINGS):
+        for market in value.get("extraKnownMarketplaces", {}).values():
+            for plugin in market.get("source", {}).get("plugins", []):
+                if plugin.get("source", {}).get("package") == CLAUDE:
+                    plugin["source"].pop("version", None)
+    return value
+
+
+def bun_packages(text: str) -> dict[str, str]:
+    """bun.lock's package lines by key; a key is a package name, or a path for a nested copy."""
+    out = {}
+    for line in text.splitlines():
+        match = re.match(r'^    "([^"]+)": \[', line)
+        if match:
+            out[match.group(1)] = line
+    return out
+
+
+def pins_only(path: str, old: str, new: str) -> str | None:
+    """Why the change of a pin file is more than the pins, or None. In bun.lock a package that a moved
+    plugin newly needs, or no longer needs, may come or go; any other package line must stay."""
+    if path == str(BUN_LOCK):
+        before, after = bun_packages(old), bun_packages(new)
+        owned = tuple(f"{name}/" for name in MOVED)  # a moved plugin's own nested copies
+        changed = [k for k in before.keys() & after.keys() if before[k] != after[k] and k not in MOVED and not k.startswith(owned)]
+        if changed:
+            return f"{path} changes the packages {sorted(changed)[:5]}, not only the moved plugins"
+        strip = lambda text: [l for l in without_pins(path, text) if not re.match(r'^    "([^"]+)": \[', l)]
+        if strip(old) != strip(new):
+            return f"{path} changes lines besides the moved plugins"
+        return None
+    try:
+        if without_pins(path, old) != without_pins(path, new):
+            return f"{path} changes more than the plugin pins"
+    except (ValueError, AttributeError) as error:
+        return f"{path} is not the JSON this script writes: {error}"
+    return None
+
+
 def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> tuple[str | None, bool]:
     """(why the pull request is not green at its head, or None; whether a code owner approved that head)."""
     head = pr["head"]["sha"]
+    url = pr["html_url"]
     if pr.get("state") != "open" or pr.get("draft") or pr["head"]["ref"] != BRANCH or pr["base"]["ref"] != "main" \
             or pr["head"]["repo"]["full_name"] != gh.repo:
-        return f"{pr['html_url']} is not an open pull request from {BRANCH} of this repository into main", False
-    changed = {f["filename"] for f in gh.call("GET", f"/compare/main...{head}").get("files", [])}
-    if not changed or changed - PIN_FILES:
-        return f"{pr['html_url']} changes {sorted(changed - PIN_FILES) or 'nothing'} besides the pin files", False
+        return f"{url} is not an open pull request from {BRANCH} of this repository into main", False
+    compare = gh.compare(head)
+    commits = compare.get("commits", [])
+    base = compare["merge_base_commit"]["sha"]
+    # One commit on a commit of main: a squash then applies exactly the change judged here, where main moves.
+    if compare.get("total_commits") != 1 or len(commits) != 1 or [p["sha"] for p in commits[0].get("parents", [])] != [base]:
+        return f"{url} is not one commit on a commit of main", False
+    files = compare.get("files", [])
+    names = {f.get("filename") for f in files}
+    if not files or names - PIN_FILES or any(f.get("status") != "modified" or f.get("previous_filename") for f in files):
+        return f"{url} changes {sorted(n for n in names if n not in PIN_FILES) or 'files in other ways'} besides the pin lines", False
+    for name in sorted(names):
+        if reason := pins_only(name, gh.blob(name, base), gh.blob(name, head)):
+            return f"{url}: {reason}", False
+        if (gh.mode(name, base), gh.mode(name, head)) != ("100644", "100644"):
+            return f"{url}: {name} is not mode 100644 at both commits", False
+    for workflow in CI_WORKFLOWS:
+        if not any(r.get("conclusion") == "success" for r in gh.dispatched(workflow, head)):
+            return f"{workflow} has no successful run on {BRANCH} at {head}", False
     runs = gh.check_runs(head)
     if not any(r.get("name") == REQUIRED_CHECK and r.get("conclusion") == "success"
                and (r.get("app") or {}).get("slug") == "github-actions" for r in runs):
@@ -295,23 +402,41 @@ def git(root: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def publish(root: Path, title: str) -> bool:
-    """Commits the pin files on BRANCH from main and force-pushes it. False when BRANCH already holds
-    the same pin files: then a newer main alone does not replace the head, whose approval would go."""
+BOT = "github-actions[bot]"
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+
+
+def publish(root: Path, title: str) -> tuple[str, bool]:
+    """Commits the pin files on BRANCH from main and pushes it, and returns (BRANCH's head, whether
+    it is new). When BRANCH already holds the same pin files it stays, with its approval: a newer main
+    alone does not replace it. A BRANCH head that this script did not make is never replaced."""
     pins = sorted(PIN_FILES)
     git(root, "add", "--", *pins)
-    if not git(root, "status", "--porcelain", "--", *pins):
-        return False
-    if subprocess.run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{BRANCH}"], cwd=root,
-                      capture_output=True).returncode == 0:
-        git(root, "fetch", "-q", "origin", BRANCH)
-        if subprocess.run(["git", "diff", "--cached", "--quiet", "FETCH_HEAD", "--", *pins], cwd=root).returncode == 0:
-            return False
-    git(root, "-c", "user.name=github-actions[bot]",
-        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-        "commit", "-q", "-m", title, "--", *pins)
-    git(root, "push", "-q", "--force", "origin", f"HEAD:refs/heads/{BRANCH}")
-    return True
+    tip = ""
+    remote = subprocess.run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{BRANCH}"], cwd=root,
+                            capture_output=True, text=True)
+    if remote.returncode == 0:
+        tip = remote.stdout.split()[0]
+        git(root, "fetch", "-q", "origin", tip)
+        if subprocess.run(["git", "diff", "--cached", "--quiet", tip, "--", *pins], cwd=root).returncode == 0:
+            return tip, False
+        if git(root, "log", "-1", "--format=%ae", tip) != BOT_EMAIL:
+            raise ValueError(f"{BRANCH} is at {tip}, a commit this script did not make: it stays")
+    git(root, "-c", f"user.name={BOT}", "-c", f"user.email={BOT_EMAIL}", "commit", "-q", "-m", title, "--", *pins)
+    token = base64.b64encode(f"x-access-token:{os.environ['GH_TOKEN']}".encode()).decode()
+    git(root, "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {token}", "push", "-q",
+        f"--force-with-lease=refs/heads/{BRANCH}:{tip}", "origin", f"HEAD:refs/heads/{BRANCH}")
+    return git(root, "rev-parse", "HEAD"), True
+
+
+def start_checks(gh: GitHub, head: str) -> list[str]:
+    """Starts each check workflow that has no run on BRANCH at head yet."""
+    started = []
+    for workflow in CI_WORKFLOWS:
+        if not gh.dispatched(workflow, head):
+            gh.dispatch(workflow, BRANCH)
+            started.append(workflow)
+    return started
 
 
 def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install, publish_fn=publish,
@@ -344,16 +469,13 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
     if dry_run:
         print(f"dry run: would push {BRANCH}: {title}")
         return 0
-    if not publish_fn(root, title):
-        print(f"{BRANCH} already holds {title}")
-        return 0
-    if pr:
+    head, pushed = publish_fn(root, title)
+    if pr and pushed:
         gh.edit_pull(pr["number"], title, body)
-    else:
+    elif not pr:
         pr = gh.create_pull(title, body)
-    for workflow in CI_WORKFLOWS:
-        gh.dispatch(workflow, BRANCH)
-    print(f"pushed {BRANCH} for {pr['html_url']}: {title}")
+    started = start_checks(gh, head)
+    print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {pr['html_url']}: {title}; started {started or 'no checks'}")
     return 0
 
 
@@ -368,7 +490,7 @@ def main(argv: list[str]) -> int:
     root = Path.cwd()
     try:
         if args.mode == "plan":
-            print(json.dumps(moves(current_pins(root), latest_releases()), indent=2))
+            print(json.dumps(moves(current_pins(root), latest_releases(os.environ.get("GH_TOKEN") or None)), indent=2))
             return 0
         gh = GitHub(args.repo, os.environ.get("GH_TOKEN", ""))
         if args.mode == "check":
@@ -382,7 +504,7 @@ def main(argv: list[str]) -> int:
                 return 3
             print(f"{pr['html_url']} at {args.head} changes only the plugin pins and every check passed")
             return 0
-        return run_pass(gh, root, latest_releases(), dry_run=args.dry_run)
+        return run_pass(gh, root, latest_releases(gh.token or None), dry_run=args.dry_run)
     except (urllib.error.URLError, subprocess.CalledProcessError, KeyError, ValueError) as error:
         print(f"plugin-pins-follow: {error}", file=sys.stderr)
         return 1

@@ -35,18 +35,54 @@ def copy_pin_files() -> Path:
     return root
 
 
+BASE = "c" * 40
+
+
+def main_blob(path: str) -> str:
+    return (ROOT / path).read_text()
+
+
+def moved_blob(path: str) -> str:
+    """The pin file with pi-envoy moved to 999.0.0, as the script writes it."""
+    root = copy_pin_files()
+    ppf.apply_moves(root, {"@sjawhar/pi-envoy": (ppf.current_pins(root)["@sjawhar/pi-envoy"], "999.0.0")})
+    text = (root / path).read_text()
+    if path == str(ppf.BUN_LOCK):
+        old = ppf.current_pins(copy_pin_files())["@sjawhar/pi-envoy"]
+        text = text.replace(f'"@sjawhar/pi-envoy": "{old}"', '"@sjawhar/pi-envoy": "999.0.0"').replace(
+            f'"@sjawhar/pi-envoy@{old}"', '"@sjawhar/pi-envoy@999.0.0"')
+    return text
+
+
 class FakeGitHub(ppf.GitHub):
-    def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False):
+    def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
+                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
+        self.blobs = blobs or {}
+        self.commits, self.parent, self.status_, self.mode_ = commits, parent, status, mode
+        self.runs = dispatched if dispatched is not None else {w: [{"conclusion": "success", "head_branch": ppf.BRANCH, "event": "workflow_dispatch"}] for w in ppf.CI_WORKFLOWS}
         self.writes: list[tuple] = []
 
     def open_pull(self):
         return self.pr
 
-    def call(self, method, path, body=None):
-        assert method == "GET" and path == f"/compare/main...{HEAD}", (method, path)
-        return {"files": [{"filename": f} for f in self.files_]}
+    def compare(self, head):
+        assert head == HEAD
+        return {"total_commits": self.commits, "merge_base_commit": {"sha": BASE},
+                "commits": [{"sha": HEAD, "parents": [{"sha": self.parent}]}] * self.commits,
+                "files": [{"filename": f, "status": self.status_} for f in self.files_]}
+
+    def blob(self, path, ref):
+        if ref == BASE:
+            return main_blob(path)
+        return self.blobs.get(path) or moved_blob(path)
+
+    def mode(self, path, ref):
+        return "100644" if ref == BASE else self.mode_
+
+    def dispatched(self, workflow, sha):
+        return self.runs.get(workflow, [])
 
     def check_runs(self, sha):
         return self.checks
@@ -116,12 +152,12 @@ class MovesTest(unittest.TestCase):
 
 
 class PassTest(unittest.TestCase):
-    def run_pass(self, gh, latest=None, dry_run=False):
+    def run_pass(self, gh, latest=None, dry_run=False, pushed=True):
         root = copy_pin_files()
         published = []
         latest = latest if latest is not None else ppf.current_pins(root)
         code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None,
-                            publish_fn=lambda r, title: published.append(title) or True, dry_run=dry_run)
+                            publish_fn=lambda r, title: (published.append(title), (HEAD, pushed))[1], dry_run=dry_run)
         return code, published
 
     def newer(self):
@@ -148,12 +184,20 @@ class PassTest(unittest.TestCase):
         for gh in (FakeGitHub(pr=open_pr(), files=[str(ppf.PACKAGE), "scripts/x"], reviews=[review("sjawhar", "APPROVED")]),
                    FakeGitHub(pr=open_pr(), checks=[dict(CHECKS[0], conclusion="failure")], reviews=[review("sjawhar", "APPROVED")]),
                    FakeGitHub(pr=open_pr(), checks=[dict(CHECKS[0], app={"slug": "other"})], reviews=[review("sjawhar", "APPROVED")]),
-                   FakeGitHub(pr=open_pr(), checks=CHECKS + [{"name": "shard 2 of 5", "status": "in_progress", "conclusion": None}])):
+                   FakeGitHub(pr=open_pr(), checks=CHECKS + [{"name": "shard 2 of 5", "status": "in_progress", "conclusion": None}]),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], commits=2),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], parent="d" * 40),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], status="renamed"),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], mode="100755"),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")],
+                              blobs={str(ppf.PACKAGE): moved_blob(str(ppf.PACKAGE)).replace('"dependencies"', '"scripts": {"postinstall": "x"},\n  "dependencies"')}),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")],
+                              dispatched={w: [] for w in ppf.CI_WORKFLOWS[1:]} | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "success"}]})):
             self.run_pass(gh)
             self.assertEqual([w for w in gh.writes if w[0] in ("merge", "dispatch")], [])
 
     def test_a_newer_release_opens_the_pull_request_and_starts_its_checks(self):
-        gh = FakeGitHub()
+        gh = FakeGitHub(dispatched={})
         code, published = self.run_pass(gh, self.newer())
         self.assertEqual(code, 0)
         self.assertEqual(len(published), 1)
@@ -161,6 +205,22 @@ class PassTest(unittest.TestCase):
         self.assertEqual(gh.writes[0][0], "create")
         self.assertEqual([w[1] for w in gh.writes[1:]], list(ppf.CI_WORKFLOWS))
         self.assertTrue(all(w[2] == ppf.BRANCH for w in gh.writes[1:]))
+
+    def test_a_pass_after_a_partial_publish_opens_the_pull_request_and_starts_the_missing_checks(self):
+        half = FakeGitHub(dispatched={ppf.CI_WORKFLOWS[0]: [{"conclusion": "success"}]})
+        self.run_pass(half, self.newer(), pushed=False)
+        self.assertEqual(half.writes[0][0], "create")
+        self.assertEqual([w[1] for w in half.writes[1:]], list(ppf.CI_WORKFLOWS[1:]))
+
+    def test_the_real_moved_pin_files_pass_the_pin_check_and_other_changes_do_not(self):
+        for path in sorted(ppf.PIN_FILES):
+            self.assertIsNone(ppf.pins_only(path, main_blob(path), moved_blob(path)), path)
+        lock = main_blob(str(ppf.BUN_LOCK))
+        other = next(k for k in ppf.bun_packages(lock) if k not in ppf.MOVED)
+        line = ppf.bun_packages(lock)[other]
+        self.assertIsNotNone(ppf.pins_only(str(ppf.BUN_LOCK), lock, lock.replace(line, line + " ")))
+        settings = main_blob(str(ppf.SETTINGS))
+        self.assertIsNotNone(ppf.pins_only(str(ppf.SETTINGS), settings, settings.replace('"hooks"', '"hookz"', 1)))
 
     def test_no_newer_release_closes_a_stale_pull_request_and_a_dry_run_writes_nothing(self):
         gh = FakeGitHub(pr=open_pr(), checks=[])

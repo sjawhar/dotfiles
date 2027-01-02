@@ -41,7 +41,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
       - name: The moved pins install from an empty cache
-        run: git diff --stat && (cd omp/plugins && bun install --frozen-lockfile)
+        run: |
+          git diff --stat
+          cd omp/plugins
+          rm -rf node_modules
+          BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile --ignore-scripts
 
   follow:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -56,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          persist-credentials: true # zizmor: ignore[artipacked] the job pushes plugin-pins/follow and uploads no artifact
+          persist-credentials: false # the script pushes with the token itself, after bun ran
           fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
