@@ -215,6 +215,21 @@ class PassTest(unittest.TestCase):
         self.assertEqual(half.writes[0][0], "create")
         self.assertEqual([w[1] for w in half.writes[1:]], list(ppf.CI_WORKFLOWS[1:]))
 
+    def test_a_successful_run_after_a_cancelled_one_replaces_its_checks(self):
+        retried = {w: [{"conclusion": "success", "run_number": 1, "check_suite_id": 21}] for w in ppf.CI_WORKFLOWS}
+        retried[ppf.CI_WORKFLOWS[0]] = [{"conclusion": "cancelled", "run_number": 1, "check_suite_id": 11},
+                                        {"conclusion": "success", "run_number": 2, "check_suite_id": 12}]
+        checks = [dict(CHECKS[0], check_suite={"id": 12}),
+                  {"name": "install", "status": "completed", "conclusion": "cancelled", "check_suite": {"id": 11}}]
+        gh = FakeGitHub(pr=open_pr(), dispatched=retried, checks=checks)
+        self.run_pass(gh)
+        self.assertIn(("dispatch", ppf.READY_WORKFLOW, "main", {"pull_request": "7", "head": HEAD}), gh.writes)
+        failed_again = dict(retried, **{ppf.CI_WORKFLOWS[0]: list(reversed(retried[ppf.CI_WORKFLOWS[0]]))})
+        failed_again[ppf.CI_WORKFLOWS[0]][1] = dict(failed_again[ppf.CI_WORKFLOWS[0]][1], run_number=3)
+        gh = FakeGitHub(pr=open_pr(), dispatched=failed_again, checks=checks)
+        self.run_pass(gh)
+        self.assertEqual([w for w in gh.writes if w[0] == "dispatch"], [])
+
     def test_a_cancelled_check_starts_again_and_a_failed_one_stays(self):
         gh = FakeGitHub(dispatched={w: [{"conclusion": "success"}] for w in ppf.CI_WORKFLOWS[2:]}
                         | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "cancelled"}], ppf.CI_WORKFLOWS[1]: [{"conclusion": "failure"}]})

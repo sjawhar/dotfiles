@@ -397,10 +397,13 @@ def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> tuple[str | None,
             return f"{url}: {reason}", False
         if (gh.mode(name, base), gh.mode(name, head)) != ("100644", "100644"):
             return f"{url}: {name} is not mode 100644 at both commits", False
+    superseded: set[int] = set()  # the check suites of earlier runs a later run of the same workflow replaced
     for workflow in CI_WORKFLOWS:
-        if not any(r.get("conclusion") == "success" for r in gh.dispatched(workflow, head)):
-            return f"{workflow} has no successful run on {BRANCH} at {head}", False
-    runs = gh.check_runs(head)
+        dispatched = sorted(gh.dispatched(workflow, head), key=lambda r: (r.get("run_number", 0), r.get("id", 0)))
+        if not dispatched or dispatched[-1].get("conclusion") != "success":
+            return f"the latest {workflow} run on {BRANCH} at {head} did not succeed", False
+        superseded |= {r["check_suite_id"] for r in dispatched[:-1] if r.get("check_suite_id")}
+    runs = [r for r in gh.check_runs(head) if (r.get("check_suite") or {}).get("id") not in superseded]
     if not any(r.get("name") == REQUIRED_CHECK and r.get("conclusion") == "success"
                and (r.get("app") or {}).get("slug") == "github-actions" for r in runs):
         return f"no `{REQUIRED_CHECK}` check run succeeded at {head}", False
