@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,13 +60,14 @@ def moved_blob(path: str) -> str:
 
 class FakeGitHub(ppf.GitHub):
     def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
-                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None):
+                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(), noticed=False):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
         self.blobs = blobs or {}
         self.commits, self.parent, self.status_, self.mode_ = commits, parent, status, mode
         self.runs = dispatched if dispatched is not None else {w: [{"conclusion": "success", "head_branch": ppf.BRANCH, "event": "workflow_dispatch"}] for w in ppf.CI_WORKFLOWS}
         self.writes: list[tuple] = []
+        self.merge_error, self.comments_, self.noticed_ = merge_error, list(comments), noticed
 
     def open_pull(self):
         return self.pr
@@ -104,9 +106,20 @@ class FakeGitHub(ppf.GitHub):
 
     def merge(self, number, sha, title):
         self.writes.append(("merge", number, sha))
+        if self.merge_error:
+            raise self.merge_error
+
+    def comment(self, number, text):
+        self.writes.append(("comment", number, text))
+
+    def comments(self, number):
+        return self.comments_
+
+    def noticed(self, url, head):
+        return self.noticed_
 
     def create_pull(self, title, body):
-        self.writes.append(("create", title))
+        self.writes.append(("create", title, body))
         return {"number": 7, "html_url": "https://github.com/sjawhar/dotfiles/pull/7"}
 
     def edit_pull(self, number, title, body):
@@ -160,7 +173,7 @@ class PassTest(unittest.TestCase):
         published = []
         latest = latest if latest is not None else ppf.current_pins(root)
         code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None,
-                            publish_fn=lambda r, title: (published.append(title), (HEAD, pushed))[1], dry_run=dry_run)
+                            publish_fn=lambda r, title, fresh=False: (published.append((title, fresh)), (HEAD, pushed))[1], dry_run=dry_run)
         return code, published
 
     def newer(self):
@@ -171,6 +184,35 @@ class PassTest(unittest.TestCase):
         gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")])
         self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
         self.assertEqual(gh.writes, [("merge", 7, HEAD)])
+
+    def test_a_refused_merge_closes_the_pull_request_opens_a_fresh_one_and_tells_the_proxy_once(self):
+        refused = urllib.error.HTTPError("merge", 405, "Pull Request is not mergeable", {}, None)
+        gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused)
+        code, published = self.run_pass(gh, self.newer())
+        self.assertEqual(code, 0)
+        self.assertEqual(published[0][1], True)  # a fresh head even when the pin files did not change
+        kinds = [w[0] for w in gh.writes]
+        self.assertEqual(kinds[:5], ["merge", "dispatch", "comment", "close", "create"])
+        self.assertEqual(gh.writes[1][1:3], (ppf.NOTICE_WORKFLOW, "main"))
+        self.assertIn(f"the merge of https://github.com/sjawhar/dotfiles/pull/7 at {HEAD} was refused: HTTP 405", gh.writes[1][3]["text"])
+        self.assertIn("HTTP 405", gh.writes[2][2])
+        self.assertIn("replaces", gh.writes[4][2])
+        self.assertEqual(len([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]), 1)
+        # A pass after a partial failure (notice sent, comment written, close failed) repeats only the close.
+        marker = f"<!-- plugin-pins-follow: merge refused at {HEAD} -->"
+        again = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused,
+                           comments=[{"body": f"x\n\n{marker}"}], noticed=True)
+        self.run_pass(again, self.newer())
+        self.assertEqual([w[0] for w in again.writes][:3], ["merge", "close", "create"])
+        self.assertNotIn(ppf.NOTICE_WORKFLOW, [w[1] for w in again.writes if w[0] == "dispatch"])
+
+    def test_a_lost_merge_answer_closes_nothing(self):
+        for error in (urllib.error.URLError("timed out"), urllib.error.HTTPError("merge", 502, "Bad Gateway", {}, None),
+                      urllib.error.HTTPError("merge", 409, "Head branch was modified", {}, None)):
+            gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=error)
+            with self.assertRaises(urllib.error.URLError):
+                self.run_pass(gh, self.newer())
+            self.assertEqual([w[0] for w in gh.writes], ["merge"])
 
     def test_a_green_head_without_a_code_owner_approval_tells_the_proxy_once(self):
         for reviews in ([], [review("someone", "APPROVED")], [review("sjawhar", "APPROVED", OLD_HEAD)],
@@ -204,7 +246,7 @@ class PassTest(unittest.TestCase):
         code, published = self.run_pass(gh, self.newer())
         self.assertEqual(code, 0)
         self.assertEqual(len(published), 1)
-        self.assertIn("pi-envoy 999.0.0", published[0])
+        self.assertIn("pi-envoy 999.0.0", published[0][0])
         self.assertEqual(gh.writes[0][0], "create")
         self.assertEqual([w[1] for w in gh.writes[1:]], list(ppf.CI_WORKFLOWS))
         self.assertTrue(all(w[2] == ppf.BRANCH for w in gh.writes[1:]))
