@@ -1783,7 +1783,6 @@ session_env() {
     e+=(-e "CLOUDSDK_CORE_DISABLE_FILE_LOGGING=${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-true}")
     e+=(-e "CODEGRAPH_TELEMETRY=${CODEGRAPH_TELEMETRY:-0}")
     e+=(-e OMP_CONTEXT=theorem)
-    e+=(-e SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN)
     local session_env_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
     if [[ -f "$session_env_file" && -O "$session_env_file" ]] \
         && [[ -z "$(find "$session_env_file" -perm /022 -print -quit 2> /dev/null)" ]]; then
@@ -1793,6 +1792,7 @@ session_env() {
             case "${kv%%=*}" in
                 AGENTBOX_CACHE|XDG_CACHE_HOME|GOCACHE|GOMODCACHE|GOTMPDIR|TMPDIR|AGENT_SESSION_SCRATCH|\
                 CARGO_HOME|npm_config_cache|BUN_INSTALL_CACHE_DIR|UV_CACHE_DIR|PIP_CACHE_DIR|TEST_TMPDIR) continue ;;
+                SLACK_POST_SECRET_NAME) continue ;; # no session names one: scripts/agent-session says why
             esac
             [[ -n "$kv" ]] && e+=(-e "$kv")
         done < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" bash -c '
@@ -2615,6 +2615,8 @@ cmd_new() {
         case "$1" in
             -e)
                 [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*(=.*)?$ ]] || die "-e takes NAME or NAME=VALUE, got '${2:-}'  ($usage)"
+                [[ "${2%%=*}" != SLACK_POST_SECRET_NAME ]] \
+                    || refuse "-e SLACK_POST_SECRET_NAME: no session names a Slack token for Envoy's slack_post (dispatch://INFRA-9191; scripts/agent-session says why)"
                 user_env+=(-e "$2")
                 shift 2
                 ;;

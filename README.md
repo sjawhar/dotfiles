@@ -9,6 +9,8 @@ Export private values such as `BUILD_SERVICE_ENDPOINT` in
 repository. Use the endpoint from the private build service's client config.
 Both `scripts/agent-session` and `scripts/agentbox` read this file for new
 sessions. Keep it owned by the launcher user and not writable by other users.
+Both ignore `SLACK_POST_SECRET_NAME` in it, as they ignore the caller's value:
+they name no Slack token for Envoy's `slack_post` (dispatch://INFRA-9191).
 
 ## omp session store
 
