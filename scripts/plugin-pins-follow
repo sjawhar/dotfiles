@@ -12,26 +12,32 @@ never taken.
 and soon after a review of the pull request, or the end of a check run on its branch that a person's
 or an app's token started (GitHub starts no workflow for an event that GitHub Actions' own token
 caused, a dispatch excepted):
-  1. The open pull request from the branch plugin-pins/follow, if there is one. judge() finds its
-     head green (every check passed), pending (a check has not ended) or failed (a check failed, a
-     code owner asked for changes at that head, or it changes more than the pin files). When a code
-     owner's latest review approves a green head, it is merged (squash, at that head) and the pass
-     ends. When a green head has no such approval, the pass starts plugin-pins-ready.yml once for that
-     head; the run's title names the pull request and the head, and the owner's proxy reads its end
-     on Envoy (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks
-     the pull request and approves it. A green or pending head stays, however new a release is, so an
-     approval applies to the head that merges; only a failed head gives way to step 2.
-     When GitHub refuses that merge (405, 422), the pass starts plugin-pins-notice.yml, whose run
+  1. The head of the branch plugin-pins/follow, if there is one, and its open pull request, if there
+     is one. judge() finds that head green (every check passed), pending (a check has not ended) or
+     failed (a check failed, a code owner asked for changes at that head, or it changes more than the
+     pin files). A green or pending head stays, however new a release is, with or without a pull
+     request, so an approval applies to the head that merges. (Opening a pull request moves no branch:
+     no read or push lease can see the owner's proxy open one just before a push, so the rule does not
+     depend on whether one is open.) Only a failed head, a head whose pins main already holds, or a
+     head whose merge GitHub refused gives way to step 2. When a code owner's latest review approves a
+     green head, it is merged (squash, at that head) and the pass ends. When a green head has no such
+     approval, the pass starts plugin-pins-ready.yml once for that head; the run's title names the pull
+     request and the head, and the owner's proxy reads its end on Envoy
+     (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks the pull
+     request and approves it. A kept head gets the check workflows it lacks and, without a pull
+     request, one opened from its commit's message (see the refusal in step 2).
+     When GitHub refuses the merge (405, 422), the pass starts plugin-pins-notice.yml, whose run
      title says what was refused, comments why, closes the pull request and makes a fresh one from main
      in step 2; a pass after a partial failure repeats only the steps not done.
   2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
      install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
-     (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease, unless that
-     branch already holds the same pin files. The commit's message is the pull request's title and
-     body. It opens the pull request if none is open, and starts each check workflow that has no run at
-     the branch head (a push by GitHub Actions starts none). When GitHub refuses to open it (403: the
-     repository does not let GitHub Actions open pull requests), the pass starts plugin-pins-notice.yml
-     once for that head, asking the owner's proxy to open the pull request from the branch.
+     (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease on the head step
+     1 judged (any other head stays), unless that branch already holds the same pin files. The
+     commit's message is the pull request's title and body. It opens the pull request if none is open,
+     and starts each check workflow that has no run at the branch head (a push by GitHub Actions starts
+     none). When GitHub refuses to open it (403: the repository does not let GitHub Actions open pull
+     requests), the pass starts plugin-pins-notice.yml for that head, asking the owner's proxy to open
+     the pull request from the branch: once, and again each hour while the head waits for it.
 Changes only the pin files means: one commit on a commit of main, which modifies only the four pin
 files (mode 100644), and in them only the pins of the four plugins; in bun.lock a package a moved
 plugin newly needs or no longer needs may come or go. The four check workflows must each have a
@@ -54,6 +60,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -79,7 +86,8 @@ READY_WORKFLOW = "plugin-pins-ready.yml"
 NOTICE_WORKFLOW = "plugin-pins-notice.yml"  # its run title tells the owner's proxy what went wrong
 REFUSED = {405, 422}  # GitHub refused the merge; 409 (the head moved) and any other answer leave the pull request
 CREATE_REFUSED = 403  # the repository does not let GitHub Actions open a pull request: the owner's proxy opens it
-EXISTS = 422  # a pull request from BRANCH is open already (the owner's proxy opened it during this pass)
+EXISTS = 422  # a pull request from BRANCH is open already (the owner's proxy opened it)
+ASK_AGAIN = timedelta(hours=1)  # a head that waits for its pull request stays, so the owner's proxy is asked again
 # This pass's own workflows; plugin-pins-wake.yml runs on a review, so its check lands on the pull request's head.
 HELPER_WORKFLOWS = ("plugin-pins-follow.yml", "plugin-pins-wake.yml", READY_WORKFLOW, NOTICE_WORKFLOW)
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -270,6 +278,18 @@ class GitHub:
             raise ValueError(f"{BRANCH} has open pull requests {[p['html_url'] for p in found]}, not one into main")
         return found[0] if found else None
 
+    def branch_head(self) -> str | None:
+        """BRANCH's head, or None when there is no such branch."""
+        try:
+            return self.call("GET", f"/git/ref/heads/{BRANCH}")["object"]["sha"]
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return None
+            raise
+
+    def commit_message(self, sha: str) -> str:
+        return self.call("GET", f"/git/commits/{sha}")["message"]
+
     def pull(self, number: int) -> dict[str, Any]:
         return self.call("GET", f"/pulls/{number}")
 
@@ -304,11 +324,13 @@ class GitHub:
     def comments(self, number: int) -> list[dict[str, Any]]:
         return self.pages(f"/issues/{number}/comments")
 
-    def noticed(self, text: str) -> bool:
-        """Whether a run of main already told the owner's proxy a notice that starts with text."""
+    def noticed(self, text: str, since: str = "") -> bool:
+        """Whether a run of main told the owner's proxy a notice that starts with text, at or after since
+        (a time as GitHub writes it, such as 2027-01-02T18:00:00Z; empty: ever)."""
         prefix = f"plugin pins notice: {text}"
         runs = self.pages(f"/actions/workflows/{NOTICE_WORKFLOW}/runs?branch=main&event=workflow_dispatch", "workflow_runs")
-        return any((r.get("display_title") or "").startswith(prefix) and r.get("head_branch") == "main" for r in runs)
+        return any((r.get("display_title") or "").startswith(prefix) and r.get("head_branch") == "main"
+                   and (r.get("created_at") or "") >= since for r in runs)
 
     def comment(self, number: int, text: str) -> None:
         self.call("POST", f"/issues/{number}/comments", {"body": text})
@@ -414,6 +436,11 @@ def pin_values(path: str, text: str) -> dict[str, str]:
     return pins
 
 
+def head_pins(gh: GitHub, head: str) -> dict[str, str]:
+    """The versions BRANCH pins at head."""
+    return pin_values(str(PACKAGE), gh.blob(str(PACKAGE), head)) | pin_values(str(SETTINGS), gh.blob(str(SETTINGS), head))
+
+
 class State(enum.Enum):
     GREEN = "green"  # every check of the head passed
     PENDING = "pending"  # no check failed, and one has not ended (or not started): the head stays
@@ -426,12 +453,13 @@ class Verdict(NamedTuple):
     approved: bool = False  # the head is green and a code owner's latest review approves it
 
 
-def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
-    """The state of the pull request at its head, and whether a code owner approved that head."""
-    head = pr["head"]["sha"]
-    url = pr["html_url"]
-    if pr.get("state") != "open" or pr.get("draft") or pr["head"]["ref"] != BRANCH or pr["base"]["ref"] != "main" \
-            or pr["head"]["repo"]["full_name"] != gh.repo:
+def judge(gh: GitHub, pr: dict[str, Any] | None, owners: set[str], head: str = "") -> Verdict:
+    """The state of BRANCH at head (the pull request's head when there is one), and whether a code
+    owner approved that head in the pull request."""
+    head = pr["head"]["sha"] if pr else head
+    url = pr["html_url"] if pr else f"{BRANCH} at {head}"
+    if pr and (pr.get("state") != "open" or pr.get("draft") or pr["head"]["ref"] != BRANCH or pr["base"]["ref"] != "main"
+               or pr["head"]["repo"]["full_name"] != gh.repo):
         return Verdict(State.FAILED, f"{url} is not an open pull request from {BRANCH} of this repository into main")
     compare = gh.compare(head)
     commits = compare.get("commits", [])
@@ -450,6 +478,9 @@ def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
             return Verdict(State.FAILED, f"{url}: {name} is not mode 100644 at both commits")
     failed: list[str] = []
     pending: list[str] = []
+    # The check runs first: a run of this pass's own workflows (plugin-pins-wake starts on a review at
+    # any time) that has a check run in this list then has its workflow run in the list read after it.
+    every = gh.check_runs(head)
     # Check suites that judge nothing of the head: this pass's own workflows', earlier runs that a later
     # run of the same workflow replaced, and runs that ended before they ran, which a pass starts again.
     ignored = set(gh.helper_suites(head))
@@ -464,7 +495,7 @@ def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
             failed.append(f"the latest {workflow} run on {BRANCH} at {head} ended {latest.get('conclusion')}")
         replaced = dispatched if unstarted(dispatched) else dispatched[:-1]
         ignored |= {r["check_suite_id"] for r in replaced if r.get("check_suite_id")}
-    runs = [r for r in gh.check_runs(head) if (r.get("check_suite") or {}).get("id") not in ignored]
+    runs = [r for r in every if (r.get("check_suite") or {}).get("id") not in ignored]
     for run in runs:
         if run.get("status") != "completed":
             pending.append(f"check run `{run.get('name')}` is {run.get('status')} at {head}")
@@ -473,7 +504,7 @@ def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
     status = gh.status(head)
     if status.get("total_count", 0) and status.get("state") != "success":
         (pending if status.get("state") == "pending" else failed).append(f"the commit statuses of {head} are {status.get('state')}")
-    review = owner_review(gh.reviews(pr["number"]), head, owners)
+    review = owner_review(gh.reviews(pr["number"]), head, owners) if pr else ""
     if review == "CHANGES_REQUESTED":
         failed.append(f"a code owner asked for changes at {head}")
     if failed:
@@ -506,9 +537,10 @@ BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
 
-def publish(root: Path, message: str, fresh: bool = False) -> tuple[str, bool]:
+def publish(root: Path, message: str, fresh: bool = False, over: str | None = None) -> tuple[str, bool]:
     """Commits the pin files on BRANCH from main and pushes it, and returns (BRANCH's head, whether
-    it is new). When BRANCH already holds the same pin files it stays, with its approval: a newer main
+    it is new). over is the head this pass judged replaceable, None when BRANCH had none: any other
+    head stays. When BRANCH already holds the same pin files it stays, with its approval: a newer main
     alone does not replace it, unless fresh (after a refused merge). A BRANCH head that this script
     did not make is never replaced."""
     pins = sorted(PIN_FILES)
@@ -518,6 +550,8 @@ def publish(root: Path, message: str, fresh: bool = False) -> tuple[str, bool]:
                             capture_output=True, text=True)
     if remote.returncode == 0:
         tip = remote.stdout.split()[0]
+        if tip != over:
+            raise ValueError(f"{BRANCH} is at {tip}, not at {over or 'no commit'} as this pass judged it: it stays")
         git(root, "fetch", "-q", "origin", tip)
         if not fresh and subprocess.run(["git", "diff", "--cached", "--quiet", tip, "--", *pins], cwd=root).returncode == 0:
             return tip, False
@@ -555,30 +589,57 @@ def start_checks(gh: GitHub, head: str) -> list[str]:
 
 
 def ask_to_open(gh: GitHub, head: str, error: urllib.error.HTTPError) -> None:
-    """Asks the owner's proxy, once for head, to open the pull request that GitHub refused to open."""
+    """Asks the owner's proxy to open the pull request that GitHub refused to open: once for head, and
+    again each ASK_AGAIN while the head waits for it, since no newer release replaces that head."""
     refused = f"GitHub refused to open a pull request from {BRANCH} at {head}:"
     why = f"{refused} HTTP {error.code} {error.reason}"
-    if gh.noticed(refused):
-        print(f"{why}; {NOTICE_WORKFLOW} already asked the owner's proxy to open it")
+    if gh.noticed(refused, (datetime.now(timezone.utc) - ASK_AGAIN).strftime("%Y-%m-%dT%H:%M:%SZ")):
+        print(f"{why}; {NOTICE_WORKFLOW} asked the owner's proxy to open it less than {ASK_AGAIN} ago")
         return
     ask = f"Open one from {BRANCH} into main; its title and body are the head commit's message (gh pr create --head {BRANCH} --fill)"
     gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{why}. {ask}"})
     print(f"{why}; started {NOTICE_WORKFLOW} to ask the owner's proxy to open it")
 
 
+def open_pull_request(gh: GitHub, head: str, title: str, body: str, retitle: bool) -> dict[str, Any] | None:
+    """Opens the pull request from BRANCH at head and returns it. When GitHub refuses (403), asks the
+    owner's proxy to open it and returns None. When one is open already (422: the proxy opened it),
+    returns that one, with this title and body if retitle (this pass pushed the head)."""
+    try:
+        return gh.create_pull(title, body)
+    except urllib.error.HTTPError as error:
+        if error.code == CREATE_REFUSED:
+            ask_to_open(gh, head, error)
+            return None
+        if error.code != EXISTS or not (pr := gh.open_pull()):
+            raise
+        print(f"{pr['html_url']} is open already")
+        if retitle:
+            gh.edit_pull(pr["number"], title, body)
+        return pr
+
+
 def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install, publish_fn=publish,
              dry_run: bool = False) -> int:
     owners = code_owners((root / ".github/CODEOWNERS").read_text())
     replaced = ""
-    keep = ""  # why this pass keeps the open pull request's head, so that an approval applies to it
+    keep = ""  # why this pass keeps BRANCH's head, so that an approval applies to it
     pr = gh.open_pull()
-    if pr and not dry_run:
-        verdict = judge(gh, pr, owners)
-        head = pr["head"]["sha"]
-        if verdict.state is not State.GREEN:
+    # BRANCH's head is judged with or without a pull request: opening one moves no branch, so no read
+    # or push lease can see the owner's proxy open it just before a push. A head whose checks run or
+    # passed therefore stays, pull request or not; only a head judged replaceable is pushed over.
+    head = pr["head"]["sha"] if pr else gh.branch_head()
+    if head and not dry_run:
+        verdict = judge(gh, pr, owners, head)
+        # A head whose pins main already holds (or passes) would merge nothing: it gives way as a failed one.
+        stale = verdict.state is not State.FAILED and not moves(current_pins(root), head_pins(gh, head))
+        if verdict.state is State.FAILED or stale:
+            print(f"main already pins each plugin at or above {BRANCH} at {head}" if stale else verdict.reason)
+        elif verdict.state is State.PENDING:
             print(verdict.reason)
-            if verdict.state is State.PENDING:
-                keep = "a check of the head has not ended"
+            keep = "a check of the head has not ended"
+        elif not pr:
+            keep = "every check of the head passed, and it waits for its pull request"
         elif verdict.approved:
             try:
                 gh.merge(pr["number"], head, pr["title"])
@@ -613,10 +674,13 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
         else:
             print("every pin is at its newest release")
         return 0
-    if pr and keep:
-        head = pr["head"]["sha"]
+    if head and keep:
         started = start_checks(gh, head)
-        print(f"kept {BRANCH} at {head} for {pr['html_url']}: {keep}; started {started or 'no checks'}")
+        if not pr:
+            title, _, body = gh.commit_message(head).partition("\n\n")
+            pr = open_pull_request(gh, head, title, body, retitle=False)
+        where = pr["html_url"] if pr else "no pull request yet"
+        print(f"kept {BRANCH} at {head} for {where}: {keep}; started {started or 'no checks'}")
         return 0
     apply_moves(root, move)
     install_fn(root)
@@ -624,26 +688,13 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
     if dry_run:
         print(f"dry run: would push {BRANCH}: {title}")
         return 0
-    if not pr and not replaced and (opened := gh.open_pull()):
-        # The owner's proxy opened the pull request while this pass installed: the push lease sees the
-        # same branch head, so only this read keeps the pass from replacing the head the proxy opened.
-        head = opened["head"]["sha"]
-        started = start_checks(gh, head)
-        print(f"kept {BRANCH} at {head} for {opened['html_url']}, opened during this pass; started {started or 'no checks'}")
-        return 0
-    head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced))
+    # Replaces only the head judged above (failed, stale, or its merge refused), or none when BRANCH had none.
+    head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced), head)
     if pr and pushed:
         gh.edit_pull(pr["number"], title, body)
     elif not pr:
-        try:
-            pr = gh.create_pull(title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body)
-        except urllib.error.HTTPError as error:
-            if error.code == CREATE_REFUSED:
-                ask_to_open(gh, head, error)
-            elif error.code == EXISTS and (pr := gh.open_pull()):
-                print(f"{pr['html_url']} was opened during this pass")
-            else:
-                raise
+        pr = open_pull_request(gh, head, title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body,
+                               retitle=pushed)
     started = start_checks(gh, head)
     where = pr["html_url"] if pr else "no pull request yet"
     print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {where}: {title}; started {started or 'no checks'}")

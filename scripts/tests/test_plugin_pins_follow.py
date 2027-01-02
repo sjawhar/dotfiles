@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,8 +33,11 @@ CHECKS = [
 ]
 
 
+SCRATCH = tempfile.TemporaryDirectory()  # each test's copies go in it; it is removed when the tests end
+
+
 def copy_pin_files() -> Path:
-    root = Path(tempfile.mkdtemp())
+    root = Path(tempfile.mkdtemp(dir=SCRATCH.name))
     for rel in (ppf.PACKAGE, ppf.LOCK, ppf.BUN_LOCK, ppf.SETTINGS, Path(".github/CODEOWNERS")):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / rel, root / rel)
@@ -62,7 +66,7 @@ def moved_blob(path: str) -> str:
 class FakeGitHub(ppf.GitHub):
     def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
                  commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(),
-                 notices=(), create_error=None, pulls=None, helpers=()):
+                 notices=(), create_error=None, pulls=None, helpers=(), branch=None):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
         self.blobs = blobs or {}
@@ -70,14 +74,24 @@ class FakeGitHub(ppf.GitHub):
         self.runs = dispatched if dispatched is not None else {w: [{"conclusion": "success", "head_branch": ppf.BRANCH, "event": "workflow_dispatch"}] for w in ppf.CI_WORKFLOWS}
         self.writes: list[tuple] = []
         self.merge_error, self.comments_, self.create_error = merge_error, list(comments), create_error
-        self.notices = list(notices)  # the texts of the plugin-pins-notice runs of main, oldest first
+        self.notices = list(notices)  # (text, created_at) of the plugin-pins-notice runs of main, oldest first
         self.pulls = list(pulls) if pulls is not None else [pr]  # open_pull's answers in order; the last one repeats
         self.helpers = set(helpers)  # the check suites of this repository's plugin-pins-* runs at the head
+        self.branch = branch  # the head of plugin-pins/follow when no pull request is open; None: no branch
+        self.reads: list[str] = []  # the order of the reads judge makes of the head's checks
 
     def open_pull(self):
         return self.pulls.pop(0) if len(self.pulls) > 1 else self.pulls[0]
 
+    def branch_head(self):
+        return self.branch
+
+    def commit_message(self, sha):
+        assert sha == HEAD
+        return "plugins: pi-envoy 999.0.0 (plugin-pins-follow)\n\nThe newest releases."
+
     def helper_suites(self, head):
+        self.reads.append("helper_suites")
         return self.helpers
 
     def compare(self, head):
@@ -95,9 +109,11 @@ class FakeGitHub(ppf.GitHub):
         return "100644" if ref == BASE else self.mode_
 
     def dispatched(self, workflow, sha):
+        self.reads.append("dispatched")
         return self.runs.get(workflow, [])
 
     def check_runs(self, sha):
+        self.reads.append("check_runs")
         return self.checks
 
     def status(self, sha):
@@ -112,7 +128,7 @@ class FakeGitHub(ppf.GitHub):
     def dispatch(self, workflow, ref, inputs=None):
         self.writes.append(("dispatch", workflow, ref, inputs))
         if workflow == ppf.NOTICE_WORKFLOW and ref == "main":
-            self.notices.append((inputs or {})["text"])
+            self.notices.append(((inputs or {})["text"], datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
 
     def merge(self, number, sha, title):
         self.writes.append(("merge", number, sha))
@@ -128,13 +144,15 @@ class FakeGitHub(ppf.GitHub):
     def pages(self, path, key=None):
         """The runs of plugin-pins-notice.yml, with the run title its run-name makes of the text."""
         assert path.startswith(f"/actions/workflows/{ppf.NOTICE_WORKFLOW}/runs?") and key == "workflow_runs", path
-        return [{"display_title": f"plugin pins notice: {text}", "head_branch": "main", "event": "workflow_dispatch"}
-                for text in reversed(self.notices)]
+        return [{"display_title": f"plugin pins notice: {text}", "head_branch": "main", "event": "workflow_dispatch",
+                 "created_at": created} for text, created in reversed(self.notices)]
 
     def create_pull(self, title, body):
         self.writes.append(("create", title, body))
         if self.create_error:
             raise self.create_error
+        if self.pulls[0]:  # GitHub opens one pull request per branch
+            raise urllib.error.HTTPError("create", 422, "A pull request already exists", {}, None)
         return {"number": 7, "html_url": "https://github.com/sjawhar/dotfiles/pull/7"}
 
     def edit_pull(self, number, title, body):
@@ -142,6 +160,7 @@ class FakeGitHub(ppf.GitHub):
 
     def close_pull(self, number):
         self.writes.append(("close", number))
+        self.pulls = [None]
 
 
 def open_pr(head=HEAD):
@@ -183,12 +202,20 @@ class MovesTest(unittest.TestCase):
 
 
 class PassTest(unittest.TestCase):
-    def run_pass(self, gh, latest=None, dry_run=False, pushed=True, head=HEAD):
+    def run_pass(self, gh, latest=None, dry_run=False, pushed=True, head=HEAD, before_push=None):
         root = copy_pin_files()
         published = []
+        self.over: list = []  # the head each publish may replace, as the pass judged it
         latest = latest if latest is not None else ppf.current_pins(root)
-        code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None,
-                            publish_fn=lambda r, message, fresh=False: (published.append((message, fresh)), (head, pushed))[1], dry_run=dry_run)
+
+        def publish(r, message, fresh=False, over=None):
+            if before_push:
+                before_push()  # what happens between the pass's last read and its push
+            published.append((message, fresh))
+            self.over.append(over)
+            return head, pushed
+
+        code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None, publish_fn=publish, dry_run=dry_run)
         return code, published
 
     def newer(self):
@@ -303,18 +330,54 @@ class PassTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError):  # any other refusal still fails the run
             self.run_pass(FakeGitHub(create_error=urllib.error.HTTPError("create", 422, "Unprocessable Entity", {}, None)), self.newer())
 
-    def test_a_pull_request_opened_while_the_pass_prepares_keeps_its_head(self):
-        """The owner's proxy opens the pull request after the pass found none: the pass must not push over it."""
-        gh = FakeGitHub(pulls=[None, open_pr()], dispatched={})
+    def test_a_head_whose_checks_run_or_passed_is_never_pushed_over_pull_request_or_not(self):
+        """Opening a pull request moves no branch, so no push lease and no read sees the owner's proxy open
+        one between the pass's last read and its push: a pass pushes over no head whose checks run or passed."""
+        running = {"name": "shard 2 of 5", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}
+        for checks in (CHECKS + [running], CHECKS):
+            for opens in ("after the first read", "just before the push"):
+                gh = FakeGitHub(pulls=[None, open_pr()] if opens == "after the first read" else [None], branch=HEAD, checks=checks)
+                code, published = self.run_pass(gh, self.newer(), before_push=lambda gh=gh: setattr(gh, "pulls", [open_pr()]))
+                self.assertEqual((code, published), (0, []), opens)  # no push: the head stays
+                self.assertEqual([w[0] for w in gh.writes if w[0] in ("edit", "close", "merge")], [], opens)
+
+    def test_a_head_that_waits_for_its_pull_request_stays_and_the_proxy_is_asked_at_most_hourly(self):
+        forbidden = urllib.error.HTTPError("create", 403, "Forbidden", {}, None)
+        gh = FakeGitHub(branch=HEAD, dispatched={}, create_error=forbidden)
         self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
-        self.assertEqual([w[0] for w in gh.writes if w[0] in ("create", "edit")], [])
-        self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch"], list(ppf.CI_WORKFLOWS))
+        notices = [w[3]["text"] for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]
+        self.assertEqual(len(notices), 1)
+        self.assertIn(f"from {ppf.BRANCH} at {HEAD}", notices[0])
+        self.assertIn(("create", "plugins: pi-envoy 999.0.0 (plugin-pins-follow)", "The newest releases."), gh.writes)
+        self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch" and w[1] != ppf.NOTICE_WORKFLOW], list(ppf.CI_WORKFLOWS))
+        self.run_pass(gh, self.newer())
+        self.assertEqual(len([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]), 1)
+        for age, asked in ((timedelta(minutes=10), 0), (timedelta(hours=2), 1)):
+            when = (datetime.now(timezone.utc) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+            again = FakeGitHub(branch=HEAD, create_error=forbidden, notices=[(notices[0], when)])
+            self.run_pass(again, self.newer())
+            self.assertEqual(len([w for w in again.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]), asked, age)
+
+    def test_a_head_is_replaced_when_its_check_failed_or_main_holds_its_pins(self):
+        same = {path: main_blob(path) for path in ppf.PIN_FILES}
+        for gh in (FakeGitHub(branch=HEAD, checks=[CHECKS[0], dict(CHECKS[1], conclusion="failure")]),
+                   FakeGitHub(branch=HEAD, blobs=same)):
+            code, published = self.run_pass(gh, self.newer())
+            self.assertEqual((code, len(published), self.over), (0, 1, [HEAD]))  # it may replace only the head it judged
+            self.assertEqual([w[0] for w in gh.writes if w[0] == "create"], ["create"])
+        held = FakeGitHub(pr=open_pr(), blobs=same)
+        code, published = self.run_pass(held, self.newer())
+        self.assertEqual((code, len(published)), (0, 1))
+        self.assertIn(("edit", 7), [w[:2] for w in held.writes])
+        self.assertEqual([w for w in held.writes if w[0] == "dispatch" and w[1] == ppf.READY_WORKFLOW], [])
 
     def test_a_create_that_finds_the_pull_request_open_starts_its_checks(self):
+        """With no branch the pass pushes a first head, and the owner's proxy may open its pull request before the pass does."""
         exists = urllib.error.HTTPError("create", 422, "Unprocessable Entity", {}, None)
-        gh = FakeGitHub(pulls=[None, None, open_pr()], dispatched={}, create_error=exists)
+        gh = FakeGitHub(pulls=[None, open_pr()], dispatched={}, create_error=exists)
         code, published = self.run_pass(gh, self.newer())
-        self.assertEqual((code, len(published)), (0, 1))
+        self.assertEqual((code, len(published), self.over), (0, 1, [None]))
+        self.assertIn(("edit", 7), [w[:2] for w in gh.writes])  # the pushed head's title and body
         self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch"], list(ppf.CI_WORKFLOWS))
 
     def test_the_checks_of_the_pass_own_workflows_do_not_judge_the_head(self):
@@ -331,6 +394,21 @@ class PassTest(unittest.TestCase):
         gh.call = lambda method, path, body=None: (asked.append(path), {"workflow_runs": runs})[1]
         self.assertEqual(gh.helper_suites(HEAD), {99})
         self.assertTrue(asked[0].startswith(f"/actions/runs?head_sha={HEAD}&"), asked)
+
+    def test_judge_reads_the_check_runs_before_it_sorts_out_their_suites(self):
+        """A wake run that starts while judge reads the head has its check run in the list only if it
+        started before that read; its suite then shows in the workflow runs read after it."""
+        wake = {"name": "wake", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "check_suite": {"id": 99}}
+
+        class WakeStarts(FakeGitHub):
+            def check_runs(self, sha):
+                self.helpers.add(99)  # its workflow run exists from now on
+                return super().check_runs(sha) + [wake]
+
+        gh = WakeStarts(reviews=[review("sjawhar", "APPROVED")])
+        verdict = ppf.judge(gh, open_pr(), {"sjawhar"})
+        self.assertEqual((verdict.state, verdict.approved), (ppf.State.GREEN, True))
+        self.assertEqual(gh.reads[0], "check_runs", gh.reads)
 
     def test_a_cancelled_check_that_starts_again_keeps_the_head(self):
         """GitHub answers both: the cancelled run, and its cancelled check runs in the same check suite."""
@@ -458,7 +536,7 @@ class WorkflowTest(unittest.TestCase):
 
 class PublishTest(unittest.TestCase):
     def repo(self, reject: bool) -> Path:
-        base = Path(tempfile.mkdtemp())
+        base = Path(tempfile.mkdtemp(dir=SCRATCH.name))
         origin, work = base / "origin.git", base / "work"
         subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
         if reject:
@@ -479,7 +557,7 @@ class PublishTest(unittest.TestCase):
         old = os.environ.get("GH_TOKEN"), os.environ["PATH"]
         os.environ["GH_TOKEN"] = token
         # A git on PATH that records its arguments, which any process on the machine can read.
-        wrapper, log = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()) / "argv"
+        wrapper, log = Path(tempfile.mkdtemp(dir=SCRATCH.name)), Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "argv"
         (wrapper / "git").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexec "{shutil.which("git")}" "$@"\n')
         (wrapper / "git").chmod(0o755)
         os.environ["PATH"] = f"{wrapper}{os.pathsep}{old[1]}"
@@ -489,7 +567,12 @@ class PublishTest(unittest.TestCase):
             self.assertTrue(pushed)
             self.assertEqual(subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{ppf.BRANCH}"], cwd=work,
                                             capture_output=True, text=True).stdout.split()[0], head)
-            self.assertEqual(ppf.publish(work, "plugins: x (plugin-pins-follow)"), (head, False))
+            self.assertEqual(ppf.publish(work, "plugins: x (plugin-pins-follow)", over=head), (head, False))
+            with self.assertRaises(ValueError) as moved:  # a head this pass did not judge replaceable stays
+                ppf.publish(work, "plugins: y (plugin-pins-follow)", fresh=True, over=OLD_HEAD)
+            self.assertIn("stays", str(moved.exception))
+            self.assertEqual(subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{ppf.BRANCH}"], cwd=work,
+                                            capture_output=True, text=True).stdout.split()[0], head)
             with self.assertRaises(ValueError) as failure:
                 ppf.publish(self.repo(reject=True), "plugins: x (plugin-pins-follow)")
             self.assertNotIn(token, str(failure.exception))
