@@ -155,7 +155,9 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    `scripts/omp-link-rules`, which links `omp/rules/*.md` into `~/.omp/agent/rules/`, only for
    `~/.dotfiles` (rule A, above), as `dotfiles-sync`'s tools step does: a link made from another
    checkout would point every session's rules at it. Another `--repo` logs
-   `rules: <repo> is not ~/.dotfiles; omp rules not linked` and goes on. Then
+   `rules: <repo> is not ~/.dotfiles; omp rules not linked` and goes on. `~/.dotfiles` then runs
+   `installers/mise.sh --config-only`, which writes the `~/.miserc.toml` ceiling and nothing else,
+   so a machine installed before that installer wrote it gets it from an update. Then
    `mise install`, `bun install --frozen-lockfile` in `omp/plugins`, then, only for `~/.dotfiles`,
    the marketplace step below.
    `installers/omp.sh` links `~/.omp/plugins` to `~/.dotfiles/omp/plugins`, so an omp command from

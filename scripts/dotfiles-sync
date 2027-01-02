@@ -147,7 +147,7 @@ devbox_units_armed() {
 }
 
 tools_step() (
-  local dir limit lock mise bun rules_status=0 render_status=0 timers_status=0 claude_status=0 python_status=0
+  local dir limit lock mise bun rules_status=0 render_status=0 timers_status=0 claude_status=0 python_status=0 miserc_status=0
   # shellcheck disable=SC1007
   if ! dir="$(CDPATH= cd -- "$1" 2>/dev/null && pwd)"; then
     echo "dotfiles-sync: tools step: no checkout at $1" >&2
@@ -171,6 +171,7 @@ tools_step() (
     printf 'tools: %s is not ~/.dotfiles; omp rules not linked\n' "$dir"
     printf 'tools: %s is not ~/.dotfiles; knives registry copy not written\n' "$dir"
     printf 'tools: %s is not ~/.dotfiles; timers not armed\n' "$dir"
+    printf 'tools: %s is not ~/.dotfiles; ~/.miserc.toml not written\n' "$dir"
     printf 'tools: %s is not ~/.dotfiles; Claude Code plugins not updated\n' "$dir"
   else
     if [[ ! -x "$dir/scripts/omp-link-rules" ]]; then
@@ -190,6 +191,12 @@ tools_step() (
       printf 'tools: no systemd user unit here links into %s/devbox; timers not armed\n' "$dir"
     else
       tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?
+    fi
+    if [[ ! -f "$dir/installers/mise.sh" || "$(<"$dir/installers/mise.sh")" != *--config-only* ]]; then
+      printf 'tools: %s has no installers/mise.sh --config-only; ~/.miserc.toml not written\n' "$dir"
+    else
+      tools_run "installers/mise.sh --config-only" "$dir" "$limit" \
+        env DOTFILES_DIR="$dir" bash "$dir/installers/mise.sh" --config-only || miserc_status=$?
     fi
     if [[ ! -x "$dir/scripts/dotfiles-follow" ]] ||
       [[ "$("$dir/scripts/dotfiles-follow" --help 2>/dev/null)" != *--catalog-needs-tools* ]]; then
@@ -231,6 +238,7 @@ tools_step() (
   ((rules_status)) && return "$rules_status"
   ((timers_status)) && return "$timers_status"
   ((claude_status)) && return "$claude_status"
+  ((miserc_status)) && return "$miserc_status"
   return "$render_status"
 )
 
@@ -402,7 +410,7 @@ tools_timeout="$(tools_limit)"
 remote_move_timeout=180
 remote_sync_lock_wait=300
 remote_tools_grace="$tools_grace"
-remote_tools_commands=7
+remote_tools_commands=8
 remote_limit=$((remote_move_timeout + remote_sync_lock_wait + remote_tools_commands * (tools_timeout + remote_tools_grace)))
 
 status=0

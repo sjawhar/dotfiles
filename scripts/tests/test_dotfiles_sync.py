@@ -1051,5 +1051,39 @@ class PublishDivergent(DotfilesCheckout):
         self.assertEqual((self.checkout / "wip.txt").read_text(), "another session's edit\n")
 
 
+class ToolsWritesTheMiseCeiling(unittest.TestCase):
+    def test_an_update_writes_the_ceiling_and_nothing_else_of_the_installer(self) -> None:
+        """A machine installed before installers/mise.sh wrote ~/.miserc.toml gets it from the tools step,
+        which runs no mise command and no download of the installer's: only its own `mise install`."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home, bin_dir, calls = root / "home", root / "bin", root / "calls.log"
+        checkout = home / ".dotfiles"
+        (checkout / "installers").mkdir(parents=True)
+        for name in ("mise.sh", "lib.sh"):
+            shutil.copy2(SYNC.parents[1] / "installers" / name, checkout / "installers" / name)
+        (checkout / "mise.toml").write_text("[tools]\n")
+        bin_dir.mkdir()
+        for name in ("mise", "curl"):
+            (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{calls}"\n')
+            (bin_dir / name).chmod(0o755)
+        env = {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin", "MISE_DATA_DIR": str(root / "mise-data")}
+        result = subprocess.run(["bash", str(SYNC), "--tools", str(checkout)], env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        marker = "# Written by installers/mise.sh in the dotfiles. Delete this line to keep your own edits."
+        self.assertEqual((home / ".miserc.toml").read_text(), f"{marker}\nceiling_paths = ['{home.resolve()}']\n")
+        self.assertEqual(calls.read_text().splitlines(), ["mise install"])
+
+    def test_an_older_installer_without_config_only_is_not_run(self) -> None:
+        """An older checkout's installers/mise.sh knows no --config-only and would run a whole install."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home, ran = root / "home", root / "ran"
+        (home / ".dotfiles" / "installers").mkdir(parents=True)
+        (home / ".dotfiles" / "installers" / "mise.sh").write_text(f'echo "$@" >> "{ran}"\n')
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "MISE_DATA_DIR": str(root / "mise-data")}
+        result = subprocess.run(["bash", str(SYNC), "--tools", str(home / ".dotfiles")], env=env, capture_output=True, text=True, timeout=300)
+        self.assertFalse(ran.exists(), result.stdout + result.stderr)
+        self.assertIn("~/.miserc.toml not written", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

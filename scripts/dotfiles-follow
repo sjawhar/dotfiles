@@ -41,7 +41,8 @@ What one run does:
      renders (rule A, below), since every knives on the machine reads the copy: another --repo logs
      that the copy is not written.
   7. After a fast-forward, until tools pass at HEAD, and when the published team catalog changes:
-     `scripts/omp-link-rules`, which links omp/rules/*.md into ~/.omp/agent/rules/, only for
+     `scripts/omp-link-rules`, which links omp/rules/*.md into ~/.omp/agent/rules/, and
+     `installers/mise.sh --config-only`, which writes the ~/.miserc.toml ceiling, only for
      ~/.dotfiles (rule A, below; another --repo logs that the omp rules are not linked, and goes
      on), then `mise install`, `bun install --frozen-lockfile` in omp/plugins, then, only for
      ~/.dotfiles, the marketplace step (install_marketplace_plugins). It restores the lock's
@@ -1576,6 +1577,16 @@ def bashrc_mise_cache_dir(repo: Path, timeout: float) -> str:
     return ""
 
 
+def ceiling_writer(repo: Path) -> Path | None:
+    """installers/mise.sh when it has --config-only, which writes ~/.miserc.toml and nothing else: an older
+    checkout's installer would run a whole install."""
+    installer = repo / "installers/mise.sh"
+    try:
+        return installer if "--config-only" in installer.read_text(errors="replace") else None
+    except OSError:
+        return None
+
+
 def install_tools(repo: Path, options: argparse.Namespace, target: CatalogTarget | None = None) -> str:
     """Return why the rule links, mise, Bun, marketplace plugins or the check's pin lines did not
     pass. The rule links and the marketplace plugins are made only from ~/.dotfiles (the one rule,
@@ -1588,6 +1599,11 @@ def install_tools(repo: Path, options: argparse.Namespace, target: CatalogTarget
         if code != 0:
             return f"`scripts/omp-link-rules` in {display_path(repo)} exited {code}:\n{tail(out)}"
         log("rules: omp/rules/*.md linked into ~/.omp/agent/rules/")
+        installer = ceiling_writer(repo)
+        if installer:
+            code, out = run_step(["bash", str(installer), "--config-only"], repo, options.check_timeout)
+            if code != 0:
+                return f"`installers/mise.sh --config-only` in {display_path(repo)} exited {code}:\n{tail(out)}"
     data = Path(os.environ.get("MISE_DATA_DIR") or Path.home() / ".mise").absolute()
     environment = {"MISE_DATA_DIR": str(data)}
     cache = bashrc_mise_cache_dir(repo, options.check_timeout)
@@ -1753,7 +1769,8 @@ def run_tools_step(
         found["tools"] = f"marketplace freshness is UNKNOWN: {error}"
         return
     if not moved and not stale and data.get("tools_ok_head") == head and not (
-        is_home_dotfiles(repo) and "tools" in data.get("incidents", {})
+        is_home_dotfiles(repo)
+        and ("tools" in data.get("incidents", {}) or (ceiling_writer(repo) and not os.path.lexists(Path.home() / ".miserc.toml")))
     ):
         return
     judged.add("tools")

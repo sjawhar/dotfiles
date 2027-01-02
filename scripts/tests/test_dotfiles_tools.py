@@ -228,7 +228,7 @@ class DotfilesTools(ToolsStep):
             'echo >> "$SSH_RECORD.parent"\nexec "$(dirname "$0")/ssh-step" "$@"\n'
         )
         ssh.chmod(0o755)
-        for limit, outer in ((None, 4750), ("5", 585)):
+        for limit, outer in ((None, 5360), ("5", 600)):
             with self.subTest(DOTFILES_TOOLS_TIMEOUT=limit):
                 Path(f"{self.ssh_record}.parent").write_text("")
                 env = dict(self.env)

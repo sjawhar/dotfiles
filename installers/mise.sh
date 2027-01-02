@@ -6,6 +6,8 @@ SKIP_MISE=false
 for arg in "$@"; do
     case $arg in
         --skip-mise) SKIP_MISE=true ;;
+        # What an update runs (dotfiles-sync's and dotfiles-follow's tools step): the ceiling below, nothing else.
+        --config-only) CONFIG_ONLY=true ;;
     esac
 done
 # mise's own release archive, installed only when its SHA-256 is the one pinned here. The sums are
@@ -73,10 +75,9 @@ install_mise() (
 )
 if [ "${CONFIG_ONLY:-false}" != true ]; then
     ensure_command mise install_mise
+    mkdir -p ~/.config/mise
+    ensure_link "${DOTFILES_DIR}/mise.toml" ~/.config/mise/config.toml
 fi
-
-mkdir -p ~/.config/mise
-ensure_link "${DOTFILES_DIR}/mise.toml" ~/.config/mise/config.toml
 
 # A command that a test runs with a HOME of its own still finds this home's
 # ~/.config/mise/config.toml when its working directory is under this home: mise looks for
@@ -106,6 +107,8 @@ write_miserc_ceiling() {
     echo "mise.sh: wrote $file"
 }
 write_miserc_ceiling
+# install.sh sources this file, so --config-only returns there and exits elsewhere.
+[ "${CONFIG_ONLY:-false}" != true ] || return 0 2>/dev/null || exit 0
 
 mkdir -p ~/.config/environment.d
 ensure_link "${DOTFILES_DIR}/mise/mise.conf" ~/.config/environment.d/mise.conf

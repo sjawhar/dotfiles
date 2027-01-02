@@ -272,6 +272,22 @@ class InstallTools(Harness):
         ]
         self.assertEqual(records, [f"install held {lock.parent}"])
 
+    def test_home_dotfiles_writes_the_mise_ceiling(self) -> None:
+        """A machine installed before installers/mise.sh wrote ~/.miserc.toml gets it from an update."""
+        (self.repo / "installers").mkdir()
+        for name in ("mise.sh", "lib.sh"):
+            shutil.copy2(DOTFILES / "installers" / name, self.repo / "installers" / name)
+        self.assertEqual(FOLLOW.install_tools(self.repo, self.options()), "")
+        marker = "# Written by installers/mise.sh in the dotfiles. Delete this line to keep your own edits."
+        self.assertEqual((self.home / ".miserc.toml").read_text(), f"{marker}\nceiling_paths = ['{self.home.resolve()}']\n")
+
+    def test_an_older_installer_without_config_only_is_not_run(self) -> None:
+        """An older checkout's installers/mise.sh knows no --config-only and would run a whole install."""
+        (self.repo / "installers").mkdir()
+        (self.repo / "installers" / "mise.sh").write_text(f'echo "$@" >> "{self.home}/ran"\n')
+        self.assertEqual(FOLLOW.install_tools(self.repo, self.options()), "")
+        self.assertFalse((self.home / "ran").exists())
+
     def test_relative_mise_data_directory_is_absolute_for_the_shared_lock(self) -> None:
         previous = Path.cwd()
         data = self.home / "rel-data"
@@ -499,6 +515,15 @@ class Follows(Harness):
         self.assertEqual(data["tools_ok_head"], new)
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.fake_log.read_text().split("\n").count("install"), 1)
+
+    def test_a_tools_pass_without_the_mise_ceiling_runs_the_tools_step_again(self) -> None:
+        """A follower older than --config-only can fast-forward to it and record a tools pass without ~/.miserc.toml."""
+        installers = {f"installers__{name}": (DOTFILES / "installers" / name).read_text() for name in ("mise.sh", "lib.sh")}
+        self.commit_upstream("bring the ceiling writer", **installers)
+        self.assertEqual(self.run_follow(), [])
+        (self.home / ".miserc.toml").unlink()
+        self.assertEqual(self.run_follow(now=1_000_600.0), [])
+        self.assertTrue((self.home / ".miserc.toml").is_file())
 
     def test_a_hooks_incident_an_older_version_wrote_is_dropped(self) -> None:
         self.state.write_text(json.dumps({"incidents": {"hooks": {"opened_at": 1.0, "why": "open"}}}))
