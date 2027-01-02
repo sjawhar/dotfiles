@@ -34,8 +34,8 @@ be right without his edits. You are the editor: subagents draft and review, and 
    a served chart.
 8. Deliver where Sami reads: a reply in the standup room, the Dispatch message thread of his morning meeting with
    the chief of staff and the Legion controllers. Find its opening message with a `dispatch search` for
-   `department-heads standup room`, then post the reply with `dispatch message` as a reply to that message (its
-   `--help` gives the flags). The reply holds the link and at most three lines on
+   `department-heads standup room`, then post the reply with `dispatch comment reply <id>`, where `<id>` is that
+   message's ID (its `--help` gives the flags). The reply holds the link and at most three lines on
    how it was checked and what was left out. An artifact on an issue is not delivered.
 
 If Sami asked where his own attention went, read `references/attention.md` and give it to one analyst. That result
@@ -62,7 +62,7 @@ The rules reviewer checks the draft against each rule here, one at a time.
 - What actually ships today ("This week" on a weekly page), arranged in advance, not an intention and not redefined
   at each check-in.
 - Only real blockers. A to-do is not a blocker, and Sami is never the blocker: a decision that needs him goes to him
-  alone as a Dispatch ask (`dispatch ask`, unless one is already open on it), never on the page.
+  alone as a Dispatch ask (`dispatch ask create`, unless one is already open on it), never on the page.
 - A shared event once, in one section, and nothing the reader already knows: nothing the last recap says, and
   nothing an earlier section of the page says, except a result "The week in brief" names and its section explains.
 - No claim stronger than the evidence (a proof against a specification is not proof of every property), and no rule

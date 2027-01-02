@@ -1048,7 +1048,7 @@ class GcloudRouting(unittest.TestCase):
         self.assertNotIn(f"CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT={self.APPLIER}", result.stderr)
         self.assertIn("gcloud-reader", result.stderr)
         self.assertIn("GCLOUD_READER_REASON", result.stderr)
-        self.assertIn("dispatch ask", result.stderr)
+        self.assertIn("dispatch ask create", result.stderr)
         self.assertIn(self.BREAK_GLASS_URL, result.stderr)
         self.assertNotIn("gcloud auth login", result.stderr)
 

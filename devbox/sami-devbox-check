@@ -130,9 +130,7 @@ in_box() {
     out="$(ENVOY_MAX_TIME=5 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "Envoy API answers ($(jq length <<<"$out" 2>/dev/null) sessions)" || fail "Envoy API: $(head -1 <<<"$out")"
     timeout 5 bash -c "exec 3<>/dev/tcp/envoy-hub.$TAILNET/4222" 2>/dev/null && ok "Envoy NATS envoy-hub.$TAILNET:4222 reachable" || fail "Envoy NATS envoy-hub.$TAILNET:4222 unreachable"
 
-    got="$(DISPATCH_HOST="${DISPATCH_HOST:-omp}" DISPATCH_SESSION_ID="${DISPATCH_SESSION_ID:-$(cat /proc/sys/kernel/random/uuid)}" \
-        "$DOTFILES_DIR/omp/plugins/node_modules/@sjawhar/pi-dispatch/bin/dispatch" read --issue INFRA-993 2>&1 | head -1)"
-    [[ "$got" == "Title: sami-devbox"* ]] && ok "Dispatch: dispatch read --issue INFRA-993 -> ${got:0:60}" || fail "Dispatch: dispatch read --issue INFRA-993 -> $got"
+    dispatch_read_check
     dispatch_cli_check "in the box"
 
     local mlflow_url=https://mlflow.internal.theorem.dev/health
@@ -919,6 +917,13 @@ host_plain_path_kubectl() {
     n="$(jq -r 'select(.kind == "JobList") | (.items | length) + (.metadata.remainingItemCount // 0)' <<<"$out" 2>/dev/null)"
     (( rc == 0 )) && [[ "$n" =~ ^[0-9]+$ ]] && ok "ssh-PATH kubectl: env -i kubectl get --raw /apis/batch/v1/namespaces/builds/jobs?limit=1: exit 0 ($n jobs)" \
         || fail "ssh-PATH kubectl: env -i kubectl get --raw /apis/batch/v1/namespaces/builds/jobs?limit=1: exit $rc: $(tail -1 <<<"$out" | cut -c1-300)"
+}
+
+dispatch_read_check() {
+    local got
+    got="$(DISPATCH_HOST="${DISPATCH_HOST:-omp}" DISPATCH_SESSION_ID="${DISPATCH_SESSION_ID:-$(cat /proc/sys/kernel/random/uuid)}" \
+        "$DOTFILES_DIR/omp/plugins/node_modules/@sjawhar/pi-dispatch/bin/dispatch" read INFRA-993 2>&1 | head -1)"
+    [[ "$got" == "Title: sami-devbox"* ]] && ok "Dispatch: dispatch read INFRA-993 -> ${got:0:60}" || fail "Dispatch: dispatch read INFRA-993 -> $got"
 }
 
 dispatch_cli_check() {

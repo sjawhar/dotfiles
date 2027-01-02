@@ -49,11 +49,11 @@ As a program it has two commands. No test runs either against a network.
       else 0.
 
 The fixtures preserve the shape of Dispatch's GET answers and use synthetic identities and project data.
-To check a shape on a deployment, a read that needs a credential runs inside `dispatch proxy`, which adds
+To check a shape on a deployment, a read that needs a credential runs inside `dispatch proxy serve`, which adds
 this session's credential, so no command holds one (scripts/AGENTS.md); with $S a
 directory from `mktemp -d`:
 
-  dispatch proxy --socket "$S/s" -- bash -c '<the reads>'
+  dispatch proxy serve --socket "$S/s" -- bash -c '<the reads>'
   U=http://dispatch   # the proxy reads the path and the query, not the host
 
 each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_SOCKET" "<URL>"`:

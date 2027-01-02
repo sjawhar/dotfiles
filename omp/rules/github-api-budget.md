@@ -20,7 +20,7 @@ interruptMode: never
 Every agent session reaches GitHub through one App installation per organization. Its REST budget is shared by every session on every machine, and a script that spends it stops every lane's `gh` until the hour resets. On 2026-11-03 three CI sweeps of `actions/runs/<id>/jobs` over about 10,000 runs spent the whole theorem-labs hour by 07:58Z.
 
 - Run at most 4 GitHub API calls in parallel. Use events for polling and stored results for repeated reads.
-- For a deploy wait, check the deployment with `dispatch deploys --repo OWNER/REPO`.
+- For a deploy wait, check the deployment with `dispatch deploy list --repo OWNER/REPO`.
 - Compare commits in a local clone with `git log BASE..HEAD` or `git diff BASE...HEAD`.
 
 Actions runs and jobs are in the event store: it holds each run attempt's and job's newest state (largest `action_rank`), including queued and running, within seconds of each change for repositories the GitHub App sees, since 19 Dec 2026 17:24Z. Use `tq sql` with `events.ci_runs_public` and `events.ci_jobs_public`; use `events.ci_job_steps_public` for step times. These public views exclude repositories named by private projects. Zero rows for an expected run mean the store does not cover it, not that no run exists. In a pod without `tq`, if the store URL is set and the token file is readable and nonempty, run `printf 'Authorization: Bearer %s\n' "$(cat "$TRANSCRIPT_STORE_TOKEN_FILE")" | curl -sS --fail-with-body -H @- "$TRANSCRIPT_STORE_URL" --data-binary '<query>'`. Ask GitHub once for a needed log or artifact.

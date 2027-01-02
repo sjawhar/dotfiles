@@ -867,18 +867,16 @@ fi
                 self.assertEqual((row["status"], row["detail"]), ("missing", detail))
 
     def test_live_answer_with_no_identity_line_reports_unknown(self) -> None:
-        """vercel and dispatch exiting 0 with no non-empty line report the identity `unknown`, as other checks do."""
+        """vercel exiting 0 with no non-empty line reports the identity `unknown`, as other checks do."""
         cases = {
             "no output": "exit 0",
             "only blank lines": "printf '\\n \\r\\n'",
         }
         for case, body in cases.items():
             write_stub(self.stub_dir, "vercel", body)
-            write_stub(self.stub_dir, "dispatch", body)
-            rows = self.access_rows()
-            for name in ("vercel", "dispatch"):
-                with self.subTest(case=case, check=name):
-                    self.assertEqual((rows[name]["status"], rows[name]["identity"]), ("live", "unknown"))
+            with self.subTest(case=case):
+                vercel = self.access_rows()["vercel"]
+                self.assertEqual((vercel["status"], vercel["identity"]), ("live", "unknown"))
 
     def test_broker_failure_detail_has_no_blank_lines(self) -> None:
         """agent-secrets' whole output is one line of its non-empty lines: a blank line before or between adds no space."""
@@ -958,12 +956,43 @@ fi
                     ("live", "arn:aws:sts::123:assumed-role/test/i-abc (context: unknown)"),
                 )
 
-    def test_dispatch_identity_is_stdout_and_a_failure_reports_stderr(self) -> None:
-        """A dispatch warning on stderr is not the identity; a failure reports stderr's first line, else stdout's."""
+    def test_dispatch_identity_is_the_json_of_auth_view_and_a_failure_reports_stderr(self) -> None:
+        """`dispatch auth view --json` prints Dispatch's identity object; a warning on stderr is not the identity.
+
+        The identity is the object's kind, person (or service) and session. An answer that is not such an object
+        is `unknown`. A failure reports the code and detail of the JSON problem on stderr, else stderr's first
+        line, else stdout's.
+        """
+        agent = {
+            "kind": "agent", "person": "ada@example.test", "session": "01a20508-0000-7000-8000-000000000001",
+            "service": None, "project": None, "project_scope": None, "scopes": ["person"], "cut": None,
+            "member_kind": "full", "sign_in_required": False, "admin": False,
+        }
+        service = {**agent, "person": None, "service": "image-check", "session": None, "scopes": []}
+        person = {**agent, "kind": "user", "person": "sami@example.test", "session": None}
+        problem = {"type": "about:blank", "title": "Not signed in", "code": "NOT_SIGNED_IN",
+                   "detail": "run dispatch auth login --device"}
         cases = {
-            "a warning on stderr before the identity": (
-                "echo 'dispatch: warning: config is old' >&2\necho 'session 01a20508 (Legion implementer)'",
-                ("live", "session 01a20508 (Legion implementer)", ""),
+            "a warning on stderr before an agent's identity": (
+                f"echo 'dispatch: warning: config is old' >&2\necho {shlex.quote(json.dumps(agent))}",
+                ("live", "agent ada@example.test session 01a20508-0000-7000-8000-000000000001", ""),
+            ),
+            "a service credential with no person and no session": (
+                f"echo {shlex.quote(json.dumps(service))}",
+                ("live", "agent service image-check", ""),
+            ),
+            "a person's credential": (
+                f"echo {shlex.quote(json.dumps(person))}",
+                ("live", "user sami@example.test", ""),
+            ),
+            "text on stdout": (
+                "echo 'Session 01a20508 acts for ada@example.test'",
+                ("unknown", "-", "unparseable answer: Session 01a20508 acts for ada@example.test"),
+            ),
+            "empty stdout": ("exit 0", ("unknown", "-", "unparseable answer: ")),
+            "a failure with a JSON problem on stderr": (
+                f"echo 'contacting the server' >&2\necho {shlex.quote(json.dumps(problem))} >&2\nexit 1",
+                ("missing", "-", "NOT_SIGNED_IN: run dispatch auth login --device"),
             ),
             "a failure with its error on stderr after stdout": (
                 "echo 'contacting the server'\necho 'dispatch: not logged in' >&2\nexit 1",
@@ -972,9 +1001,10 @@ fi
         }
         for case, (body, expected) in cases.items():
             with self.subTest(case=case):
-                write_stub(self.stub_dir, "dispatch", f'[[ "$1" == whoami ]] || exit 2\n{body}')
+                write_stub(self.stub_dir, "dispatch", f'[[ "$*" == "auth view --json" ]] || exit 2\n{body}')
                 row = self.access_rows()["dispatch"]
                 self.assertEqual((row["status"], row["identity"], row["detail"]), expected)
+                self.assertEqual(row["command"], "dispatch auth view --json")
 
     def secretsd_row(self, stdout: str, stderr: str = "", code: int = 0) -> dict[str, str]:
         """Return the secretsd_grants row when `secrets grants` writes STDERR, then STDOUT, and exits CODE.

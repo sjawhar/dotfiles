@@ -17,7 +17,7 @@ You are read-only. Write nothing except the report file. Send no message to any 
 ## Tools
 
 - Read skill://using-transcript-store, then use `tq` (recipe below) to find the user's messages, the session's reports and its tool calls. Open the raw transcript only at the FILE:LINE that `tq` gives. Read a session the store does not hold, and the tail it has not loaded, in its raw file ("When the store does not have it" in that skill), and say so.
-- `dispatch read`, `dispatch open-asks` and `dispatch search` (each with its `--help`) to check whether an item reached Dispatch. A `dispatch ask` tool call in the transcript is an ask the session opened.
+- `dispatch read`, `dispatch ask list` and `dispatch search` (each with its `--help`) to check whether an item reached Dispatch. A `dispatch ask create` tool call in the transcript is an ask the session opened; in a transcript from before the Go `dispatch`, that call has no word `create`.
 - `gh pr view`, `git log` to check a claim of "merged" or "committed".
 - Read only this session's transcript and its own subagents' transcripts. Do not read other audits of this session.
 
@@ -32,7 +32,7 @@ F. Each long project (several slices, or more than a day) the session ran withou
 
 ## Outcome of each row
 
-- DONE: delivered. Give the evidence (commit, merged PR, artifact, message, measured number) with its id or link. "Written into a spec", "approval requested", "sent to an agent" and "a todo closed" are not DONE unless the request was for exactly that. When the result is a document, artifact, report or draft for the user, it is DONE only if an open ask (an ask block in that document, or a `dispatch ask`) links it and asks the user's next step with it, or the user has already acted on it: creating or updating a document or artifact notifies nobody and puts nothing in their queue.
+- DONE: delivered. Give the evidence (commit, merged PR, artifact, message, measured number) with its id or link. "Written into a spec", "approval requested", "sent to an agent" and "a todo closed" are not DONE unless the request was for exactly that. When the result is a document, artifact, report or draft for the user, it is DONE only if an open ask (an ask block in that document, or one that `dispatch ask create` opened) links it and asks the user's next step with it, or the user has already acted on it: creating or updating a document or artifact notifies nobody and puts nothing in their queue.
 - UNSURFACED: the result exists, but only a chat reply, a transcript line, a peer message or an artifact upload carries it, with no open ask. Count these rows with the dropped ones.
 - TRACKED: an open Dispatch ask, or a Dispatch issue that another session claims. An issue this session filed for later, or claims itself, is not TRACKED. Name it.
 - DROPPED: no action after it, work abandoned with no record, the request answered as a different question, or a todo closed without the work.
@@ -63,7 +63,7 @@ The asks and issues the session opened:
 ```bash
 tq sql "SELECT started_at, tool, raw_line, substring(command, 1, 200) FROM calls
         WHERE session_id = '<id>' AND started_at >= '<start>' AND started_at < '<end>'
-          AND (positionCaseInsensitive(command, 'dispatch ask') > 0 OR positionCaseInsensitive(command, 'dispatch issue') > 0)
+          AND match(lower(command), 'dispatch[[:space:]]+(ask|issue)[[:space:]]+(create|-)')
         ORDER BY started_at"
 ```
 
