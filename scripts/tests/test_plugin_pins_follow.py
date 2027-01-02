@@ -9,6 +9,7 @@ import importlib.util
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -60,14 +61,16 @@ def moved_blob(path: str) -> str:
 
 class FakeGitHub(ppf.GitHub):
     def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
-                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(), noticed=False):
+                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(),
+                 notices=(), create_error=None):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
         self.blobs = blobs or {}
         self.commits, self.parent, self.status_, self.mode_ = commits, parent, status, mode
         self.runs = dispatched if dispatched is not None else {w: [{"conclusion": "success", "head_branch": ppf.BRANCH, "event": "workflow_dispatch"}] for w in ppf.CI_WORKFLOWS}
         self.writes: list[tuple] = []
-        self.merge_error, self.comments_, self.noticed_ = merge_error, list(comments), noticed
+        self.merge_error, self.comments_, self.create_error = merge_error, list(comments), create_error
+        self.notices = list(notices)  # the texts of the plugin-pins-notice runs of main, oldest first
 
     def open_pull(self):
         return self.pr
@@ -103,6 +106,8 @@ class FakeGitHub(ppf.GitHub):
 
     def dispatch(self, workflow, ref, inputs=None):
         self.writes.append(("dispatch", workflow, ref, inputs))
+        if workflow == ppf.NOTICE_WORKFLOW and ref == "main":
+            self.notices.append((inputs or {})["text"])
 
     def merge(self, number, sha, title):
         self.writes.append(("merge", number, sha))
@@ -115,11 +120,16 @@ class FakeGitHub(ppf.GitHub):
     def comments(self, number):
         return self.comments_
 
-    def noticed(self, url, head):
-        return self.noticed_
+    def pages(self, path, key=None):
+        """The runs of plugin-pins-notice.yml, with the run title its run-name makes of the text."""
+        assert path.startswith(f"/actions/workflows/{ppf.NOTICE_WORKFLOW}/runs?") and key == "workflow_runs", path
+        return [{"display_title": f"plugin pins notice: {text}", "head_branch": "main", "event": "workflow_dispatch"}
+                for text in reversed(self.notices)]
 
     def create_pull(self, title, body):
         self.writes.append(("create", title, body))
+        if self.create_error:
+            raise self.create_error
         return {"number": 7, "html_url": "https://github.com/sjawhar/dotfiles/pull/7"}
 
     def edit_pull(self, number, title, body):
@@ -168,12 +178,12 @@ class MovesTest(unittest.TestCase):
 
 
 class PassTest(unittest.TestCase):
-    def run_pass(self, gh, latest=None, dry_run=False, pushed=True):
+    def run_pass(self, gh, latest=None, dry_run=False, pushed=True, head=HEAD):
         root = copy_pin_files()
         published = []
         latest = latest if latest is not None else ppf.current_pins(root)
         code = ppf.run_pass(gh, root, latest, install_fn=lambda r: None,
-                            publish_fn=lambda r, title, fresh=False: (published.append((title, fresh)), (HEAD, pushed))[1], dry_run=dry_run)
+                            publish_fn=lambda r, message, fresh=False: (published.append((message, fresh)), (head, pushed))[1], dry_run=dry_run)
         return code, published
 
     def newer(self):
@@ -201,7 +211,7 @@ class PassTest(unittest.TestCase):
         # A pass after a partial failure (notice sent, comment written, close failed) repeats only the close.
         marker = f"<!-- plugin-pins-follow: merge refused at {HEAD} -->"
         again = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused,
-                           comments=[{"body": f"x\n\n{marker}"}], noticed=True)
+                           comments=[{"body": f"x\n\n{marker}"}], notices=gh.notices)
         self.run_pass(again, self.newer())
         self.assertEqual([w[0] for w in again.writes][:3], ["merge", "close", "create"])
         self.assertNotIn(ppf.NOTICE_WORKFLOW, [w[1] for w in again.writes if w[0] == "dispatch"])
@@ -216,7 +226,7 @@ class PassTest(unittest.TestCase):
 
     def test_a_green_head_without_a_code_owner_approval_tells_the_proxy_once(self):
         for reviews in ([], [review("someone", "APPROVED")], [review("sjawhar", "APPROVED", OLD_HEAD)],
-                        [review("sjawhar", "APPROVED"), review("sjawhar", "CHANGES_REQUESTED")]):
+                        [review("sjawhar", "CHANGES_REQUESTED", OLD_HEAD)]):
             gh = FakeGitHub(pr=open_pr(), reviews=reviews)
             self.run_pass(gh)
             self.assertIn(("dispatch", ppf.READY_WORKFLOW, "main", {"pull_request": "7", "head": HEAD}), gh.writes, reviews)
@@ -224,6 +234,69 @@ class PassTest(unittest.TestCase):
         told = FakeGitHub(pr=open_pr(), signaled=True)
         self.run_pass(told)
         self.assertEqual([w for w in told.writes if w[0] == "dispatch"], [])
+
+    def test_judge_tells_a_head_whose_checks_run_from_one_whose_check_failed(self):
+        owners = {"sjawhar"}
+        running = {"name": "shard 2 of 5", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}
+        others = {w: [{"conclusion": "success"}] for w in ppf.CI_WORKFLOWS[1:]}
+        pending = (FakeGitHub(checks=CHECKS + [running]),
+                   FakeGitHub(dispatched=others | {ppf.CI_WORKFLOWS[0]: [{"status": "in_progress", "conclusion": None}]}),
+                   FakeGitHub(dispatched=others),  # not started yet: start_checks starts it
+                   FakeGitHub(dispatched=others | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "cancelled"}]}))  # start_checks starts it again
+        for gh in pending:
+            self.assertEqual(ppf.judge(gh, open_pr(), owners).state, ppf.State.PENDING, gh.runs)
+        failed = (FakeGitHub(checks=CHECKS + [running, dict(CHECKS[1], name="shard 3 of 5", conclusion="failure")]),
+                  FakeGitHub(dispatched=others | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "failure"}]}),
+                  FakeGitHub(dispatched=others | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "cancelled"}] * 3}),  # retried enough
+                  FakeGitHub(files=[str(ppf.PACKAGE), "scripts/x"]),
+                  FakeGitHub(reviews=[review("sjawhar", "APPROVED"), review("sjawhar", "CHANGES_REQUESTED")]))
+        for gh in failed:
+            self.assertEqual(ppf.judge(gh, open_pr(), owners).state, ppf.State.FAILED, gh.runs)
+        for reviews, approved in (([], False), ([review("sjawhar", "APPROVED")], True)):
+            verdict = ppf.judge(FakeGitHub(reviews=reviews), open_pr(), owners)
+            self.assertEqual((verdict.state, verdict.approved), (ppf.State.GREEN, approved))
+
+    def test_a_head_whose_checks_run_or_that_waits_for_approval_stays_when_a_newer_release_exists(self):
+        running = {"name": "shard 2 of 5", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}
+        unstarted = FakeGitHub(pr=open_pr(), dispatched={w: [{"conclusion": "success"}] for w in ppf.CI_WORKFLOWS[1:]})
+        waiting = FakeGitHub(pr=open_pr())
+        for gh in (FakeGitHub(pr=open_pr(), checks=CHECKS + [running]), unstarted, waiting):
+            self.assertEqual(self.run_pass(gh, self.newer()), (0, []))
+            self.assertEqual([w for w in gh.writes if w[0] in ("edit", "create", "close", "merge")], [])
+        self.assertIn(("dispatch", ppf.CI_WORKFLOWS[0], ppf.BRANCH, None), unstarted.writes)  # the kept head still gets its checks
+        self.assertIn(("dispatch", ppf.READY_WORKFLOW, "main", {"pull_request": "7", "head": HEAD}), waiting.writes)
+
+    def test_a_head_whose_check_failed_is_replaced_by_the_newer_release(self):
+        for gh in (FakeGitHub(pr=open_pr(), checks=[CHECKS[0], dict(CHECKS[1], conclusion="failure")]),
+                   FakeGitHub(pr=open_pr(), dispatched={w: [{"conclusion": "success"}] for w in ppf.CI_WORKFLOWS[1:]}
+                              | {ppf.CI_WORKFLOWS[0]: [{"conclusion": "failure"}]}),
+                   FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "CHANGES_REQUESTED")])):
+            code, published = self.run_pass(gh, self.newer())
+            self.assertEqual(code, 0)
+            self.assertEqual(len(published), 1)
+            self.assertIn("pi-envoy 999.0.0", published[0][0])
+            self.assertIn(("edit", 7), [w[:2] for w in gh.writes])
+            self.assertEqual([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.READY_WORKFLOW], [])
+
+    def test_a_refused_pull_request_create_asks_the_proxy_to_open_it_once_per_head(self):
+        forbidden = urllib.error.HTTPError("create", 403, "Forbidden", {}, None)
+        gh = FakeGitHub(dispatched={}, create_error=forbidden)
+        code, published = self.run_pass(gh, self.newer())
+        self.assertEqual(code, 0)
+        title, body = ppf.describe(ppf.moves(ppf.current_pins(copy_pin_files()), self.newer()))
+        self.assertEqual(published, [(f"{title}\n\n{body}", False)])  # the notice points to the head commit's message
+        notices = lambda: [w[3]["text"] for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]
+        self.assertEqual(len(notices()), 1)
+        for part in (f"from {ppf.BRANCH} at {HEAD}", "HTTP 403", "head commit's message"):
+            self.assertIn(part, notices()[0])
+        self.assertEqual([w[1] for w in gh.writes if w[0] == "dispatch" and w[1] != ppf.NOTICE_WORKFLOW], list(ppf.CI_WORKFLOWS))
+        self.assertEqual(self.run_pass(gh, self.newer(), pushed=False)[0], 0)  # the same head: no second notice
+        self.assertEqual(len(notices()), 1)
+        self.assertEqual(self.run_pass(gh, self.newer(), head=OLD_HEAD)[0], 0)  # a new head: one notice for it
+        self.assertEqual(len(notices()), 2)
+        self.assertIn(f"from {ppf.BRANCH} at {OLD_HEAD}", notices()[1])
+        with self.assertRaises(urllib.error.HTTPError):  # any other refusal still fails the run
+            self.run_pass(FakeGitHub(create_error=urllib.error.HTTPError("create", 422, "Unprocessable Entity", {}, None)), self.newer())
 
     def test_a_pull_request_that_changes_more_or_is_not_green_gets_neither(self):
         for gh in (FakeGitHub(pr=open_pr(), files=[str(ppf.PACKAGE), "scripts/x"], reviews=[review("sjawhar", "APPROVED")]),
@@ -307,6 +380,29 @@ class PassTest(unittest.TestCase):
         dry = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")])
         self.assertEqual(self.run_pass(dry, self.newer(), dry_run=True), (0, []))
         self.assertEqual(dry.writes, [])
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_the_end_of_a_check_run_on_the_branch_wakes_a_pass(self):
+        """workflow_run names a workflow by its `name:`; a renamed check workflow would wake nothing."""
+        workflows = ROOT / ".github" / "workflows"
+        names = []
+        for workflow in ppf.CI_WORKFLOWS:
+            match = re.search(r"(?m)^name: (\S+)$", (workflows / workflow).read_text())
+            assert match, workflow
+            names.append(match.group(1))
+        follow = (workflows / "plugin-pins-follow.yml").read_text()
+        self.assertIn(f"workflows: [{', '.join(names)}]", follow)
+        self.assertIn(f"branches: [{ppf.BRANCH}]", follow)
+        # The notice's run title, which GitHub.noticed reads, is the text after this prefix.
+        self.assertIn('run-name: "plugin pins notice: ${{ inputs.text }}"', (workflows / ppf.NOTICE_WORKFLOW).read_text())
+
+    def test_a_review_of_the_pull_request_starts_a_pass_on_main(self):
+        wake = (ROOT / ".github" / "workflows" / "plugin-pins-wake.yml").read_text()
+        self.assertIn("pull_request_review:", wake)
+        self.assertIn(f"github.event.pull_request.head.ref == '{ppf.BRANCH}'", wake)
+        self.assertIn("/actions/workflows/plugin-pins-follow.yml/dispatches", wake)
+        self.assertIn("-f ref=main", wake)
 
 
 class PublishTest(unittest.TestCase):

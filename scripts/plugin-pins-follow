@@ -8,22 +8,30 @@ tarball in package.json), and @sjawhar/claude-envoy (.claude/settings.json). A p
 npm's `latest` (pi-legion: the newest stable GitHub release that holds its tarball); a prerelease is
 never taken.
 
-`pass` is what .github/workflows/plugin-pins-follow.yml runs every 15 minutes, in a checkout of main:
-  1. The open pull request from the branch plugin-pins/follow, if there is one and it changes only
-     the pin files: when a code owner's latest review approves its current head and every check of
-     that head passed, it is merged (squash, at that head) and the pass ends. When every check passed
-     and no code owner approved the head, the pass starts plugin-pins-ready.yml once for that head; the run's title
-     names the pull request and the head, and the owner's proxy reads its end on Envoy
-     (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks the
-     pull request and approves it.
+`pass` is what .github/workflows/plugin-pins-follow.yml runs every 15 minutes, in a checkout of main,
+and soon after a review of the pull request, or the end of a check run on its branch that a person's
+or an app's token started (GitHub starts no workflow for an event that GitHub Actions' own token
+caused, a dispatch excepted):
+  1. The open pull request from the branch plugin-pins/follow, if there is one. judge() finds its
+     head green (every check passed), pending (a check has not ended) or failed (a check failed, a
+     code owner asked for changes at that head, or it changes more than the pin files). When a code
+     owner's latest review approves a green head, it is merged (squash, at that head) and the pass
+     ends. When a green head has no such approval, the pass starts plugin-pins-ready.yml once for that
+     head; the run's title names the pull request and the head, and the owner's proxy reads its end
+     on Envoy (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks
+     the pull request and approves it. A green or pending head stays, however new a release is, so an
+     approval applies to the head that merges; only a failed head gives way to step 2.
      When GitHub refuses that merge (405, 422), the pass starts plugin-pins-notice.yml, whose run
      title says what was refused, comments why, closes the pull request and makes a fresh one from main
      in step 2; a pass after a partial failure repeats only the steps not done.
   2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
      install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
      (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease, unless that
-     branch already holds the same pin files. It opens the pull request if none is open, and starts
-     each check workflow that has no run at the branch head (a push by GitHub Actions starts none).
+     branch already holds the same pin files. The commit's message is the pull request's title and
+     body. It opens the pull request if none is open, and starts each check workflow that has no run at
+     the branch head (a push by GitHub Actions starts none). When GitHub refuses to open it (403: the
+     repository does not let GitHub Actions open pull requests), the pass starts plugin-pins-notice.yml
+     once for that head, asking the owner's proxy to open the pull request from the branch.
 Changes only the pin files means: one commit on a commit of main, which modifies only the four pin
 files (mode 100644), and in them only the pins of the four plugins; in bun.lock a package a moved
 plugin newly needs or no longer needs may come or go. The four check workflows must each have a
@@ -38,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import enum
 import json
 import os
 import re
@@ -46,7 +55,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 API = "https://api.github.com"
 NPM = "https://registry.npmjs.org"
@@ -67,8 +76,9 @@ CI_WORKFLOWS = ("omp-plugins-install.yml", "omp-extensions-test.yml", "scripts-t
 REQUIRED_CHECK = "install"  # omp-plugins-install.yml: bun install --frozen-lockfile and the lock comparison
 PASSING = {"success", "skipped", "neutral"}
 READY_WORKFLOW = "plugin-pins-ready.yml"
-NOTICE_WORKFLOW = "plugin-pins-notice.yml"
-REFUSED = {405, 422}  # GitHub refused the merge; 409 (the head moved) and any other answer leave the pull request  # its run title tells the owner's proxy what went wrong
+NOTICE_WORKFLOW = "plugin-pins-notice.yml"  # its run title tells the owner's proxy what went wrong
+REFUSED = {405, 422}  # GitHub refused the merge; 409 (the head moved) and any other answer leave the pull request
+CREATE_REFUSED = 403  # the repository does not let GitHub Actions open a pull request: the owner's proxy opens it
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -284,9 +294,9 @@ class GitHub:
     def comments(self, number: int) -> list[dict[str, Any]]:
         return self.pages(f"/issues/{number}/comments")
 
-    def noticed(self, url: str, head: str) -> bool:
-        """Whether a run of main already told the owner's proxy that the merge of url at head was refused."""
-        prefix = f"plugin pins notice: the merge of {url} at {head} "
+    def noticed(self, text: str) -> bool:
+        """Whether a run of main already told the owner's proxy a notice that starts with text."""
+        prefix = f"plugin pins notice: {text}"
         runs = self.pages(f"/actions/workflows/{NOTICE_WORKFLOW}/runs?branch=main&event=workflow_dispatch", "workflow_runs")
         return any((r.get("display_title") or "").startswith(prefix) and r.get("head_branch") == "main" for r in runs)
 
@@ -307,14 +317,16 @@ def code_owners(text: str) -> set[str]:
     return owners
 
 
-def approved(reviews: list[dict[str, Any]], head: str, owners: set[str]) -> bool:
-    """Whether a code owner's latest review approves head (a later review by the same owner replaces it)."""
+def owner_review(reviews: list[dict[str, Any]], head: str, owners: set[str]) -> str:
+    """What the code owners' latest reviews say of head (a later review by the same owner replaces
+    one): CHANGES_REQUESTED when one asks for changes at head, else APPROVED when one approves it, else ""."""
     latest: dict[str, dict[str, Any]] = {}
     for review in reviews:
         login = ((review.get("user") or {}).get("login") or "").lower()
         if login in owners and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             latest[login] = review
-    return any(r.get("state") == "APPROVED" and r.get("commit_id") == head for r in latest.values())
+    states = {r.get("state") for r in latest.values() if r.get("commit_id") == head}
+    return next((state for state in ("CHANGES_REQUESTED", "APPROVED") if state in states), "")
 
 
 MOVED = (*NPM_PLUGINS, LEGION)
@@ -392,45 +404,73 @@ def pin_values(path: str, text: str) -> dict[str, str]:
     return pins
 
 
-def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> tuple[str | None, bool]:
-    """(why the pull request is not green at its head, or None; whether a code owner approved that head)."""
+class State(enum.Enum):
+    GREEN = "green"  # every check of the head passed
+    PENDING = "pending"  # no check failed, and one has not ended (or not started): the head stays
+    FAILED = "failed"  # a check failed, a code owner asked for changes, or the change is not one this pass makes
+
+
+class Verdict(NamedTuple):
+    state: State
+    reason: str = ""  # why the head is not green; empty when it is
+    approved: bool = False  # the head is green and a code owner's latest review approves it
+
+
+def judge(gh: GitHub, pr: dict[str, Any], owners: set[str]) -> Verdict:
+    """The state of the pull request at its head, and whether a code owner approved that head."""
     head = pr["head"]["sha"]
     url = pr["html_url"]
     if pr.get("state") != "open" or pr.get("draft") or pr["head"]["ref"] != BRANCH or pr["base"]["ref"] != "main" \
             or pr["head"]["repo"]["full_name"] != gh.repo:
-        return f"{url} is not an open pull request from {BRANCH} of this repository into main", False
+        return Verdict(State.FAILED, f"{url} is not an open pull request from {BRANCH} of this repository into main")
     compare = gh.compare(head)
     commits = compare.get("commits", [])
     base = compare["merge_base_commit"]["sha"]
     # One commit on a commit of main: a squash then applies exactly the change judged here, where main moves.
     if compare.get("total_commits") != 1 or len(commits) != 1 or [p["sha"] for p in commits[0].get("parents", [])] != [base]:
-        return f"{url} is not one commit on a commit of main", False
+        return Verdict(State.FAILED, f"{url} is not one commit on a commit of main")
     files = compare.get("files", [])
     names = {f.get("filename") for f in files}
     if not files or names - PIN_FILES or any(f.get("status") != "modified" or f.get("previous_filename") for f in files):
-        return f"{url} changes {sorted(n for n in names if n not in PIN_FILES) or 'files in other ways'} besides the pin lines", False
+        return Verdict(State.FAILED, f"{url} changes {sorted(n for n in names if n not in PIN_FILES) or 'files in other ways'} besides the pin lines")
     for name in sorted(names):
         if reason := pins_only(name, gh.blob(name, base), gh.blob(name, head)):
-            return f"{url}: {reason}", False
+            return Verdict(State.FAILED, f"{url}: {reason}")
         if (gh.mode(name, base), gh.mode(name, head)) != ("100644", "100644"):
-            return f"{url}: {name} is not mode 100644 at both commits", False
+            return Verdict(State.FAILED, f"{url}: {name} is not mode 100644 at both commits")
+    failed: list[str] = []
+    pending: list[str] = []
     superseded: set[int] = set()  # the check suites of earlier runs a later run of the same workflow replaced
     for workflow in CI_WORKFLOWS:
         dispatched = sorted(gh.dispatched(workflow, head), key=lambda r: (r.get("run_number", 0), r.get("id", 0)))
-        if not dispatched or dispatched[-1].get("conclusion") != "success":
-            return f"the latest {workflow} run on {BRANCH} at {head} did not succeed", False
+        latest = dispatched[-1] if dispatched else {}
+        if unstarted(dispatched):
+            pending.append(f"{workflow} has not run on {BRANCH} at {head} yet: a pass starts it")
+        elif latest.get("conclusion") is None:
+            pending.append(f"the latest {workflow} run on {BRANCH} at {head} is {latest.get('status')}")
+        elif latest.get("conclusion") != "success":
+            failed.append(f"the latest {workflow} run on {BRANCH} at {head} ended {latest.get('conclusion')}")
         superseded |= {r["check_suite_id"] for r in dispatched[:-1] if r.get("check_suite_id")}
     runs = [r for r in gh.check_runs(head) if (r.get("check_suite") or {}).get("id") not in superseded]
-    if not any(r.get("name") == REQUIRED_CHECK and r.get("conclusion") == "success"
-               and (r.get("app") or {}).get("slug") == "github-actions" for r in runs):
-        return f"no `{REQUIRED_CHECK}` check run succeeded at {head}", False
     for run in runs:
-        if run.get("status") != "completed" or run.get("conclusion") not in PASSING:
-            return f"check run `{run.get('name')}` is {run.get('status')} {run.get('conclusion')} at {head}", False
+        if run.get("status") != "completed":
+            pending.append(f"check run `{run.get('name')}` is {run.get('status')} at {head}")
+        elif run.get("conclusion") not in PASSING:
+            failed.append(f"check run `{run.get('name')}` is completed {run.get('conclusion')} at {head}")
     status = gh.status(head)
     if status.get("total_count", 0) and status.get("state") != "success":
-        return f"the commit statuses of {head} are {status.get('state')}", False
-    return None, approved(gh.reviews(pr["number"]), head, owners)
+        (pending if status.get("state") == "pending" else failed).append(f"the commit statuses of {head} are {status.get('state')}")
+    review = owner_review(gh.reviews(pr["number"]), head, owners)
+    if review == "CHANGES_REQUESTED":
+        failed.append(f"a code owner asked for changes at {head}")
+    if failed:
+        return Verdict(State.FAILED, failed[0])
+    if pending:
+        return Verdict(State.PENDING, pending[0])
+    if not any(r.get("name") == REQUIRED_CHECK and r.get("conclusion") == "success"
+               and (r.get("app") or {}).get("slug") == "github-actions" for r in runs):
+        return Verdict(State.FAILED, f"no `{REQUIRED_CHECK}` check run succeeded at {head}")
+    return Verdict(State.GREEN, approved=review == "APPROVED")
 
 
 def describe(move: dict[str, tuple[str, str]]) -> tuple[str, str]:
@@ -439,8 +479,9 @@ def describe(move: dict[str, tuple[str, str]]) -> tuple[str, str]:
     body = (f"The newest releases of the plugins this repository pins:\n\n{lines}\n\n"
             "Made by `scripts/plugin-pins-follow` (`.github/workflows/plugin-pins-follow.yml`). When every "
             "check of the head passes, `plugin-pins-ready.yml` tells the owner's proxy; once the proxy "
-            "approves the head, the next pass merges this pull request. A newer release replaces the head, "
-            "and the approval must then be of the new head.\n\nRollback: revert the merge commit.\n")
+            "approves the head, the next pass merges this pull request. The head stays while its checks "
+            "run and while it waits for that approval; a newer release replaces it only when a check of "
+            "the head failed, and the approval must then be of the new head.\n\nRollback: revert the merge commit.\n")
     return f"plugins: {names} (plugin-pins-follow)", body
 
 
@@ -452,7 +493,7 @@ BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
 
-def publish(root: Path, title: str, fresh: bool = False) -> tuple[str, bool]:
+def publish(root: Path, message: str, fresh: bool = False) -> tuple[str, bool]:
     """Commits the pin files on BRANCH from main and pushes it, and returns (BRANCH's head, whether
     it is new). When BRANCH already holds the same pin files it stays, with its approval: a newer main
     alone does not replace it, unless fresh (after a refused merge). A BRANCH head that this script
@@ -469,7 +510,7 @@ def publish(root: Path, title: str, fresh: bool = False) -> tuple[str, bool]:
             return tip, False
         if git(root, "log", "-1", "--format=%ae", tip) != BOT_EMAIL:
             raise ValueError(f"{BRANCH} is at {tip}, a commit this script did not make: it stays")
-    git(root, "-c", f"user.name={BOT}", "-c", f"user.email={BOT_EMAIL}", "commit", "-q", "-m", title, "--", *pins)
+    git(root, "-c", f"user.name={BOT}", "-c", f"user.email={BOT_EMAIL}", "commit", "-q", "-m", message, "--", *pins)
     token = base64.b64encode(f"x-access-token:{os.environ['GH_TOKEN']}".encode()).decode()
     # The credential goes to git by its environment, never its arguments, which an error prints.
     env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
@@ -484,29 +525,48 @@ def publish(root: Path, title: str, fresh: bool = False) -> tuple[str, bool]:
 RETRIED = {"cancelled", "startup_failure"}  # runs that ended before they judged anything
 
 
+def unstarted(runs: list[dict[str, Any]]) -> bool:
+    """Whether a check workflow has no run at a head, or only runs that ended as cancelled or failed to
+    start (3 runs at most): start_checks starts it. A real failure stays, for a person to read."""
+    return not runs or (len(runs) < 3 and all(r.get("conclusion") in RETRIED for r in runs))
+
+
 def start_checks(gh: GitHub, head: str) -> list[str]:
-    """Starts each check workflow that has no run on BRANCH at head, or whose runs at head all ended
-    as cancelled or failed to start (3 runs at most). A real failure stays, for a person to read."""
+    """Starts each check workflow that is unstarted on BRANCH at head."""
     started = []
     for workflow in CI_WORKFLOWS:
-        runs = gh.dispatched(workflow, head)
-        if not runs or (len(runs) < 3 and all(r.get("conclusion") in RETRIED for r in runs)):
+        if unstarted(gh.dispatched(workflow, head)):
             gh.dispatch(workflow, BRANCH)
             started.append(workflow)
     return started
+
+
+def ask_to_open(gh: GitHub, head: str, error: urllib.error.HTTPError) -> None:
+    """Asks the owner's proxy, once for head, to open the pull request that GitHub refused to open."""
+    refused = f"GitHub refused to open a pull request from {BRANCH} at {head}:"
+    why = f"{refused} HTTP {error.code} {error.reason}"
+    if gh.noticed(refused):
+        print(f"{why}; {NOTICE_WORKFLOW} already asked the owner's proxy to open it")
+        return
+    ask = f"Open one from {BRANCH} into main; its title and body are the head commit's message (gh pr create --head {BRANCH} --fill)"
+    gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{why}. {ask}"})
+    print(f"{why}; started {NOTICE_WORKFLOW} to ask the owner's proxy to open it")
 
 
 def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install, publish_fn=publish,
              dry_run: bool = False) -> int:
     owners = code_owners((root / ".github/CODEOWNERS").read_text())
     replaced = ""
+    keep = ""  # why this pass keeps the open pull request's head, so that an approval applies to it
     pr = gh.open_pull()
     if pr and not dry_run:
-        reason, is_approved = judge(gh, pr, owners)
+        verdict = judge(gh, pr, owners)
         head = pr["head"]["sha"]
-        if reason:
-            print(reason)
-        elif is_approved:
+        if verdict.state is not State.GREEN:
+            print(verdict.reason)
+            if verdict.state is State.PENDING:
+                keep = "a check of the head has not ended"
+        elif verdict.approved:
             try:
                 gh.merge(pr["number"], head, pr["title"])
                 print(f"merged {pr['html_url']} at {head}")
@@ -520,16 +580,18 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
                 # Each step is skipped when done, so a pass after a partial failure repeats only the rest.
                 failed = f"the merge of {pr['html_url']} at {head} was refused: HTTP {error.code} {error.reason}"
                 print(failed)
-                if not gh.noticed(pr["html_url"], head):
+                if not gh.noticed(f"the merge of {pr['html_url']} at {head} "):
                     gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{failed}; plugin-pins-follow closes it and opens a fresh pull request from main"})
                 marker = f"<!-- plugin-pins-follow: merge refused at {head} -->"
                 if not any(marker in (c.get("body") or "") for c in gh.comments(pr["number"])):
                     gh.comment(pr["number"], f"{failed}. plugin-pins-follow closes this pull request and opens a fresh one from main.\n\n{marker}")
                 gh.close_pull(pr["number"])
                 pr, replaced = None, failed
-        elif not gh.signaled(pr["number"], head):
-            gh.dispatch(READY_WORKFLOW, "main", {"pull_request": str(pr["number"]), "head": head})
-            print(f"started {READY_WORKFLOW} for {pr['html_url']} at {head}")
+        else:
+            if not gh.signaled(pr["number"], head):
+                gh.dispatch(READY_WORKFLOW, "main", {"pull_request": str(pr["number"]), "head": head})
+                print(f"started {READY_WORKFLOW} for {pr['html_url']} at {head}")
+            keep = "every check of the head passed, and it waits for a code owner's approval"
     move = moves(current_pins(root), latest)
     if not move:
         if pr and not dry_run:
@@ -538,19 +600,30 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
         else:
             print("every pin is at its newest release")
         return 0
+    if pr and keep:
+        head = pr["head"]["sha"]
+        started = start_checks(gh, head)
+        print(f"kept {BRANCH} at {head} for {pr['html_url']}: {keep}; started {started or 'no checks'}")
+        return 0
     apply_moves(root, move)
     install_fn(root)
     title, body = describe(move)
     if dry_run:
         print(f"dry run: would push {BRANCH}: {title}")
         return 0
-    head, pushed = publish_fn(root, title, bool(replaced))
+    head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced))
     if pr and pushed:
         gh.edit_pull(pr["number"], title, body)
     elif not pr:
-        pr = gh.create_pull(title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body)
+        try:
+            pr = gh.create_pull(title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body)
+        except urllib.error.HTTPError as error:
+            if error.code != CREATE_REFUSED:
+                raise
+            ask_to_open(gh, head, error)
     started = start_checks(gh, head)
-    print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {pr['html_url']}: {title}; started {started or 'no checks'}")
+    where = pr["html_url"] if pr else "no pull request yet"
+    print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {where}: {title}; started {started or 'no checks'}")
     return 0
 
 
@@ -573,9 +646,9 @@ def main(argv: list[str]) -> int:
             if pr["head"]["sha"] != args.head:
                 print(f"{pr['html_url']} is at {pr['head']['sha']}, not {args.head}")
                 return 3
-            reason, is_approved = judge(gh, pr, code_owners((root / ".github/CODEOWNERS").read_text()))
-            if reason or is_approved:
-                print(reason or f"a review already approved {args.head}")
+            verdict = judge(gh, pr, code_owners((root / ".github/CODEOWNERS").read_text()))
+            if verdict.state is not State.GREEN or verdict.approved:
+                print(verdict.reason or f"a review already approved {args.head}")
                 return 3
             print(f"{pr['html_url']} at {args.head} changes only the plugin pins and every check passed")
             return 0

@@ -1,5 +1,6 @@
 # Started by plugin-pins-follow.yml when something needs the owner's proxy to know, such as a merge
-# that GitHub refused (the pass then closes that pull request and opens a fresh one). The run title is
+# that GitHub refused (the pass then closes that pull request and opens a fresh one), or a pull request
+# that GitHub refused to open (the proxy then opens it from plugin-pins/follow). The run title is
 # the message; the owner's proxy reads the end of this workflow's runs on
 # notifications.github.sjawhar.dotfiles.workflow.plugin-pins-notice_yml.completed (a run of main only).
 name: plugin-pins-notice

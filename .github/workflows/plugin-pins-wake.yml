@@ -1,0 +1,27 @@
+# Starts a pass of plugin-pins-follow.yml on main when someone reviews the pull request from
+# plugin-pins/follow, so that an approval merges it without waiting for the schedule. The review is
+# the owner's proxy's, made with a person's or an app's token, so GitHub starts this workflow for it
+# (GitHub starts no workflow for an event that GitHub Actions' own token caused, a dispatch excepted).
+# This run's ref is the pull request's merge ref, not main: it only starts the pass, which judges the
+# pull request in a checkout of main. This job's check on the head ends before that pass reads it.
+name: plugin-pins-wake
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  wake:
+    if: >-
+      github.event.pull_request.head.ref == 'plugin-pins/follow'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write # start plugin-pins-follow.yml on main
+    steps:
+      - run: gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/plugin-pins-follow.yml/dispatches" -f ref=main
+        env:
+          GH_TOKEN: ${{ github.token }}
