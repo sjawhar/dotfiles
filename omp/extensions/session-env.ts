@@ -282,7 +282,7 @@ type SessionSource = {
 type SessionContext = {
 	agent?: { kind: "main" | "sub" };
 	hasUI?: boolean;
-	ui?: { notify: (message: string, type?: "info" | "warning" | "error") => void };
+	ui?: { notify: (message: string, type?: "info" | "warning" | "error") => void; setWidget: (key: string, lines: string[] | undefined) => void };
 	sessionManager?: SessionSource;
 };
 let boxSession: SessionSource | undefined;
@@ -320,10 +320,7 @@ export default function (pi: ExtensionAPI) {
 	if (googleCredentials) process.env.GOOGLE_APPLICATION_CREDENTIALS = googleCredentials;
 	const set = async (_event: unknown, ctx: SessionContext) => {
 		if (ctx.agent?.kind === "sub") return;
-		const report = (message: string) => {
-			if (ctx.hasUI && ctx.ui) ctx.ui.notify(message, "warning");
-			else process.stderr.write(`${message}\n`);
-		};
+		const report = (message: string) => notice(ctx, message, "warning");
 		const file = ctx.sessionManager?.getSessionFile?.();
 		const id = file ? attributedSessionId(file) : undefined;
 		if (!id) {
@@ -337,8 +334,7 @@ export default function (pi: ExtensionAPI) {
 			const warning = file
 				? `session-env: this session is NOT attributed. Its transcript ${file} belongs to no omp session found on disk: its file name is not <timestamp>Z_<uuid>.jsonl, and the nearest <timestamp>Z_<uuid> directory above it, if there is one, has no <timestamp>Z_<uuid>.jsonl transcript beside it. It runs with an empty OMP_SESSION_ID, and every commit it makes gets no Omp-Session trailer. Add "Omp-Session: <id>" by hand to each commit, with the id of the session this work belongs to.`
 				: "session-env: this session is NOT attributed. It has no transcript and inherited no OMP_SESSION_ID, so every commit it makes gets no Omp-Session trailer. Add \"Omp-Session: <id>\" to each commit by hand.";
-			if (ctx.hasUI && ctx.ui) ctx.ui.notify(warning, "error");
-			else process.stderr.write(`${warning}\n`);
+			notice(ctx, warning, "error");
 			return;
 		}
 		process.env.OMP_SESSION_ID = id;
@@ -360,6 +356,22 @@ export default function (pi: ExtensionAPI) {
 			process.env.JJ_CONFIG = base;
 		}
 	};
+	// While a switch's widget shows, notices join it: omp 19.9 redraws the transcript after a /new or /resume switch,
+	// which drops a notify line. The person's next input takes it away; input an extension sends, such as an Envoy
+	// delivery, does not.
+	let switchNotices: string[] | undefined;
+	const showSwitchNotices = (ctx: SessionContext, notices: string[] | undefined) => {
+		switchNotices = notices;
+		if (ctx.hasUI) ctx.ui?.setWidget("session-env-switch", notices?.length ? notices : undefined);
+	};
+	const notice = (ctx: SessionContext, message: string, type: "info" | "warning" | "error") => {
+		if (!ctx.hasUI || !ctx.ui) process.stderr.write(`${message}\n`);
+		else if (switchNotices) showSwitchNotices(ctx, [...switchNotices, message]);
+		else ctx.ui.notify(message, type);
+	};
+	pi.on("input", (event: { source?: string }, ctx: SessionContext) => {
+		if (switchNotices && event.source !== "extension") showSwitchNotices(ctx, undefined);
+	});
 	let current: string | undefined;
 	const onSession = async (event: unknown, ctx: SessionContext) => {
 		await reportBox(ctx, true);
@@ -373,12 +385,12 @@ export default function (pi: ExtensionAPI) {
 		const cleaned = Promise.withResolvers<void>();
 		// A first helper registration waits until the left session's cleanup, which must sign as that session did.
 		helperName = held.then(named => cleaned.promise.then(() => named));
+		showSwitchNotices(ctx, []);
 		try {
 			await onSession(event, ctx);
 			if (!leftId || current === leftId) return;
 			for (const { message, type } of await endGrants(left || leftId, left || undefined, held, deadline)) {
-				if (ctx.hasUI && ctx.ui) ctx.ui.notify(message, type);
-				else process.stderr.write(`${message}\n`);
+				notice(ctx, message, type);
 			}
 		} finally {
 			cleaned.resolve();

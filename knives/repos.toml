@@ -183,6 +183,7 @@ base = "route-lake-r25-base"
 base_remote = "origin"
 
 [repos.quint]
+ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/quint-co/quint.git"
 origin = "https://github.com/sjawhar/quint.git"
 base = "main"
@@ -393,6 +394,7 @@ base = "master"
 ledger = "sjawhar/.knives-ledger"
 
 [repos.nats-server]
+ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/nats-io/nats-server"
 origin = "https://github.com/sjawhar/nats-server"
 
@@ -401,20 +403,24 @@ base = "base/v2.15.4"
 base_remote = "origin"
 
 [repos.substrate]
+ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/agent-substrate/substrate.git"
 origin = "https://github.com/sjawhar/substrate.git"
 
 [repos.buck2]
+ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/meta/buck2"
 origin = "https://github.com/sjawhar/buck2"
 release = "https://github.com/theorem-labs/buck2.git"
 
 [repos.reclient]
+ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/bazelbuild/reclient"
 origin = "https://github.com/sjawhar/reclient"
 release = "https://github.com/theorem-labs/reclient.git"
 
 [repos.kata-containers]
+ledger = "sjawhar/.knives-ledger"
 upstream = "https://github.com/kata-containers/kata-containers.git"
 origin = "https://github.com/sjawhar/kata-containers.git"
 
@@ -425,3 +431,15 @@ consumers = ["theorem-labs/verified-software-internal"]
 ledger = "sjawhar/.knives-ledger"
 workspaces = "~/.worktrees/control-tower"
 forbidden = ["SANDBOX-77", "sel4"]
+
+[repos.pulumi-kubernetes]
+upstream = "https://github.com/pulumi/pulumi-kubernetes.git"
+origin = "https://github.com/sjawhar/pulumi-kubernetes.git"
+release = "https://github.com/theorem-labs/pulumi-kubernetes.git"
+base = "master"
+ledger = "sjawhar/.knives-ledger"
+forbidden = ["INFRA-"]
+
+[repos.pulumi-kubernetes.series."v4.35"]
+base = "base/v4.35.0"
+base_remote = "origin"

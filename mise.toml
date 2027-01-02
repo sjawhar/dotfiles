@@ -35,9 +35,9 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 
 [tools]
 "github:sjawhar/jj" = "0.48.0-sami.20261222-222557"
-"github:sjawhar/knives" = "7.9.5"
+"github:sjawhar/knives" = "7.9.6"
 "github:cybermonklabs/legion" = "legion-v34.1.0"
-"github:sjawhar/oh-my-pi" = { version = "19.9.0-sami.20270101-230347", bump = false }
+"github:sjawhar/oh-my-pi" = { version = "19.9.0-sami.20270102-130540", bump = false }
 "github:syncthing/syncthing" = "2.1.7"
 bat = "0.27.0"
 bun = "1.4.5"
@@ -121,7 +121,7 @@ platforms.linux-x64   = { asset_pattern = "forward-x86_64-unknown-linux-musl.tar
 platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.tar.gz" }
 
 [tools.secrets]
-version = "3.9.0"
+version = "3.9.3"
 platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz" }
 
 [tools.agent-secrets]
