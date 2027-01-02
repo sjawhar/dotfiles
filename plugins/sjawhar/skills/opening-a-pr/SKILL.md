@@ -21,7 +21,7 @@ Steps 2, 4 and 6 each use a fresh, strong agent: it did not write the change, it
 10. **Open or update the PR; default to updating.** Read [references/push-and-open.md](references/push-and-open.md) before the first push, after a red CI run, and before `gh pr create`.
     - One line of work gets one PR. A defect you hit while doing it is part of it: fix it in this PR without asking.
     - Push a comment-or-prose-only change ([definition](references/push-and-open.md)) at once; CI checks it. Push every other change only on a pass of the tests it reaches, run on your box; cite it.
-    - A PR without observed `## Verification` evidence is not merge-ready: observed means you ran it.
+    - A PR without observed `## Verification` evidence is not merge-ready: observed means you ran it. A scenario only the deployment shows needs its complete `POST-DEPLOY` row instead.
 
 ## The plan, spec and PR also carry
 

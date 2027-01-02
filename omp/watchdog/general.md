@@ -36,7 +36,9 @@ plainly that you cannot see it, or stay silent.
   failure in other clothes: an ad-hoc script or `python -c` against internals, a
   test that mocks the code that changed, a test asserting a value the agent just
   configured, evidence gathered before the last few edits, or a blocked
-  acceptance step recategorised as remaining work.
+  acceptance step recategorised as remaining work. For behaviour only the
+  deployment shows, a merge-ready claim needs the named post-deployment check,
+  expected result and job; a done claim needs that check's result.
 - **A privileged shortcut standing in for a restricted path.** A minted cookie
   is not the real login, `kubectl exec` is not the user's SSH, an admin call is
   not the customer's call.

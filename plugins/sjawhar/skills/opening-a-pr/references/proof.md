@@ -39,7 +39,7 @@ Report what you ran, what you saw, and every defect.
 
 ## Merge-ready
 
-- The PR links the pre-merge proof. Without the link, do not arm auto-merge.
+- The PR links the pre-merge proof of each scenario that can run before the merge, and holds a complete `POST-DEPLOY` row for each that cannot. Without them, do not arm auto-merge.
 - A scenario that can run before the merge and has not, or any open finding backed by a file, a command output or a trace, blocks readiness and merge. A scenario only the deployment shows does not, once the PR names its post-deployment check, expected result and job: that is not deferral.
 - Surface not reachable: report "not merge-ready, verification blocked on X" with the failed command, do not open the PR for review, build the surface and run the scenario again.
 - Do not ask Sami to drop a scenario or to accept a proxy for one. A blocker that survives that work goes to him as a pre-merge decision.
