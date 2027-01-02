@@ -12,6 +12,15 @@ providers:
         contextWindow: 915000
       gpt-6.3-astra:
         contextWindow: 915000
+      # sami-devbox-model-routes adds these four; a row it wrote before holds 922000, where OpenAI refused a request.
+      gpt-6.1-sol-flex:
+        contextWindow: 915000
+      gpt-6.1-sol-flex-only:
+        contextWindow: 915000
+      gpt-6.2-sol-daybreak:
+        contextWindow: 915000
+      gpt-6.3-astra-daybreak:
+        contextWindow: 915000
   anthropic:
     modelOverrides:
       claude-opus-5:

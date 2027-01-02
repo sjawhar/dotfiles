@@ -22,21 +22,22 @@ for id in gpt-6.1-sol-flex gpt-6.1-sol-flex-only; do
         (select([.providers.openai.models[]? | select(.id == strenv(ID))] | length == 0)
             | .providers.openai.models) += [{
                 "id": strenv(ID), "name": strenv(ID), "api": "openai-responses", "baseUrl": strenv(URL),
-                "reasoning": true, "input": ["text", "image"], "contextWindow": 922000, "maxTokens": 128000,
+                "reasoning": true, "input": ["text", "image"], "maxTokens": 128000,
                 "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
                 "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}}]
     ' "$tmp/models.yml"
-    ID="$id" yq -i '(.providers.openai.models[] | select(.id == strenv(ID)) | .contextWindow) = 922000' "$tmp/models.yml"
+    ID="$id" yq -i '(.providers.openai.models[] | select(.id == strenv(ID)) | .contextWindow) = 915000' "$tmp/models.yml"
 done
 while read -r id input cost; do
     ID="$id" INPUT="$input" COST="$cost" URL="$url" yq -i '
         (select([.providers.openai.models[]? | select(.id == strenv(ID))] | length == 0)
             | .providers.openai.models) += [{
                 "id": strenv(ID), "name": strenv(ID), "api": "openai-responses", "baseUrl": strenv(URL),
-                "reasoning": true, "input": (strenv(INPUT) | split(",")), "contextWindow": 922000,
+                "reasoning": true, "input": (strenv(INPUT) | split(",")),
                 "maxTokens": 128000, "cost": (strenv(COST) | from_json),
                 "thinking": {"mode": "effort", "efforts": ["low", "medium", "high", "xhigh", "max"]}}]
     ' "$tmp/models.yml"
+    ID="$id" yq -i '(.providers.openai.models[] | select(.id == strenv(ID)) | .contextWindow) = 915000' "$tmp/models.yml"
 done <<'EOF'
 gpt-6.2-sol-daybreak text {"input":2,"output":10,"cacheRead":0.1,"cacheWrite":2.5}
 gpt-6.3-astra-daybreak text,image {"input":8,"output":40,"cacheRead":0.4,"cacheWrite":10}
