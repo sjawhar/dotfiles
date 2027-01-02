@@ -9,7 +9,7 @@ The lines each kind of lane needs on top of `SKILL.md`. In each of these briefs:
 
 - Brief it skeptical: the work is broken until the tester runs the shipped code path of each affected behaviour and sees the expected result, with a control that fails when the fault is put back. A focused test or CI run counts when it drives that path; a test that mocks what changed does not. Use staging only when the fault needs a condition a lower level lacks: identity, data, deploy order, or a required service or runtime. Never prove it in production.
 - On a defect, the tester writes the failing test itself. The resumed implementer's brief says "make the tester's red test pass; do not modify it", and the handoff marks tester-written tests as such.
-- Ask for a verdict per item: RAN, BLOCKED or PARTIAL, never a bare pass or fail. PARTIAL means the check touched the path but asserted something adjacent, so it is not a pass. Carry each row's verdict into a re-dispatch.
+- Ask for a verdict per item: RAN, BLOCKED, POST-DEPLOY or PARTIAL, never a bare pass or fail. POST-DEPLOY is for behaviour only the deployment shows: the tester names the post-deployment check, its expected result and the job that runs it. PARTIAL means the check touched the path but asserted something adjacent, so it is not a pass. Carry each row's verdict into a re-dispatch.
 - Give a stop condition, e.g. "if container creation hangs for more than 2 minutes, report that item BLOCKED with the command and what you saw; do not retry in a loop".
 
 ## Reviewer, gate or pair lane
