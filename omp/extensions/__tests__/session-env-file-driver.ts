@@ -2,6 +2,8 @@ import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import sessionEnv from "../session-env";
 
+Bun.plugin({ name: "omp's procmgr", setup: build => build.module("@oh-my-pi/pi-utils/procmgr", () => ({ loader: "object", exports: { refreshShellConfigCache: () => {} } })) });
+
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 type State = { id?: string; file?: string };
 type Step =

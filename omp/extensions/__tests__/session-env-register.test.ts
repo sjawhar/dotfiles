@@ -51,7 +51,8 @@ beforeEach(() => {
 			`status) cat '${home}/status.json' 2>/dev/null || echo null ;;`,
 			"revoke|cancel)",
 			`	printf '%s @ %s\\n' "$*" "$OMP_SESSION_ID" >> '${calls}'`,
-			'	if [ -n "$FAKE_END_ERR" ] && [ "${FAKE_END_ONLY:-$1}" = "$1" ]; then printf \'%s\\n\' "$FAKE_END_ERR" >&2; exit 1; fi',
+			'	err="$FAKE_END_ERR"; [ "$1" != revoke ] || err="${FAKE_REVOKE_ERR:-$err}"',
+			'	if [ -n "$err" ] && [ "${FAKE_END_ONLY:-$1}" = "$1" ]; then printf \'%s\\n\' "$err" >&2; exit 1; fi',
 			"	;;",
 			"esac",
 			"",
@@ -77,9 +78,10 @@ afterEach(async () => {
 	rmSync(home, { recursive: true, force: true });
 });
 
-type Started = { id: string | null; stderr: string };
+type Session = string | { id: string };
+type Started = { id: string | null; bashSaw?: string | null; stderr: string };
 async function start(
-	ctx: { kind: "main" | "sub"; file: string; starts?: number; pauseMs?: number; switches?: string[] },
+	ctx: { kind: "main" | "sub"; file: Session; starts?: number; pauseMs?: number; switches?: Session[]; bashFirst?: boolean },
 	extraEnv: Record<string, string>,
 ): Promise<Started> {
 	const env: Record<string, string | undefined> = { ...process.env, HOME: home, PATH: `${fakeBin}:${process.env.PATH ?? ""}` };
@@ -106,8 +108,8 @@ async function start(
 	});
 	const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
 	if (code !== 0) throw new Error(`driver exited ${code}: ${err}`);
-	const exported = JSON.parse(out) as { id: string | null; said: string };
-	return { id: exported.id, stderr: [exported.said, err].join("\n") };
+	const exported = JSON.parse(out) as { id: string | null; bashSaw?: string | null; said: string };
+	return { id: exported.id, bashSaw: exported.bashSaw, stderr: [exported.said, err].join("\n") };
 }
 
 function logged(): string[] {
@@ -232,6 +234,11 @@ describe("a host omp session names itself to the secrets helper", () => {
 		expect(lines[0]).toContain(`~/.dotfiles/shims/omp --resume ${ROOT}`);
 		expect(lines[0]).toContain(refusal);
 	});
+
+	test("aUserShellCommandSentBeforeTheSessionStartsGetsItsIdInItsShell", async () => {
+		const started = await start({ kind: "main", file: transcript, bashFirst: true }, {});
+		expect(started.bashSaw).toBe(ROOT);
+	});
 });
 
 describe("a switch ends the broker grants of the session it left", () => {
@@ -288,11 +295,36 @@ describe("a switch ends the broker grants of the session it left", () => {
 		expect(ended()).toEqual([]);
 	});
 
+	test("inABoxEachSwitchEndsEveryItemOfTheBoxsEnrollment", async () => {
+		brokerHolds(ROOT);
+		await start(
+			{ kind: "main", file: transcript, switches: [otherTranscript, transcript] },
+			{ AGENTBOX_BOX: "agentbox-0123456789ab", AGENTBOX_RUNNER_PID: String(process.pid), FAKE_IDENTITY_SOURCE: "key-dir: AGENT_SECRETS_KEY_DIR" },
+		);
+		const each = [`cancel p-${ROOT} @ ${ROOT}`, `revoke g-${ROOT} @ ${ROOT}`];
+		expect(ended()).toEqual([...each, ...each].sort());
+	});
+
+	test("aNestedOmpWithNoTranscriptEndsNoneOfItsParentsItems", async () => {
+		brokerHolds(ROOT);
+		await start({ kind: "main", file: { id: "in-memory-1" }, switches: [{ id: "in-memory-2" }] }, { OMP_SESSION_ID: ROOT, FAKE_IDENTITY_SOURCE: "sign-in: person@example.com" });
+		expect(ended()).toEqual([]);
+	});
+
 	test("saysWhatToRunWhenTheBrokerRefuses", async () => {
 		brokerHolds(ROOT);
 		const started = await start({ kind: "main", file: transcript, switches: [otherTranscript] }, { FAKE_END_ERR: "agent-secrets: broker unreachable" });
-		expect(started.stderr).toContain(`could not end grant g-${ROOT} of session ${ROOT} (agent-secrets: broker unreachable); from your own shell, run \`agent-secrets grant list\``);
+		expect(started.stderr).toContain(`could not end grant g-${ROOT} of session ${ROOT} (agent-secrets: broker unreachable); from your own shell, run \`agent-secrets grant revoke g-${ROOT}\``);
+		expect(started.stderr).toContain(
+			`could not cancel pending request p-${ROOT} of session ${ROOT} (agent-secrets: broker unreachable); in this omp, run \`!OMP_SESSION_ID=${ROOT} agent-secrets cancel p-${ROOT}\``,
+		);
 		expect(started.stderr).not.toContain("session-env: ended");
+		writeFileSync(path.join(home, "status.json"), JSON.stringify({ grant_id: "g-approved" }));
+		const approved = await start(
+			{ kind: "main", file: transcript, switches: [otherTranscript] },
+			{ FAKE_END_ERR: "agent-secrets cancel: CONFLICT: not pending", FAKE_REVOKE_ERR: "agent-secrets revoke: broker unreachable" },
+		);
+		expect(approved.stderr).toContain(`could not end grant g-approved (approved from pending request p-${ROOT}) of session ${ROOT} (agent-secrets revoke: broker unreachable)`);
 	});
 
 	test("endsTheGrantARequestBecameBeforeItsCancel", async () => {
