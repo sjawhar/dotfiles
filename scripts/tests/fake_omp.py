@@ -2,7 +2,8 @@
 installers/omp.sh and of its call from scripts/dotfiles-sync, and the data and readers those tests
 share. write() puts the fake at a path as an executable Python script.
 
-It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that release:
+It models what Oh My Pi 18.18.6 (the pin of mise.toml when this fake was written) does, as measured
+on that release:
 
 - `plugin marketplace list` prints the text of the pin: "No marketplaces configured", or
   "Configured Marketplaces:" and one `  <name>  <source>` line for each registration, in the order

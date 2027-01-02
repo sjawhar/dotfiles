@@ -205,7 +205,10 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
      another commit than the catalog's pin, and report a failure when the upgrade leaves it there.
      The two are compared as equal strings, since commits have no order. A record whose version
      is not seven hexadecimal characters (a version from the package's own manifest) gets no
-     upgrade, since no upgrade could make it name the commit.
+     upgrade and no report: such a record does not say which commit the package came from, so the
+     step could not tell an upgrade that reached the pin from one that did not. Likewise, once the
+     catalog entry gives a version, ghost-wispr has neither a pin nor a lock entry, and the step
+     leaves it alone until it gets a lock entry.
    - A manifest-only release requires the replacement plugin to be installed and active before
      either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
      downloads and their registrations. If it cannot confirm or restore a download, it keeps the

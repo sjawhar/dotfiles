@@ -6,9 +6,10 @@ alone; without it the skill falls back to localhost, which serves nothing. A ses
 the variable from its launcher. On a machine of these dotfiles, scripts/ghost-wispr-host prints the
 address that this machine's own Tailscale client knows for the unit: the MagicDNS name of the peer
 called ghost-wispr on this machine's tailnet. It prints nothing when the machine has no Tailscale
-client, the client does not answer, or the tailnet holds no such peer, so no launcher sets a wrong
-address. scripts/agent-session (every host launcher) and session_env in scripts/agentbox (every box)
-export what it prints. A value the caller set is kept, and the helper is not run for it.
+client, the client does not answer or is not running, MagicDNS is off, or the tailnet holds no such
+peer, so no launcher sets a wrong address. scripts/agent-session (every host launcher) and
+session_env in scripts/agentbox (every box) export what it prints. A value the launcher's env file or
+the caller set is kept, the env file's first, and the helper is not run for it.
 
 Technique: a stand-in `tailscale` on PATH answers `status --json` with a fixture, so no case needs
 a tailnet. "No Tailscale client" is the test's own PATH with each directory that holds a tailscale
@@ -46,17 +47,26 @@ def executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def status(*peers: str, suffix: str = SUFFIX) -> dict[str, object]:
-    """`tailscale status --json` of a machine whose tailnet has the MagicDNS suffix SUFFIX and the
-    peers whose DNS names are PEERS, each with its final dot as Tailscale prints it."""
-    return {
-        "MagicDNSSuffix": suffix,
+def status(*peers: str, suffix: str = SUFFIX, magic_dns: bool = True, state: str = "Running",
+           connected: bool = True, legacy: bool = True) -> dict[str, object]:
+    """`tailscale status --json` in the shape of Tailscale's ipn/ipnstate Status: the client in
+    STATE, on a tailnet whose MagicDNS suffix is SUFFIX with MagicDNS on or off, and the peers whose
+    DNS names are PEERS, each with its final dot as Tailscale prints it. CurrentTailnet, which holds
+    the suffix even where MagicDNS is off, is absent when the client is not CONNECTED; LEGACY adds
+    the deprecated top-level copy of the suffix."""
+    data: dict[str, object] = {
+        "BackendState": state,
         "Self": {"HostName": "devbox", "DNSName": f"devbox.{suffix}."},
         "Peer": {
             f"nodekey:{index}": {"HostName": name.partition(".")[0], "DNSName": name, "Online": True}
             for index, name in enumerate(peers)
         },
     }
+    if legacy:
+        data["MagicDNSSuffix"] = suffix
+    if connected:
+        data["CurrentTailnet"] = {"Name": "example.org", "MagicDNSSuffix": suffix, "MagicDNSEnabled": magic_dns}
+    return data
 
 
 def path_without_tailscale(root: Path) -> str:
@@ -133,18 +143,28 @@ class GhostWisprHost(unittest.TestCase):
                               capture_output=True, text=True, timeout=60, check=False)
 
     def test_the_peer_named_ghost_wispr_on_this_tailnet_is_the_address(self) -> None:
-        self.tailnet.answer(status(f"other.{SUFFIX}.", f"ghost-wispr.{SUFFIX}."))
-        run = self.run_helper()
-        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, f"{WANT}\n", ""))
+        for case, data in (
+            ("as Tailscale prints it", status(f"other.{SUFFIX}.", f"ghost-wispr.{SUFFIX}.")),
+            ("without the deprecated top-level suffix", status(f"ghost-wispr.{SUFFIX}.", legacy=False)),
+        ):
+            with self.subTest(case):
+                self.tailnet.answer(data)
+                run = self.run_helper()
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (0, f"{WANT}\n", ""))
 
     def test_no_address_where_the_tailnet_cannot_name_the_unit(self) -> None:
+        unit = f"ghost-wispr.{SUFFIX}."
         cases: dict[str, dict[str, object] | None] = {
             "no such peer": status(f"other.{SUFFIX}."),
-            "no peers at all": {"MagicDNSSuffix": SUFFIX, "Self": {"DNSName": f"devbox.{SUFFIX}."}},
+            "no peers at all": {key: value for key, value in status().items() if key != "Peer"},
             "a unit of another tailnet": status("ghost-wispr.elsewhere.example."),
             "a longer name that starts the same": status(f"ghost-wispr-2.{SUFFIX}."),
-            "MagicDNS off": status(f"ghost-wispr.{SUFFIX}.", suffix=""),
+            "MagicDNS off": status(unit, magic_dns=False),
+            "no MagicDNS suffix": status(unit, suffix=""),
             "a suffix that is no DNS name": status("ghost-wispr.a b/c.", suffix="a b/c"),
+            "client stopped, its last peers still listed": status(unit, state="Stopped"),
+            "client logged out": status(unit, state="NeedsLogin"),
+            "connected to no tailnet": status(unit, connected=False),
             "tailscaled not running": None,
         }
         for case, data in cases.items():
@@ -214,6 +234,15 @@ class AgentSessionGhostWisprHost(unittest.TestCase):
         self.assertEqual(self.launch(), KEPT)
         self.assertEqual(self.tailnet.asked(), [])
 
+    def test_the_env_files_value_wins_over_the_callers(self) -> None:
+        self.tailnet.answer(status(f"ghost-wispr.{SUFFIX}."))
+        env_file = self.config / "agent-session" / "env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text(f"export {NAME}={KEPT}\n", encoding="utf-8")
+        env_file.chmod(0o600)
+        self.assertEqual(self.launch(given={NAME: "https://caller.example"}), KEPT)
+        self.assertEqual(self.tailnet.asked(), [])
+
     def test_no_variable_where_the_tailnet_cannot_name_the_unit(self) -> None:
         for case, client, data in (
             ("no Tailscale client", False, status(f"ghost-wispr.{SUFFIX}.")),
@@ -265,6 +294,15 @@ class AgentboxSessionEnvGhostWisprHost(unittest.TestCase):
         env_file.write_text(f"export {NAME}={KEPT}\n", encoding="utf-8")
         env_file.chmod(0o600)
         self.assertEqual(self.session_env(), [f"{NAME}={KEPT}"])
+        self.assertEqual(self.tailnet.asked(), [])
+
+    def test_the_env_files_value_wins_over_the_launchers_and_is_the_one_value(self) -> None:
+        self.tailnet.answer(status(f"ghost-wispr.{SUFFIX}."))
+        env_file = self.root / "config" / "agent-session" / "env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text(f"export {NAME}={KEPT}\n", encoding="utf-8")
+        env_file.chmod(0o600)
+        self.assertEqual(self.session_env(given={NAME: "https://caller.example"}), [f"{NAME}={KEPT}"])
         self.assertEqual(self.tailnet.asked(), [])
 
     def test_no_variable_where_the_tailnet_cannot_name_the_unit(self) -> None:
