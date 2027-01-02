@@ -1226,7 +1226,7 @@ ensure_network() {
 ensure_box_dns() {
     "$DOTFILES_DIR/scripts/on-google-vm" 2>/dev/null || return 0
     [[ "$(awk '$1 == "nameserver" { print $2 }' "$HOST_RESOLV_CONF" 2>/dev/null)" == 127.0.0.53 ]] || return 0
-    local lock want="[Resolve]
+    local lock restarted="" want="[Resolve]
 DNSStubListenerExtra=$NETWORK_GATEWAY"
     mkdir -p "$RUN_BASE"
     exec {lock}>>"$RUN_BASE/box-dns.lock" || die "cannot open $RUN_BASE/box-dns.lock; no box was started"
@@ -1240,16 +1240,19 @@ DNSStubListenerExtra=$NETWORK_GATEWAY"
         fi
         sudo -n systemctl restart systemd-resolved \
             || die "systemd-resolved did not restart to load $BOX_DNS_DROP_IN (journalctl -u systemd-resolved); no box was started"
-        echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
+        restarted=1
     fi
     exec {lock}>&-
     wait_for resolved_answers_on_gateway \
         || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53, which $BOX_DNS_DROP_IN asks of it (journalctl -u systemd-resolved); no box was started"
+    [[ -z "$restarted" ]] || echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
     BOX_DNS_ARGS=(--dns "$NETWORK_GATEWAY")
 }
 
 resolved_answers_on_gateway() {
-    sudo -n ss -Hlnup 'sport = :53' 2>/dev/null | grep -F " $NETWORK_GATEWAY:53 " | grep -qF '(("systemd-resolve",'
+    local sockets
+    sockets="$(sudo -n ss -Hlnutp 'sport = :53' 2>/dev/null | grep -F " $NETWORK_GATEWAY:53 ")" || return 1
+    grep -q '^udp ' <<<"$sockets" && grep -q '^tcp ' <<<"$sockets" && ! grep -vqF '(("systemd-resolve",' <<<"$sockets"
 }
 
 start_unit() {

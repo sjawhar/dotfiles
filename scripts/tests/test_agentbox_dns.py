@@ -80,13 +80,14 @@ fi
 cp "$AGENTBOX_DNS_DROP_IN" "$STUB_RESOLVED_LOADED" 2>/dev/null || true
 """
 SS_STUB = r"""
-if [[ -n "${STUB_OTHER_LISTENER:-}" ]]; then
-    printf 'UNCONN 0      0      %s:53 0.0.0.0:* users:(("dnsmasq",pid=7,fd=4))\n' "$STUB_GATEWAY"
-    exit 0
-fi
-[[ -z "${STUB_RESOLVED_SILENT:-}" ]] || exit 0
-address="$(sed -n 's/^DNSStubListenerExtra=//p' "$STUB_RESOLVED_LOADED" 2>/dev/null)"
-[[ -z "$address" ]] || printf 'UNCONN 0      0      %s:53 0.0.0.0:* users:(("systemd-resolve",pid=9,fd=20))\n' "$address"
+loaded="$(sed -n 's/^DNSStubListenerExtra=//p' "$STUB_RESOLVED_LOADED" 2>/dev/null)"
+[[ -z "${STUB_RESOLVED_SILENT:-}" ]] || loaded=""
+line() { printf '%s   %s 0      0      %s:53 0.0.0.0:* users:(("%s",pid=%s,fd=4))\n' "$@"; }
+if [[ -n "${STUB_OTHER_LISTENER:-}" ]]; then line udp UNCONN "$STUB_GATEWAY" dnsmasq 7
+elif [[ -n "$loaded" ]]; then line udp UNCONN "$loaded" systemd-resolve 9; fi
+if [[ -n "${STUB_OTHER_TCP_LISTENER:-}" ]]; then line tcp LISTEN "$STUB_GATEWAY" dnsmasq 7
+elif [[ -n "$loaded" ]]; then line tcp LISTEN "$loaded" systemd-resolve 9; fi
+exit 0
 """
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
@@ -225,10 +226,12 @@ class AgentboxDns(unittest.TestCase):
         self.assertEqual(self.resolver_calls(self.systemctl_args), ["restart systemd-resolved"] * 2)
 
     def test_no_box_starts_when_another_program_listens_on_the_gateway(self) -> None:
-        result = self.launch(STUB_OTHER_LISTENER="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{GATEWAY}:53", result.stderr)
-        self.assertFalse(self.run_args.exists(), "a box was started with another program as its resolver")
+        for listener in ("STUB_OTHER_LISTENER", "STUB_OTHER_TCP_LISTENER"):
+            with self.subTest(listener=listener):
+                result = self.launch(**{listener: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{GATEWAY}:53", result.stderr)
+                self.assertFalse(self.run_args.exists(), "a box was started with another program as its resolver")
 
     def test_two_boxes_that_start_at_once_restart_resolved_once(self) -> None:
         """Both launches find no drop-in. Each would write it and restart resolved unless one lock
