@@ -20,8 +20,7 @@ Every test here is one of the conditions the spec says this must ship under:
 plus the walking rules: a symlink and a mount are never followed, and an entry becomes a
 removal candidate only when all three conditions hold at once.
 
-Envoy is a local /v1/sessions endpoint, read through this checkout's scripts/envoy with a stand-in
-for the credential command it asks (envoy_cli_stub).
+Envoy reads a local session fixture with the same CLI that the reaper launches.
 """
 
 import json
@@ -35,7 +34,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from envoy_cli_stub import MINTED, NO_CREDENTIAL, PROOF, envoy_cli_env
+from scripts.tests.envoy_cli_stub import Broker, MINTED, envoy_cli_env, envoy_executable
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "session-scratch-reap"
 LIVE = "01a18385-f8c8-74a9-b6ff-694fb5fe87a7"
@@ -56,11 +55,12 @@ class FakeEnvoy:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 requests.append((self.path, self.headers.get("Authorization", ""), self.headers.get("DPoP", "")))
-                if not self.path.endswith("/v1/sessions"):
+                if self.path.split("?", 1)[0] != "/v1/sessions":
                     self.send_error(404)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Envoy-Total", str(len(rows)))
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -90,6 +90,7 @@ class TmpRootTest(unittest.TestCase):
         self.addCleanup(self.envoy.close)
         self.stubs = Path(tempfile.mkdtemp(prefix="tmp-reap-credential-"))
         self.addCleanup(shutil.rmtree, self.stubs, ignore_errors=True)
+        (self.stubs / "envoy").symlink_to(envoy_executable())
 
     def entry(self, name, owner=None, age_days=30, size=16):
         """One top-level entry: a directory, a file in it, and an OWNER when one is given."""
@@ -117,6 +118,7 @@ class TmpRootTest(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             env={
                 **os.environ,
+                "PATH": f"{self.stubs}:{os.environ['PATH']}",
                 "TMP_REAP_ROOT": str(root or self.root),
                 **envoy_cli_env(self.stubs, self.envoy.url if envoy is None else envoy),
                 "TMP_REAP_IDLE_DAYS": "7",
@@ -188,36 +190,35 @@ class TmpRootTest(unittest.TestCase):
         self.assertIn("1 with a live owner", self.summary(out))
 
     def test_the_read_carries_the_users_broker_credential(self):
-        """dispatch://INFRA-7414: the reaper read GET /v1/sessions itself, with no credential. Through
-        the user's Envoy CLI the read carries the credential `dispatch envoy-credential` mints for it,
-        and still decides who is live."""
         live = self.entry("live-lane", owner=LIVE)
         going = self.entry("gone-lane", owner=DEAD)
-        out = self.run_reaper()
-        self.assertEqual(self.envoy.requests, [("/v1/sessions", f"DPoP {MINTED}", PROOF)])
+        broker = Broker(self.stubs, [])
+        self.addCleanup(broker.close)
+        out = self.run_reaper(**broker.env)
+        [(path, authorization, proof)] = self.envoy.requests
+        self.assertEqual(path, "/v1/sessions?include=unresponsive")
+        self.assertEqual(authorization, f"DPoP {MINTED}")
+        self.assertTrue(proof)
         self.assertIn(f"keep {live} (its owner {LIVE} is live on this box)", out)
         self.assertIn(f"would remove {going}", out)
 
-    def test_a_machine_with_no_credential_reads_bare_and_says_why(self):
-        """The control of the test above: the credential command finds no credential at all (exit 3),
-        so the CLI reads as it did before, bare, says why, and the read still decides."""
+    def test_a_machine_with_no_credential_still_reads_the_sessions(self):
         live = self.entry("live-lane", owner=LIVE)
-        done = self.reap(STUB_CREDENTIAL_EXIT="3")
-        self.assertEqual(self.envoy.requests, [("/v1/sessions", "", "")])
+        done = self.reap()
+        [(_, authorization, proof)] = self.envoy.requests
+        self.assertEqual((authorization, proof), ("", ""))
         self.assertIn(f"keep {live} (its owner {LIVE} is live on this box)", done.stdout)
-        self.assertIn(f"session-scratch-reap: envoy ps: dispatch envoy-credential: {NO_CREDENTIAL}", done.stderr)
-        self.assertIn(f"session-scratch-reap: envoy ps: envoy: GET {self.envoy.url}/v1/sessions carries no credential",
-                      done.stderr)
 
     def test_a_credential_that_cannot_be_minted_keeps_everything(self):
-        """The other control: a credential exists and cannot be minted (exit 1), so nothing is read,
-        and every owner counts as live, as when Envoy does not answer."""
         entry = self.entry("dead-lane", owner=DEAD)
-        done = self.reap(STUB_CREDENTIAL_EXIT="1")
+        broker = Broker(self.stubs, [], after=1)
+        self.addCleanup(broker.close)
+        done = self.reap(**broker.env)
         self.assertEqual(self.envoy.requests, [])
         self.assertIn("every OWNER counts as live this run", done.stdout)
         self.assertNotIn(f"would remove {entry}", done.stdout)
-        self.assertIn(f"the credential for GET {self.envoy.url}/v1/sessions could not be minted", done.stderr)
+        self.assertIn("NOT_SIGNED_IN", done.stderr)
+
 
     def test_a_process_standing_in_it_keeps_it(self):
         entry = self.entry("held-lane", owner=DEAD)

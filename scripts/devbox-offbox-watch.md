@@ -226,7 +226,7 @@ post fleet-alert could not make, and a message Envoy refuses, is written to
 `~/.local/state/devbox-offbox-watch/undelivered/<time>-<kind>.txt` on sami-rocqperf, and the
 journal says so.
 
-A role is read before it is told: `envoy role --json <role>`, Envoy's own role record, as the fan
+A role is read before it is told: `envoy role view <role> --json`, Envoy's own role record, as the fan
 watch reads it. A holder whose `holder_state` is `live` hears the notice. A role that no live
 session holds (the listener's 404 `unclaimed` or `holder_lapsed`, or a holder in another state)
 sends it to the holder of `superfan-cloud`, the cloud fan, which owns this watch and the box's

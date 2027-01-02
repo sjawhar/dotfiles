@@ -25,7 +25,7 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 
-from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
+from scripts.tests.envoy_cli_stub import Listener, envoy_cli_env, envoy_executable
 from gcloud_stub import calls as gcloud_calls
 from gcloud_stub import gcloud_env, published, refusals
 
@@ -284,10 +284,11 @@ class DailySweeps(unittest.TestCase):
                 credential = self.root / f"credential-{code}"
                 credential.mkdir()
                 route = envoy_cli_env(credential, listener.url)
-                probe = subprocess.run([str(ENVOY_CLI), "notify", "--message-file", "-", "notifications.role.probe"],
+                probe = subprocess.run([envoy_executable(), "topic", "publish", "notifications.role.probe", "--message-file", "-"],
                                        input="probe", env={**os.environ, **route}, capture_output=True, text=True,
                                        timeout=60, check=False)
-                self.assertEqual([path for path, _ in listener.posts], ["/v1/messages/publish"], probe.stderr)
+                self.assertTrue(listener.posts, probe.stderr)
+                self.assertEqual({path for path, _ in listener.posts}, {"/v1/messages/publish"})
                 listener.posts.clear()
                 self.gcloud = self.root / f"gcloud-{code}"
                 r = self.freed_nothing_for_three_days(XDG_STATE_HOME=str(self.root / f"state-{code}"),

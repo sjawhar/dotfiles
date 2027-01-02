@@ -3,7 +3,6 @@ set -euo pipefail
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 # shellcheck source=devbox/mounts-below.sh
 source "$here/mounts-below.sh"
-envoy_cli="$here/../scripts/envoy"
 
 mode=session
 dry=""
@@ -98,12 +97,12 @@ entry_owner() {
 live_session_ids() {
     local said status=0 line last=""
     said="$(mktemp)"
-    timeout "${TMP_REAP_ENVOY_SECONDS:-60}" "$envoy_cli" ps --json --sub-agents 2>"$said" |
+    timeout "${TMP_REAP_ENVOY_SECONDS:-60}" envoy session list --all --json --subagents 2>"$said" |
         python3 -c '
 import json, sys
 
 host = sys.argv[1].split(".")[0]
-rows = json.load(sys.stdin)
+rows = json.load(sys.stdin)["items"]
 if not isinstance(rows, list):
     raise SystemExit(1)
 for row in rows:
@@ -116,11 +115,11 @@ for row in rows:
     while IFS= read -r line; do
         [[ -n "${line//[[:space:]]/}" ]] || continue
         last="$line"
-        ((status != 0)) || echo "session-scratch-reap: envoy ps: $line" >&2
+        ((status != 0)) || echo "session-scratch-reap: Envoy session list: $line" >&2
     done <"$said"
     rm -f -- "$said"
     if ((status != 0)) && [[ -n "$last" ]]; then
-        echo "session-scratch-reap: envoy ps: $last" >&2
+        echo "session-scratch-reap: Envoy session list: $last" >&2
     fi
     return "$status"
 }

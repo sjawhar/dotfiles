@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -316,21 +317,25 @@ STALL_REFUSAL_KEY = f"devbox-offbox-watch/sami-devbox/refuse-stall/{SESSION}"
 OTHER = "01a1b0b0-0000-7000-8000-000000000002"
 ENVOY_STUB = r"""#!/bin/bash
 printf '%s\n' "$*" >>"$STUB_ENVOY_RECORD"
-case "$1" in
-  role)
+case "$1 $2" in
+  'role view')
+    [ "$4" = --json ] || exit 2
     read -r _ holder state < <(grep -- "^$3 " <<<"${STUB_ENVOY_ROLES:-}")
     if [ -n "$holder" ]; then
-      printf '{\n  "role": "%s",\n  "holder": "%s",\n  "state": "%s",\n  "holder_state": "%s"\n}\n' \
-        "$3" "$holder" "$state" "$state"
+      printf '{"role":"%s","holder":"%s","holder_state":"%s"}\n' "$3" "$holder" "$state"
       exit 0
     fi
-    status="${STUB_ENVOY_ROLE_REFUSAL:-404}"
-    body='{"error":"upstream unavailable"}'
-    [ "$status" = 404 ] && body='{"error":"no holder","reason":"unclaimed"}'
-    printf 'envoy: Envoy at http://127.0.0.1:9020 failed GET /v1/roles/%s: %s\ncurl: (22) The requested URL returned error: %s\n' \
-      "$3" "$body" "$status" >&2
+    if [ "${STUB_ENVOY_ROLE_REFUSAL:-404}" = 404 ]; then
+      printf '{"code":"ROLE_NOT_HELD","detail":"The role %s has no live holder (unclaimed)."}\n' "$3" >&2
+    else
+      printf '{"code":"SERVER_REFUSED","detail":"upstream unavailable"}\n' >&2
+    fi
     exit 1 ;;
-  send) cat >/dev/null; printf '{"event_id": "e1", "topic": "notifications.agent.%s"}\n' "${!#}" ;;
+  'session send')
+    [ "$4 $5 $6" = '--message-file - --json' ] || exit 2
+    cat >/dev/null
+    printf '{"event_id":"e1","topic":"notifications.agent.%s"}\n' "$3" ;;
+  *) exit 2 ;;
 esac
 """
 
@@ -352,7 +357,7 @@ def stand_ins(directory: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, P
     envoy.chmod(0o755)
     record = directory / "envoy.calls"
     monkeypatch.setenv("STUB_ENVOY_RECORD", str(record))
-    monkeypatch.setattr(watch, "ENVOY", envoy)
+    monkeypatch.setenv("PATH", str(directory), prepend=os.pathsep)
     return gcloud, record
 
 
@@ -452,7 +457,7 @@ def test_an_owner_given_as_a_session_id_hears_box_notices_over_envoy(
     monkeypatch.setenv("BOX_HEALTH_OWNER", owner)
     stalled_pass(tmp_path, monkeypatch)
     assert published(gcloud) == []
-    assert record.read_text().splitlines() == [f"send --source envoy --message-file - {owner}"]
+    assert record.read_text().splitlines() == [f"session send {owner} --message-file - --json"]
     assert not (tmp_path / "undelivered").exists()
 
 
@@ -504,7 +509,7 @@ def test_a_notice_meant_for_every_pass_is_posted_every_pass(
 
 FAN = "01a263d1-aa38-73ee-b58a-08e23149d24b"
 HOLDER = "01a23eca-35ba-70ea-88ae-91658b449b9e"
-UNHELD = "role lead-infra has no live holder (unclaimed); its notice goes to superfan-cloud instead"
+UNHELD = "role lead-infra is unavailable: The role lead-infra has no live holder (unclaimed). Its notice goes to superfan-cloud instead"
 
 
 def roles(monkeypatch: pytest.MonkeyPatch, *records: str) -> None:
@@ -528,7 +533,7 @@ def test_a_role_with_a_live_holder_hears_the_notice_itself(
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
     assert record.read_text().splitlines() == [
-        "role --json linux-baseline", f"send --source envoy --message-file - {HOLDER}"]
+        "role view linux-baseline --json", f"session send {HOLDER} --message-file - --json"]
     out = capsys.readouterr().out
     assert f"send to notifications.role.linux-baseline confirmed: e1 to notifications.agent.{HOLDER}" in out
     assert "has no live holder" not in out
@@ -546,7 +551,7 @@ def test_a_role_nobody_holds_sends_the_notice_to_superfan_cloud_and_says_so_once
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
     assert record.read_text().splitlines() == [
-        "role --json lead-infra", "role --json superfan-cloud", f"send --source envoy --message-file - {FAN}"]
+        "role view lead-infra --json", "role view superfan-cloud --json", f"session send {FAN} --message-file - --json"]
     out = capsys.readouterr().out
     assert [line.strip() for line in out.splitlines() if "has no live holder" in line] == [UNHELD]
     assert f"send to notifications.role.lead-infra confirmed: e1 to notifications.agent.{FAN}" in out
@@ -560,8 +565,8 @@ def test_a_holder_that_is_not_live_is_no_holder(
     roles(monkeypatch, f"lead-infra {OTHER} unresponsive", f"superfan-cloud {FAN} live")
     assert watch.Reporter(tmp_path, False, "sami-devbox").send(
         ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
-    assert record.read_text().splitlines()[-1] == f"send --source envoy --message-file - {FAN}"
-    assert (f"role lead-infra has no live holder (its holder {OTHER} is unresponsive); its notice goes to"
+    assert record.read_text().splitlines()[-1] == f"session send {FAN} --message-file - --json"
+    assert (f"role lead-infra is unavailable: its holder {OTHER} is unresponsive. Its notice goes to"
             f" superfan-cloud instead") in capsys.readouterr().out
 
 
@@ -571,10 +576,10 @@ def test_with_superfan_cloud_unheld_too_the_notice_is_kept_and_sent_to_nobody(
     roles(monkeypatch)
     assert not watch.Reporter(tmp_path, False, "sami-devbox").send(
         ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
-    assert record.read_text().splitlines() == ["role --json lead-infra", "role --json superfan-cloud"]
+    assert record.read_text().splitlines() == ["role view lead-infra --json", "role view superfan-cloud --json"]
     [kept] = (tmp_path / "undelivered").glob("*-restart.txt")
-    assert ("notifications.role.lead-infra: role lead-infra has no live holder (unclaimed), and neither"
-            " has superfan-cloud (unclaimed)") in kept.read_text()
+    assert "The role lead-infra has no live holder (unclaimed)." in kept.read_text()
+    assert "The role superfan-cloud has no live holder (unclaimed)." in kept.read_text()
 
 
 def test_a_role_read_that_failed_is_no_absence_and_sends_to_nobody(
@@ -586,7 +591,7 @@ def test_a_role_read_that_failed_is_no_absence_and_sends_to_nobody(
     monkeypatch.setenv("STUB_ENVOY_ROLE_REFUSAL", "500")
     assert not watch.Reporter(tmp_path, False, "sami-devbox").send(
         ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
-    assert record.read_text().splitlines() == ["role --json lead-infra"]
+    assert record.read_text().splitlines() == ["role view lead-infra --json"]
     out = capsys.readouterr().out
     assert "has no live holder" not in out
     assert "send to notifications.role.lead-infra failed: role lead-infra could not be read: exit 1:" in out
@@ -599,6 +604,6 @@ def test_a_session_that_two_targets_resolve_to_hears_the_notice_once(
     roles(monkeypatch, f"superfan-cloud {FAN} live")
     assert watch.Reporter(tmp_path, False, "sami-devbox").send(
         ["notifications.role.lead-infra", "notifications.role.superfan-cloud"], "restart", "RESTARTED UTIL")
-    assert [line for line in record.read_text().splitlines() if line.startswith("send ")] == [
-        f"send --source envoy --message-file - {FAN}"]
+    assert [line for line in record.read_text().splitlines() if line.startswith("session send ")] == [
+        f"session send {FAN} --message-file - --json"]
     assert not (tmp_path / "undelivered").exists()

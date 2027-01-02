@@ -389,13 +389,13 @@ class RestartReasons(SessionFileFixture):
             got = self.run_bash(f"cmd_restart {BOX}", waits)
             self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
             self.assertIn("not a regular file", got.stderr)
-            self.assertNotRegex(self.calls.read_text(encoding="utf-8"), "envoy send")
+            self.assertNotRegex(self.calls.read_text(encoding="utf-8"), "envoy session send")
 
         with self.subTest("the notice"):
             self.session_file()
             got = self.run_bash(f"cmd_restart {BOX}", waits)
             self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-            self.assertRegex(self.calls.read_text(encoding="utf-8"), rf"envoy send .*{SID}")
+            self.assertRegex(self.calls.read_text(encoding="utf-8"), rf"envoy session send .*{SID}")
             self.assertIn(SID, got.stdout)
 
         with self.subTest("a session id that no box's session file names"):
@@ -408,7 +408,7 @@ class RestartReasons(SessionFileFixture):
             self.set_lines("running", BOX, OTHER_BOX)
             got = self.run_bash(f"cmd_restart {BOX} {OTHER_BOX}", waits)
             self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
-            self.assertRegex(self.calls.read_text(encoding="utf-8"), rf"envoy send .*{SID}")
+            self.assertRegex(self.calls.read_text(encoding="utf-8"), rf"envoy session send .*{SID}")
             self.assertIn(OTHER_BOX, got.stderr)
 
     def in_box(self, runner_script: str, env: dict[str, str] | None = None,
@@ -513,7 +513,7 @@ prepare_box_session() {{ echo "prepare $*" >>"$STUB_CALLS"; }}
             got = self.run_bash(f"{stubs}restart_box {BOX} false", {**waits, "STORE": "1"})
             self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
             calls = self.calls.read_text(encoding="utf-8")
-            self.assertRegex(calls, rf"envoy send .*{SID}")
+            self.assertRegex(calls, rf"envoy session send .*{SID}")
             self.assertIn("run `agentbox restart` from your bash tool", calls)
             self.assertNotIn("move --self", calls)
             self.assertNotIn("prepare ", calls)

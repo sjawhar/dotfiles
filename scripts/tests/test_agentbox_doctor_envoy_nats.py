@@ -47,7 +47,15 @@ def run_check(
         if not link.is_symlink():
             link.symlink_to(bun)
         path = f"{bin_dir}:{path}"
-    env = {"HOME": str(file.parent), "PATH": path, "DOTFILES_DIR": str(dotfiles_dir), **route}
+    envoy_cli = shutil.which("envoy")
+    assert envoy_cli, "install the pinned Envoy binary before running the doctor tests"
+    bin_dir = file.parent / "envoy-bin"
+    bin_dir.mkdir(exist_ok=True)
+    link = bin_dir / "envoy"
+    if not link.is_symlink():
+        link.symlink_to(envoy_cli)
+    env = {"HOME": str(file.parent), "DOTFILES_DIR": str(dotfiles_dir), **route,
+           "PATH": f"{bin_dir}:{route.get('PATH', path)}"}
     script = (
         f'source "{AGENTBOX}"\n'
         + 'ok() { echo "ok   $*"; }; fail() { echo "FAIL $*"; }\n'
@@ -720,7 +728,6 @@ def run_listener_with_http_url_stub(tmp_path: Path, body: str) -> str:
     scripts = dotfiles / "scripts"
     scripts.mkdir(parents=True)
     (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
-    (scripts / "envoy").symlink_to(DOTFILES / "scripts" / "envoy")
     helper = scripts / "http-url"
     _ = helper.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     helper.chmod(0o700)

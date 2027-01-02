@@ -127,7 +127,11 @@ in_box() {
     out="$(secrets CERAMIC_API_KEY -- sh -c 'echo ${#CERAMIC_API_KEY}' 2>&1 | tail -1)"
     [[ "$out" =~ ^[0-9]+$ && "$out" -gt 0 ]] && ok "secrets: agent-tier CERAMIC_API_KEY resolves ($out characters)" || fail "secrets CERAMIC_API_KEY: $out"
 
-    out="$(ENVOY_MAX_TIME=5 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "Envoy API answers ($(jq length <<<"$out" 2>/dev/null) sessions)" || fail "Envoy API: $(head -1 <<<"$out")"
+    if out="$(timeout 5 "$DOTFILES_DIR/shims/envoy" session list --all --json 2>&1)"; then
+        ok "Envoy API answers ($(jq .total <<<"$out" 2>/dev/null) sessions)"
+    else
+        fail "Envoy API: $(head -1 <<<"$out")"
+    fi
     timeout 5 bash -c "exec 3<>/dev/tcp/envoy-hub.$TAILNET/4222" 2>/dev/null && ok "Envoy NATS envoy-hub.$TAILNET:4222 reachable" || fail "Envoy NATS envoy-hub.$TAILNET:4222 unreachable"
 
     got="$(DISPATCH_HOST="${DISPATCH_HOST:-omp}" DISPATCH_SESSION_ID="${DISPATCH_SESSION_ID:-$(cat /proc/sys/kernel/random/uuid)}" \

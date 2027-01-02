@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show jj repo status enriched with this machine's live agent sessions (from envoy ps).
+"""Show jj repo status enriched with this machine's live agent sessions (from Envoy).
 
 Usage:
   jj-agent-status                        # action-oriented summary (default)
@@ -13,9 +13,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-
-ENVOY = Path(__file__).resolve().parent / "envoy"
-
 
 def run(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -76,11 +73,11 @@ def gather(args, deep=False):
         if path:
             ws_paths[path] = name
 
-    ps = run([str(ENVOY), "ps", "--json", "--local"])
+    ps = run(["envoy", "session", "list", "--all", "--json", "--local"])
     sessions = []
     if ps:
         try:
-            sessions = json.loads(ps)
+            sessions = json.loads(ps)["items"]
         except json.JSONDecodeError:
             pass
 
