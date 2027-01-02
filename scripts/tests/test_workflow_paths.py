@@ -3,22 +3,25 @@
 A workflow whose trigger has a `paths` filter runs only for a change to a file the filter matches.
 The repository requires no status check, so a file the filter misses lets a change to it merge with
 that workflow never run. The test finds most of a workflow's inputs in the workflow itself
-(derived_inputs), so a step that starts to read another file needs no edit here:
-- each tracked file that a step's `run`, `with` or `working-directory` names, from the checkout root
-  or the step's working directory, and each tracked file under a directory one names (the directory
-  the guarded pytest step runs on, bun test's directory, npm's working directory);
-- the files of each local action the workflow uses (`uses: ./...`), and the files its steps name;
-  its run scripts run here with the inputs the caller gives (action_names), so a branch that an
-  input turns off (the pytest action's shards) adds nothing;
+(derived_inputs), so a step that starts to read another file needs no edit here. It reads the steps
+and never runs them:
+- each tracked file that a step's `run`, `with`, `env` or `working-directory` names, from the
+  checkout root or the step's working directory, and each tracked file under a directory one names
+  (the directory the guarded pytest step runs on, bun test's directory, npm's working directory);
+  every command in the text counts, whether or not a run would reach it;
+- each tracked file that a file the run script sources (`source` or `.`) names, and that file;
+- the files of each local action the workflow uses (`uses: ./...`), and the files its steps name with
+  the inputs the caller gives; ACTIONS lists, for each such action, what its steps do not name and
+  the paths it reaches only with an input (the pytest action's shards);
 - each tracked path that a Python script a step names holds as a whole string: the files
   scripts/plugin-pins-follow opens;
 - for a directory a step names that holds a package.json, each workspace above it or at it that
   npm or bun reads: that root's configuration and lock files, and each member's package.json;
 - for the pytest-guarded action, each file pytest collects from its directory and each file of the
-  checkout that pytest imports while it collects, from that collection, run here as the action runs it;
-- for a step that runs check_skill.py, each file of each skill directory the step passes to it (the
-  step's script runs here with uv replaced by a shell function that prints its arguments), and each
-  path that a SKILL.md there links, which check_skill.py fails on when it is gone;
+  checkout that pytest imports while it collects, from a pytest collection run as the action runs it;
+- for a step that runs check_skill.py, each file of each skill directory the step names, or that is
+  a child of a directory it names, and each path that a SKILL.md there links, which check_skill.py
+  fails on when it is gone;
 - the target of each symbolic link among those files, and the .gitattributes of each directory above
   an input, which the checkout applies to it.
 INPUTS lists by hand what no step names: the configuration files bun, npm, pytest and uv look for
@@ -32,7 +35,6 @@ run the scripts and shims from a copy of the whole checkout.
 from __future__ import annotations
 
 import ast
-import fnmatch
 import functools
 import json
 import os
@@ -43,7 +45,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import TypedDict, cast
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = ".github/workflows"
@@ -133,31 +136,24 @@ def pytest_collection_finish(session):
     with open(os.environ["WORKFLOW_PATHS_IMPORTED"], "w", encoding="utf-8") as out:
         out.write("".join(f"{name}\\n" for name in sorted(found)))
 '''
-# Runs before a local action's run script in action_names. A DEBUG trap writes each command the script reaches to
-# WORKFLOW_PATHS_TRACE and skips it, with status 0 (extdebug), unless it is a test, an assignment, a function call or a
-# builtin that only steers the script; functrace carries the trap into functions and command substitutions. With
-# WORKFLOW_PATHS_COMMANDS=fail, a command that is not on an absolute path runs instead, and fails, since PATH and the
-# working directory are empty, so the script takes the branch for a failed command.
-TRACE_PRELUDE = r'''
-shopt -s extdebug
-set -T
-__workflow_paths_trace() {
-  local command="$BASH_COMMAND" first="" word words
-  printf '%s\n' "$command" >> "$WORKFLOW_PATHS_TRACE"
-  read -ra words <<< "$command"
-  for word in "${words[@]}"; do
-    [[ $word =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]] || { first="$word"; break; }
-  done
-  case "$first" in
-    "" | "[[" | "[" | test | "(("* | for | case | select | local | declare | export | set | shift | return | exit \
-      | true | false | ":") return 0 ;;
-  esac
-  declare -F -- "$first" > /dev/null && return 0
-  [[ $first != /* && $WORKFLOW_PATHS_COMMANDS == fail ]] && return 0
-  return 1
+# A shell command that reads another script into the step: `source <file>` or `. <file>`.
+SOURCE_RE = re.compile(r"""(?:^|[\s;&|(){}!])(?:source|\.)[ \t]+["']?([\w@./-]+)""", re.MULTILINE)
+
+
+class ActionInputs(TypedDict):
+    reads: list[str]
+    only_with: dict[str, list[str]]
+
+
+# Each local action a filtered workflow uses, with what reading its steps cannot settle: `reads`, the files it reads
+# that its steps do not name as a literal path (an entry that ends in / stands for each tracked file under it); and
+# `only_with`, the paths its steps name that it reaches only when the caller sets that input, which count only for a
+# caller that does. The test reads steps and never runs them, and fails for a local action with no entry here, so a read
+# it cannot resolve is declared here instead of missed.
+ACTIONS: dict[str, ActionInputs] = {
+    # Its run script gives scripts/pytest-shard only inside `if [[ -n "$SHARD" ]]`, SHARD being the shard input.
+    ".github/actions/pytest-guarded": {"reads": [], "only_with": {"shard": ["scripts/pytest-shard"]}},
 }
-trap __workflow_paths_trace DEBUG
-'''
 
 Step = dict[str, object]
 
@@ -281,18 +277,30 @@ def expand(path: str) -> set[str]:
     return files
 
 
-def step_names(steps: list[Step]) -> set[str]:
-    """Each tracked file or directory that a step's run, with or working-directory names, from the checkout root or
-    from the step's working directory."""
+def step_names(steps: list[Step], values: dict[str, str] | None = None) -> set[str]:
+    """Each tracked file or directory that a step's run, with, env or working-directory names, from the checkout root
+    or from the step's working directory, and each one that a file the run script sources names. The text is read, not
+    run, so every command counts, reached or not. For a local action's steps, values holds its inputs, which replace
+    each `${{ inputs.<name> }}` first."""
     found: set[str] = set()
     for step in steps:
         directory = str(step.get("working-directory") or "")
-        texts = [str(step.get("run") or ""), *map(str, cast(dict[str, object], step.get("with") or {}).values())]
+        texts = [str(step.get("run") or ""), *(str(value) for key in ("with", "env")
+                                                for value in cast(dict[str, object], step.get(key) or {}).values())]
+        pending = [text if values is None else with_inputs(text, values) for text in texts]
         candidates: set[str] = {directory} if directory else set()
-        for text in texts:
+        sourced: set[str] = set()
+        while pending:
+            text = pending.pop()
             for name in cast(list[str], NAME_RE.findall(text)):
                 if "/" in name or "." in name:
                     candidates.update(os.path.join(base, name) for base in {"", directory})
+            for name in cast(list[str], SOURCE_RE.findall(text)):
+                for path in {os.path.normpath(os.path.join(base, name)) for base in {"", directory}}:
+                    if path in tracked() and path not in sourced and (REPO / path).is_file():
+                        sourced.add(path)
+                        candidates.add(path)
+                        pending.append((REPO / path).read_text(encoding="utf-8", errors="replace"))
         found.update(path for path in map(os.path.normpath, candidates) if expand(path))
     return found
 
@@ -306,41 +314,23 @@ def with_inputs(text: str, values: dict[str, str]) -> str:
     return EXPRESSION_RE.sub(value, text)
 
 
-def reached_commands(run: str, env: dict[str, str]) -> list[str]:
-    """Each command the bash script run reaches with env, under TRACE_PRELUDE: once with each command it reaches
-    succeeding and once with each failing, in an empty directory with an empty PATH, so no command runs."""
-    bash = shutil.which("bash")
-    assert bash, "bash is not on PATH"
-    commands: list[str] = []
-    for mode in ("succeed", "fail"):
-        with tempfile.TemporaryDirectory() as tmp:
-            trace, work = Path(tmp, "trace"), Path(tmp, "work")
-            work.mkdir()
-            variables = {**env, "PATH": "/nonexistent", "HOME": str(work), "RUNNER_TEMP": str(work),
-                         "WORKFLOW_PATHS_TRACE": str(trace), "WORKFLOW_PATHS_COMMANDS": mode}
-            try:
-                _ = subprocess.run([bash, "-c", TRACE_PRELUDE + run], cwd=work, env=variables, capture_output=True,
-                                   text=True, check=False, timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
-            if trace.exists():
-                commands += trace.read_text(encoding="utf-8", errors="replace").splitlines()
-    return commands
+def action_file(action: str) -> str:
+    """The action.yml or action.yaml of a local action directory."""
+    found = [name for name in (f"{action}/action.yml", f"{action}/action.yaml") if name in tracked()]
+    assert found, f"{action} has no tracked action.yml"
+    return found[0]
 
 
 def action_names(path: str, steps: list[Step], given: dict[str, str]) -> set[str]:
-    """step_names for the steps of the local action at path, with each run script cut down to the commands it reaches
-    (reached_commands) with the inputs the caller gives and the defaults of the rest."""
+    """step_names for the steps of the local action at path, with the inputs the caller gives and the defaults of the
+    rest, less each path that ACTIONS says the action reaches only with an input this caller leaves empty."""
     declared = cast(dict[str, dict[str, object]], load(path).get("inputs") or {})
     values = {name: str(spec.get("default") or "") for name, spec in declared.items()} | given
-    found = step_names([{key: value for key, value in step.items() if key != "run"} for step in steps])
-    for step in steps:
-        run = step.get("run")
-        if not isinstance(run, str):
-            continue
-        env = {name: with_inputs(str(text), values) for name, text in cast(dict[str, object], step.get("env") or {}).items()}
-        commands = reached_commands(with_inputs(run, values), env)
-        found |= step_names([{"run": "\n".join(commands), "working-directory": step.get("working-directory") or ""}])
+    found = step_names(steps, values)
+    spec = ACTIONS.get(os.path.dirname(path))
+    for name, guarded in (spec["only_with"] if spec else {}).items():
+        if not values.get(name):
+            found -= set(guarded)
     return found
 
 
@@ -379,21 +369,76 @@ def workspace_patterns(manifest: object) -> list[str]:
     return [str(pattern) for pattern in cast(list[object], workspaces)] if isinstance(workspaces, list) else []
 
 
+def brace_alternatives(pattern: str) -> list[str] | None:
+    """pattern with each `{a,b}` group expanded into its alternatives, innermost first; None for a group with no comma,
+    whose meaning differs between glob libraries."""
+    group = re.search(r"\{([^{}]*)\}", pattern)
+    if group is None:
+        return [pattern]
+    if "," not in group.group(1):
+        return None
+    found: list[str] = []
+    for alternative in group.group(1).split(","):
+        expanded = brace_alternatives(pattern[:group.start()] + alternative + pattern[group.end():])
+        if expanded is None:
+            return None
+        found += expanded
+    return found
+
+
+def workspace_regex(pattern: str) -> re.Pattern[str] | None:
+    """A member pattern of `workspaces` as npm (minimatch) and bun match a directory with it: `*` and `?` within one
+    path segment, `**` as a whole segment for zero or more directories, and `{a,b}` alternatives. None for any other
+    glob syntax (a class, an extglob, an escape), which workspace_reads meets by counting every package.json."""
+    alternatives = brace_alternatives(pattern.removeprefix("./").rstrip("/"))
+    if alternatives is None:
+        return None
+    regexes: list[str] = []
+    for alternative in alternatives:
+        if re.search(r"[\[\]()!+@\\{}]", alternative):
+            return None
+        out: list[str] = []
+        i = 0
+        while i < len(alternative):
+            if alternative == "**":
+                out.append(".*")
+                i += 2
+            elif alternative.startswith("**/", i) and (i == 0 or alternative[i - 1] == "/"):
+                out.append("(?:[^/]+/)*")
+                i += 3
+            elif alternative.startswith("/**", i) and i + 3 == len(alternative):
+                out.append("(?:/[^/]+)*")
+                i += 3
+            elif alternative.startswith("**", i):
+                return None
+            else:
+                char = alternative[i]
+                out.append("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char))
+                i += 1
+        regexes.append("".join(out))
+    return re.compile("|".join(f"(?:{regex})" for regex in regexes))
+
+
 def workspace_reads(directory: str, packages: dict[str, object]) -> set[str]:
     """What npm or bun run in directory reads of each workspace root at it or above it: the root's WORKSPACE_ROOT_FILES
-    and the package.json of each member its patterns match. A * matches across a / here (fnmatch), which can only add
-    members. packages maps each package.json to its contents."""
+    and the package.json of each member its patterns match (workspace_regex), or of every package.json under the root
+    for a pattern that workspace_regex does not model. A `!` pattern, which takes members out, is not read, which can
+    only add members. packages maps each package.json to its contents."""
     found: set[str] = set()
     for root in [directory, *map(str, PurePosixPath(directory).parents)]:
         prefix = "" if root == "." else f"{root}/"
-        patterns = [pattern.removeprefix("./").rstrip("/")
-                    for pattern in workspace_patterns(packages.get(f"{prefix}package.json")) if not pattern.startswith("!")]
+        patterns = [pattern for pattern in workspace_patterns(packages.get(f"{prefix}package.json"))
+                    if not pattern.startswith("!")]
         if not patterns:
             continue
         found.update(f"{prefix}{name}" for name in WORKSPACE_ROOT_FILES)
-        found.update(path for path in packages if path.startswith(prefix) and path.endswith("/package.json")
-                     and any(fnmatch.fnmatchcase(path.removeprefix(prefix).removesuffix("/package.json"), pattern)
-                             for pattern in patterns))
+        regexes = [workspace_regex(pattern) for pattern in patterns]
+        for path in packages:
+            if not (path.startswith(prefix) and path.endswith("/package.json")):
+                continue
+            member = path.removeprefix(prefix).removesuffix("/package.json")
+            if any(regex is None or regex.fullmatch(member) for regex in regexes):
+                found.add(path)
     return found
 
 
@@ -425,17 +470,19 @@ def pytest_reads(directory: str) -> frozenset[str]:
 
 
 def check_skill_dirs(steps: list[Step]) -> list[str]:
-    """Each directory that a step passes to check_skill.py: the step's script runs here, with uv replaced by a shell
-    function that prints its arguments."""
-    found: list[str] = []
+    """Each skill directory a step that runs check_skill.py can pass to it, read from the step: each directory with a
+    SKILL.md that the step names, or that is a child of a directory the step names. A skill the step's script leaves out
+    (skill-creator) counts too, which can only add inputs."""
+    found: set[str] = set()
     for step in steps:
         run = step.get("run")
         if not isinstance(run, str) or CHECK_SKILL not in run:
             continue
-        script = 'uv() { printf "%s\\n" "$@"; }\n' + run
-        out = subprocess.run(["bash", "-c", script], cwd=REPO, capture_output=True, text=True, check=True).stdout
-        found.extend(os.path.normpath(arg) for arg in out.splitlines() if (REPO / arg).is_dir())
-    return found
+        for name in step_names([step]):
+            children = {f"{name}/{rest.split('/')[0]}" for rest in
+                        (path.removeprefix(f"{name}/") for path in tracked() if path.startswith(f"{name}/"))}
+            found.update(directory for directory in {name, *children} if f"{directory}/SKILL.md" in tracked())
+    return sorted(found)
 
 
 def skill_body(text: str) -> str:
@@ -448,6 +495,8 @@ def skill_inputs(skill_dirs: list[str]) -> set[str]:
     """What check_skill.py reads for each skill directory: each file in it (it walks the directory and reads each
     markdown file), and each path its SKILL.md links, which it resolves from the skill and the checkout root and fails
     on when it is gone."""
+    if not skill_dirs:
+        return set()
     tree = ast.parse((REPO / CHECK_SKILL).read_text(encoding="utf-8"))
     link_re = next(re.compile(cast(str, ast.literal_eval(node.value.args[0]))) for node in tree.body
                    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
@@ -465,11 +514,10 @@ def skill_inputs(skill_dirs: list[str]) -> set[str]:
     return found
 
 
-@functools.cache
-def derived_inputs(workflow: str) -> frozenset[str]:
-    """The files the workflow's steps read, as the module docstring lists them."""
-    found: set[str] = set()
-    # Each workflow or local action file, with the inputs its caller gives (None for the workflow).
+def walk(workflow: str) -> list[tuple[str, dict[str, str] | None]]:
+    """The workflow file, and each local action file it uses, itself or through another local action, with the inputs
+    its caller gives (None for the workflow)."""
+    found: list[tuple[str, dict[str, str] | None]] = []
     pending: list[tuple[str, dict[str, str] | None]] = [(f"{WORKFLOWS}/{workflow}", None)]
     seen: set[str] = set()
     while pending:
@@ -478,24 +526,43 @@ def derived_inputs(workflow: str) -> frozenset[str]:
         if key in seen:
             continue
         seen.add(key)
+        found.append((path, given))
+        for step in steps_of(path):
+            uses = str(step.get("uses") or "")
+            if uses.startswith("./"):
+                inputs = {name: with_inputs(str(value), {})
+                          for name, value in cast(dict[str, object], step.get("with") or {}).items()}
+                pending.append((action_file(os.path.normpath(uses)), inputs))
+    return found
+
+
+def local_actions(workflow: str) -> list[str]:
+    """The directory of each local action the workflow uses."""
+    return sorted({os.path.dirname(path) for path, given in walk(workflow) if given is not None})
+
+
+@functools.cache
+def derived_inputs(workflow: str) -> frozenset[str]:
+    """The files the workflow's steps read, as the module docstring lists them."""
+    found: set[str] = set()
+    for path, given in walk(workflow):
         found.add(path)
         steps = steps_of(path)
-        names = step_names(steps) if given is None else action_names(path, steps, given)
+        if given is None:
+            names = step_names(steps)
+        else:
+            action = os.path.dirname(path)
+            found |= expand(action)
+            names = action_names(path, steps, given)
+            spec = ACTIONS.get(action)
+            for entry in spec["reads"] if spec else []:
+                found |= expand(entry) if entry.endswith("/") else {entry}
         for name in names:
             found |= expand(name)
             if name in tracked():
                 found |= script_paths(name)
             if f"{name}/package.json" in manifests():
                 found |= workspace_reads(name, manifests())
-        for step in steps:
-            uses = str(step.get("uses") or "")
-            if uses.startswith("./"):
-                action = os.path.normpath(uses)
-                found |= expand(action)
-                inputs = {name: with_inputs(str(value), {})
-                          for name, value in cast(dict[str, object], step.get("with") or {}).items()}
-                pending.extend((name, inputs) for name in (f"{action}/action.yml", f"{action}/action.yaml")
-                               if name in tracked())
         for directory in pytest_dirs(steps):
             found |= pytest_reads(directory)
         found |= skill_inputs(check_skill_dirs(steps))
@@ -519,11 +586,57 @@ def attributes(inputs: set[str] | list[str]) -> list[str]:
     return sorted(name.removeprefix("./") for name in found)
 
 
+def uncovered(inputs: set[str] | frozenset[str], paths: list[str]) -> list[str]:
+    """Each input, or .gitattributes above one, whose change alone does not start a trigger with these paths."""
+    return sorted(path for path in set(inputs) | set(attributes(set(inputs))) if not starts(paths, path))
+
+
 def missed(workflow: str, patterns: dict[str, list[str] | None]) -> list[tuple[str, str]]:
     """Each (event, input) whose change does not start that filtered trigger of the workflow."""
     inputs = expected_inputs(workflow)
     return sorted((event, path) for event, paths in patterns.items() if paths is not None
-                  for path in sorted(inputs | set(attributes(inputs))) if not starts(paths, path))
+                  for path in uncovered(inputs, paths))
+
+
+# A checkout for test_a_local_action_is_read_without_running_it: a workflow that uses a local action whose step reads a
+# file through env, one inside a sourced script, one after a command that can fail, one only with an input, and one
+# that static reading cannot resolve. If the test ran the step, the second line would create MARKER.
+FIXTURE_WORKFLOW = """\
+name: fixture
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["**"]
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/fixture
+        {given}
+"""
+FIXTURE_ACTION = """\
+name: fixture
+inputs:
+  extra:
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DATA: data/from-env.json
+      run: |
+        touch=/usr/bin/touch
+        "$touch" "MARKER"
+        source scripts/lib.sh
+        probe || exit 1
+        scripts/after-a-failure
+        jq . "$DATA"
+        [[ -z "${{ inputs.extra }}" ]] || scripts/only-with-extra
+        cat "$(dirname "$0")/../data/unresolved.txt"
+"""
 
 
 class WorkflowPaths(unittest.TestCase):
@@ -558,33 +671,99 @@ class WorkflowPaths(unittest.TestCase):
                          "a 2 expression b")
 
     def test_a_workspace_root_adds_its_files_and_its_members(self) -> None:
+        root_files = {"package.json", ".npmrc", "bunfig.toml", "bun.lock", "package-lock.json", "npm-shrinkwrap.json",
+                      "yarn.lock"}
         members = {"omp/plugins/package.json", "tools/package.json"}
         packages: dict[str, object] = {"package.json": {"workspaces": ["omp/plugins", "./tools/"]},
                                        "envoy/package.json": {}, **{name: {} for name in members}}
-        self.assertEqual(workspace_reads("omp/plugins", packages), {*WORKSPACE_ROOT_FILES, *members})
+        self.assertEqual(workspace_reads("omp/plugins", packages), root_files | members)
         # npm reads them in a directory that is not a member, too.
-        self.assertEqual(workspace_reads("envoy", packages), {*WORKSPACE_ROOT_FILES, *members})
+        self.assertEqual(workspace_reads("envoy", packages), root_files | members)
+        with mock.patch.object(sys.modules[__name__], "WORKSPACE_ROOT_FILES",
+                               tuple(name for name in WORKSPACE_ROOT_FILES if name != ".npmrc")):
+            self.assertNotEqual(workspace_reads("omp/plugins", packages), root_files | members,
+                                "the check above does not notice a root file left out of WORKSPACE_ROOT_FILES")
         nested: dict[str, object] = {"omp/package.json": {"workspaces": {"packages": ["*"]}}, "omp/plugins/package.json": {},
-                                     "omp/x/package.json": {}, "y/package.json": {}}
+                                     "omp/x/package.json": {}, "omp/x/y/package.json": {}, "y/package.json": {}}
         self.assertEqual(workspace_reads("omp/plugins", nested),
-                         {*(f"omp/{name}" for name in WORKSPACE_ROOT_FILES), "omp/plugins/package.json", "omp/x/package.json"})
+                         {"omp/package.json", "omp/.npmrc", "omp/bunfig.toml", "omp/bun.lock", "omp/package-lock.json",
+                          "omp/npm-shrinkwrap.json", "omp/yarn.lock", "omp/plugins/package.json", "omp/x/package.json"})
         self.assertEqual(workspace_reads("omp/plugins", {"package.json": {"name": "x"}, "omp/plugins/package.json": {}}),
                          set())
+        candidates = {"tools/package.json", "examples/package.json", "a/b/tools/package.json", "atools/package.json",
+                      "packages/a/package.json", "packages/a/b/package.json", "omp/plugins/package.json"}
+        for patterns, expected in (
+            (["{tools,examples}", "omp/plugins"], {"tools/package.json", "examples/package.json"}),
+            (["**/tools", "omp/plugins"], {"tools/package.json", "a/b/tools/package.json"}),
+            (["packages/*", "omp/plugins"], {"packages/a/package.json"}),
+            (["packages/**", "omp/plugins"], {"packages/a/package.json", "packages/a/b/package.json"}),
+            # A glob form the test does not model counts every package.json under the root.
+            (["[at]*", "omp/plugins"], candidates),
+        ):
+            with self.subTest(patterns=patterns):
+                found = workspace_reads("omp/plugins", {"package.json": {"workspaces": patterns},
+                                                        **{name: {} for name in candidates}})
+                self.assertEqual(found, root_files | expected | {"omp/plugins/package.json"})
 
-    def test_an_action_input_the_caller_leaves_out_turns_off_what_it_guards(self) -> None:
-        run = "\n".join(['if ! probe; then scripts/after-a-failure; fi', "probe || exit 1", "scripts/after-a-success",
-                         '[[ -n "$SHARD" ]] && scripts/only-with-a-shard', '[[ -n "$SHARD" ]] || scripts/only-without'])
-        reached = "\n".join(reached_commands(run, {"SHARD": ""}))
-        for name in ("scripts/after-a-failure", "scripts/after-a-success", "scripts/only-without"):
-            self.assertIn(name, reached)
-        self.assertNotIn("scripts/only-with-a-shard", reached)
+    def test_the_pytest_action_reads_pytest_shard_only_for_a_shard(self) -> None:
         action = f"{PYTEST_ACTION.removeprefix('./')}/action.yml"
         plain = action_names(action, steps_of(action), {"tests": "scripts/tests"})
         sharded = action_names(action, steps_of(action), {"tests": "scripts/tests", "shard": "expression",
                                                           "shards": "expression"})
-        self.assertEqual(({"scripts/pytest-expected-skips", "scripts/pytest-shard"} & plain,
-                          {"scripts/pytest-expected-skips", "scripts/pytest-shard"} & sharded),
-                         ({"scripts/pytest-expected-skips"}, {"scripts/pytest-shard"}))
+        scripts = {"scripts/pytest-expected-skips", "scripts/pytest-shard"}
+        self.assertEqual((scripts & plain, scripts & sharded), ({"scripts/pytest-expected-skips"}, scripts))
+
+    def test_a_local_action_is_read_without_running_it(self) -> None:
+        """Each way a step reads a file that static reading resolves, and one it cannot, which ACTIONS declares: a
+        filter that leaves out any one of them misses it. Reading the action runs nothing."""
+        module = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as name:
+            root, marker = Path(name, "checkout"), Path(name, "marker")
+            files = {
+                f"{WORKFLOWS}/fixture-paths.yml": FIXTURE_WORKFLOW.format(given=""),
+                f"{WORKFLOWS}/fixture-paths-extra.yml": FIXTURE_WORKFLOW.format(given="with:\n          extra: yes"),
+                ".github/actions/fixture/action.yml": FIXTURE_ACTION.replace("MARKER", str(marker)),
+                "scripts/lib.sh": "cat data/in-sourced.txt\n",
+                "scripts/after-a-failure": "", "scripts/only-with-extra": "",
+                "data/from-env.json": "{}\n", "data/in-sourced.txt": "", "data/unresolved.txt": "",
+            }
+            for path, text in files.items():
+                Path(root, path).parent.mkdir(parents=True, exist_ok=True)
+                _ = Path(root, path).write_text(text, encoding="utf-8")
+            declared = {".github/actions/fixture": {"reads": ["data/unresolved.txt"],
+                                                    "only_with": {"extra": ["scripts/only-with-extra"]}}}
+            try:
+                with mock.patch.multiple(module, REPO=root, tracked=lambda: frozenset(files),
+                                         symbolic_links=frozenset), \
+                        mock.patch.object(module, "ACTIONS", declared, create=True):
+                    inputs = derived_inputs("fixture-paths.yml")
+                    extra = derived_inputs("fixture-paths-extra.yml")
+            finally:
+                for cached in (load, manifests, derived_inputs):
+                    cached.cache_clear()
+            self.assertFalse(marker.exists(), "reading the action ran a command in it")
+            expected = {f"{WORKFLOWS}/fixture-paths.yml", ".github/actions/fixture/action.yml", "scripts/lib.sh",
+                        "data/in-sourced.txt", "scripts/after-a-failure", "data/from-env.json", "data/unresolved.txt"}
+            self.assertEqual(set(inputs), expected)
+            self.assertEqual(set(extra) - {f"{WORKFLOWS}/fixture-paths-extra.yml"},
+                             expected - {f"{WORKFLOWS}/fixture-paths.yml"} | {"scripts/only-with-extra"})
+            paths = [*sorted(expected), "**/.gitattributes"]
+            self.assertEqual(uncovered(inputs, paths), [])
+            for left_out in sorted(expected):
+                with self.subTest(left_out=left_out):
+                    self.assertEqual(uncovered(inputs, [path for path in paths if path != left_out]), [left_out])
+
+    def test_each_local_action_of_a_filtered_workflow_declares_what_reading_it_cannot_find(self) -> None:
+        used = sorted({action for workflow in INPUTS for action in local_actions(workflow)})
+        self.assertEqual(used, sorted(ACTIONS), "a local action that a filtered workflow uses needs an entry in ACTIONS")
+        for action, spec in sorted(ACTIONS.items()):
+            with self.subTest(action=action):
+                path = action_file(action)
+                declared = set(cast(dict[str, object], load(path).get("inputs") or {}))
+                named = step_names(steps_of(path))
+                for name, guarded in spec["only_with"].items():
+                    self.assertIn(name, declared, f"{action} has no input {name}")
+                    self.assertLessEqual(set(guarded), named, f"{action}'s steps do not name {guarded}")
 
     def test_each_derivation_finds_what_its_step_runs(self) -> None:
         """A derivation that finds nothing lets any filter pass, so each one must find files here."""
