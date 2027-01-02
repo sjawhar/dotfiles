@@ -283,11 +283,15 @@ describe("the Python eval kernel's environment", () => {
 			.filter(entry => entry !== "")
 			.map(entry => {
 				if (/^"[A-Z][A-Z0-9_]*"$/.test(entry)) return JSON.parse(entry) as string;
-				const constant = /^[A-Za-z_$][\w$]*$/.test(entry)
-					? bundle.match(new RegExp(`(?<![\\w$.])${entry.replaceAll("$", "\\$")}\\s*=\\s*("[A-Z][A-Z0-9_]*")[;,]`))
-					: null;
-				if (constant === null) unresolved.push(entry);
-				return constant === null ? entry : (JSON.parse(constant[1]) as string);
+				const constants = /^[A-Za-z_$][\w$]*$/.test(entry)
+					? Array.from(
+							bundle.matchAll(
+								new RegExp(`(?<![\\w$.])${entry.replaceAll("$", "\\$")}\\s*=\\s*("[A-Z][A-Z0-9_]*")[;,]`, "g"),
+							),
+						)
+					: [];
+				if (constants.length !== 1) unresolved.push(`${entry} (${constants.length} assignments)`);
+				return constants.length === 1 ? (JSON.parse(constants[0][1]) as string) : entry;
 			});
 		expect(unresolved).toEqual([]);
 		expect(read.length).toBeGreaterThanOrEqual(21);

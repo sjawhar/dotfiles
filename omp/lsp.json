@@ -1,6 +1,7 @@
 {
   "idleTimeoutMs": 1800000,
   "servers": {
-    "pyright": { "disabled": true }
+    "pyright": { "disabled": true },
+    "gopls": { "command": "env", "args": ["GOMEMLIMIT=6GiB", "gopls", "serve"] }
   }
 }

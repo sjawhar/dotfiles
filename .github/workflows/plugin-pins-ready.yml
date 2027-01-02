@@ -1,0 +1,44 @@
+# Started by plugin-pins-follow.yml when the pull request from plugin-pins/follow changes only the
+# plugin pins and every check of its head passed. Its run title is the message to the owner's proxy,
+# which reads the end of this workflow's runs on
+# notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed: a successful run of
+# main (the event's branch is main) names a pull request the proxy may approve at that head after its
+# own check. The run judges the pull request again, so a run started by hand for another pull request
+# or head fails.
+name: plugin-pins-ready
+run-name: "plugin pins ready: https://github.com/${{ github.repository }}/pull/${{ inputs.pull_request }} at ${{ inputs.head }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: The pull request from plugin-pins/follow
+        required: true
+        type: number
+      head:
+        description: Its head commit, 40 hex
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  ready:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # the checkout of main; the compare of main and the head
+      pull-requests: read # the pull request and its reviews
+      checks: read # the check runs of the head
+      statuses: read # the commit statuses of the head
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Judge the pull request again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pull_request }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: python3 -I -B scripts/plugin-pins-follow check --pr "$PR" --head "$HEAD_SHA"

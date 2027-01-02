@@ -91,7 +91,7 @@ runs:
         run_pytest -rs -o junit_family=xunit1 --junitxml="$report" "${args[@]}" "$TESTS" || rc=$?
         [[ -n "$SHARD" ]] || scripts/pytest-expected-skips "$report" "$TESTS" || rc=1
         exit "$rc"
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: always()
       with:
         name: ${{ github.job }}-junit${{ inputs.shard && format('-{0}', inputs.shard) || '' }}
