@@ -98,9 +98,13 @@ async function start(
 		"AGENTBOX_BOX",
 		"DOTFILES_AGENT_SECRETS_POD_DIR",
 		"DOTFILES_DIR",
+		"DOTFILES_AGENT_SECRETS_URL",
 	]) {
 		delete env[key];
 	}
+	// The broker's address comes from the private overlay, which a test run lacks; the caller's value wins, so each
+	// broker call reaches the stand-in agent-secrets, which dials nothing.
+	env.AGENT_SECRETS_URL = "https://broker.example.invalid";
 	env.XDG_RUNTIME_DIR = path.join(home, "run");
 	Object.assign(env, extraEnv);
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "session-env-driver.ts"), JSON.stringify(ctx)], {
