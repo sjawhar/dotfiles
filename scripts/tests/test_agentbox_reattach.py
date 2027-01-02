@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A box ends when its container stops, not when the launcher's Docker client does
-(scripts/agentbox box_client, dispatch://INFRA-4893).
+(scripts/agentbox box_client).
 
 `agentbox new` runs `docker run` attached in the box's pane. When dockerd stops (an upgrade, a
 crash), that client ends with status 125 (`error waiting for container: unexpected EOF`), and
@@ -157,6 +157,7 @@ class Fixture(unittest.TestCase):
             "HOME": str(self.home),
             "PATH": f"{stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(DOTFILES),
+            "AGENT_SECRETS_URL": "https://broker.example.test",
             "AGENTBOX_SRC": str(self.root / "src"),
             "AGENTBOX_BOXES": str(self.boxes),
             "AGENTBOX_DISKS": str(self.root / "disks"),

@@ -1,3 +1,0 @@
-No marketplaces configured
-
-Add one with: omp plugin marketplace add <source>

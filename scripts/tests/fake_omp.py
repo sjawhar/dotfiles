@@ -1,13 +1,12 @@
-"""One fake omp for the tests of the marketplace step of scripts/dotfiles-follow, of its call from
-installers/omp.sh and of its call from scripts/dotfiles-sync, and the data and readers those tests
-share. write() puts the fake at a path as an executable Python script.
+"""One fake omp for the tests of the marketplace step of scripts/dotfiles-follow and of
+installers/omp.sh, and the data and readers those tests share. write() puts the fake at a path as
+an executable Python script.
 
 It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that release:
 
 - `plugin marketplace list` prints the text of the pin: "No marketplaces configured", or
   "Configured Marketplaces:" and one `  <name>  <source>` line for each registration, in the order
-  the registrations were added (test_dotfiles_follow_marketplace holds it equal, byte for byte, to
-  the fixtures in omp-marketplace-list/).
+  the registrations were added.
 - `plugin marketplace update <name>` exits 1 for an unknown name, for a name the state marks as
   failing, and when the catalog of the name's source is now named otherwise (Oh My Pi refuses an
   update across a change of the catalog's name).
@@ -76,16 +75,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-TEAM_SOURCE = "theorem-labs/verification-skills"
-OLD_NAME = "agent-skills"
-NEW_NAME = "theorem-skills"
-OTHER_NAME = "other-cat"
-OTHER_SOURCE = "example/other"
-TEAM_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
-TEAM_LOCK = json.dumps({
-    "plugins": {plugin: {"version": "0.1.0", "enabledFeatures": None, "enabled": True} for plugin in TEAM_PLUGINS},
-    "settings": {},
-}, indent=2) + "\n"
+EXAMPLE_SOURCE = "example-org/example-skills"
 
 SCRIPT = r'''#!/usr/bin/env python3
 # The fake omp of scripts/tests/fake_omp.py, whose docstring says what it models.
@@ -216,14 +206,6 @@ def cache_catalog(source, name):
     root.mkdir(parents=True, exist_ok=True)
     found = catalog(source) or {}
     names = found.get("versions", {})
-    if bare(source) == "theorem-labs/verification-skills":
-        names = {**dict.fromkeys(("verification", "tasks", "engineering", "dev-infra")), **names}
-        remote = env.get("FAKE_OMP_TEAM_REMOTE")
-        if remote:
-            if not (root / ".git").exists():
-                subprocess.run(["git", "init", "-q", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "fetch", "-q", remote, "HEAD"], check=True)
-            subprocess.run(["git", "-C", str(root), "update-ref", "HEAD", "FETCH_HEAD"], check=True)
     entries = []
     for plugin in names:
         version = catalog_version(source, plugin)
@@ -452,23 +434,3 @@ def write_installed(path: Path, installed: dict[str, str]) -> None:
 def read_installed(path: Path) -> dict[str, object]:
     """{ID: the version of its first record} of the installed_plugins.json at PATH."""
     return {ident: records[0]["version"] for ident, records in json.loads(path.read_text())["plugins"].items()}
-
-
-def ids(name: str, plugins: tuple[str, ...] = TEAM_PLUGINS) -> list[str]:
-    """The ID of each of PLUGINS under the catalog NAME."""
-    return [f"{plugin}@{name}" for plugin in plugins]
-
-
-def move_calls(old: str, new: str) -> list[list[str]]:
-    """The calls of a move of the four from the team catalog's name OLD to NEW (row ST1): the fetch
-    (the update, which Oh My Pi refuses across the change of name, then the add and a second list),
-    every uninstall, every install, then the removal of the old registration."""
-    return [
-        ["plugin", "marketplace", "list"],
-        ["plugin", "marketplace", "update", old],
-        ["plugin", "marketplace", "add", TEAM_SOURCE],
-        ["plugin", "marketplace", "list"],
-        *(["plugin", "uninstall", ident] for ident in ids(old)),
-        *(["plugin", "install", ident] for ident in ids(new)),
-        ["plugin", "marketplace", "remove", old],
-    ]

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Re-point links that installers made to files of this checkout whose content moved to the private
+# overlay, .secrets/dotfiles/, to the overlay's copy. The installers make these links only when
+# install.sh runs; a machine that moves by dotfiles-follow or dotfiles-sync runs this instead, from
+# their tools steps, before the user manager reloads its units.
+#
+# 1. Unit links. Each link in the systemd user directory, or in one of its subdirectories (the
+#    *.wants/ of an enabled unit), that points at <checkout>/<rel> (as $DOTFILES_DIR or as
+#    ~/.dotfiles spells the checkout) where that file is gone moves to the overlay's <rel> when the
+#    overlay holds it. When it does not, the link stays, since enable links point at it, and one
+#    line on stderr names it and its dead target.
+# 2. Links to a file that still exists but lost its private part: gws's accounts and mailbox's
+#    config. Each such LINK that points at the checkout's PATH moves to the overlay's PATH when the
+#    overlay holds it; when it does not, the link stays and dotfiles_overlay_missing says what is
+#    missing.
+# A relative target counts as the path it names from the link's directory, with "." and ".." taken
+# by name and no link followed (target_of). A regular file, a link to anywhere else, or no link is
+# left alone. Exits non-zero only when a link it should move cannot be moved.
+set -euo pipefail
+# shellcheck source=installers/lib.sh disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
+# shellcheck source=scripts/overlay-env.sh disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/overlay-env.sh"
+
+# move LINK COPY: point LINK at COPY, the overlay's file, and say so.
+move() {
+  ensure_link "$2" "$1"
+  printf 'overlay-relink: %s now points at %s\n' "$1" "$2"
+}
+
+# target_of LINK: LINK's target as an absolute path. A relative one is taken from LINK's directory
+# by name (realpath -ms: "." and ".." removed, no link followed), so ../../../.dotfiles/x in
+# ~/.config/systemd/user reads as ~/.dotfiles/x, as the cases below spell it, even when
+# ~/.dotfiles is itself a link.
+target_of() {
+  local target
+  target="$(readlink "$1")"
+  case "${target}" in
+    /*) printf '%s\n' "${target}" ;;
+    *) realpath -ms -- "$(dirname "$1")/${target}" ;;
+  esac
+}
+
+units="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+shopt -s nullglob
+for link in "${units}"/* "${units}"/*/*; do
+  [ -L "${link}" ] && [ ! -e "${link}" ] || continue
+  target="$(target_of "${link}")"
+  case "${target}" in
+    "${DOTFILES_DIR}"/.secrets/* | "${HOME}"/.dotfiles/.secrets/*) continue ;;
+    "${DOTFILES_DIR}"/*) rel="${target#"${DOTFILES_DIR}"/}" ;;
+    "${HOME}"/.dotfiles/*) rel="${target#"${HOME}"/.dotfiles/}" ;;
+    *) continue ;;
+  esac
+  if copy="$(dotfiles_overlay_file "${rel}")"; then
+    move "${link}" "${copy}"
+  else
+    printf 'overlay-relink: %s points at %s, which is gone, and the private overlay has no %s; left in place\n' \
+      "${link}" "${target}" "${rel}" >&2
+  fi
+done
+
+# relink LINK PATH WHAT
+relink() {
+  local link="$1" path="$2" what="$3" copy
+  [ -L "${link}" ] || return 0
+  case "$(target_of "${link}")" in
+    "${DOTFILES_DIR}/${path}" | "${HOME}/.dotfiles/${path}") ;;
+    *) return 0 ;;
+  esac
+  if ! copy="$(dotfiles_overlay_file "${path}")"; then
+    dotfiles_overlay_missing "${what}"
+    return 0
+  fi
+  move "${link}" "${copy}"
+}
+
+relink "${HOME}/.config/gws/accounts.json" gws/accounts.json "gws's work account"
+relink "${HOME}/.config/mailbox/config.toml" mailbox.toml "mailbox's work account"

@@ -99,6 +99,9 @@ class RoutedPushCredential(BoundedTestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "AGENT_SECRETS_KEY_DIR": str(self.root / "agent-secrets"),
+            # The broker address comes from the private overlay, which a runner has not got: the
+            # caller's value wins, and the stand-in client never dials it.
+            "AGENT_SECRETS_URL": "https://broker.example.test",
             "SECRETS_STUB_LOG": str(self.secrets_log),
             "SECRETSD_CONFIG": str(secretsd_config),
             "CLIENT_STUB_LOG": str(self.client_log),
@@ -173,9 +176,8 @@ class RoutedPushCredential(BoundedTestCase):
         """The control for the case above: with nothing exported, or each variable exported empty (gh reads an empty
         one as unset), the App answers for an owner it covers, and stderr is what it was: a line naming the profile and
         owner when the App's token is minted, nothing when it comes from the cache. None of them names the identity
-        GitHub will record. An owner the App does not cover is refused: the shipped profile names no fallback secret
-        (dispatch://INFRA-6812, comment 5c5e0f6e under ask 6fe4941d), so no personal token is read, from secretsd or
-        the broker, and git gets no password."""
+        GitHub will record. An owner the App does not cover is refused: the shipped profile names no fallback secret,
+        so no personal token is read, from secretsd or the broker, and git gets no password."""
         broker = ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token sjawhar", "--", "printenv", "GITHUB_APP_SJAWHAR"]
         for route in ROUTED:
             for exported in ({}, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}):
@@ -212,7 +214,7 @@ class RoutedPushCredential(BoundedTestCase):
     def test_the_scope_is_the_host_not_the_repository(self) -> None:
         """The exported token answers every github.com repository, as gh answers it: the helper cannot know which
         repositories a caller's token reaches, and GitHub refuses a push the token does not allow (403)."""
-        paths = ("METR/hawk.git", "sjawhar/dotfiles.git", "theorem-labs/not-agent-infra.git")
+        paths = ("METR/hawk.git", "sjawhar/dotfiles.git", "example-org/other-repo.git")
         routes: tuple[Route, ...] = (*ROUTED, None)
         for route in routes:
             for path in paths:

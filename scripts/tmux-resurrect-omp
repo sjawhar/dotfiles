@@ -25,12 +25,13 @@ was running, in the profile and the omp context it ran in:
   because `@resurrect-processes` matches `omp --resume`; omp reads `--profile`
   anywhere before a subcommand. Without the profile, a named profile's session
   came back in the default profile as a fork of a stale copy (2026-11-25).
-  A session that ran in the `personal` or `theorem` context
-  comes back with `OMP_CONTEXT=<context>` in front. The context is read from
-  the name of the context overlay that the omp's PI_CONFIG_FILES names,
-  `omp/config.<context>.yml` or the older `agent/config.scopes.<context>.yml`.
+  A session that ran in an omp context comes back with `OMP_CONTEXT=<context>`
+  in front. The context is read from the name of the context overlay that the
+  omp's PI_CONFIG_FILES names, `omp/config.<context>.yml` or the older
+  `agent/config.scopes.<context>.yml`, and counts only while that context has
+  a config.<context>.yml in this checkout's omp/ or the private overlay's.
   A restored pane runs in the tmux server's environment, so without the variable each session would
-  come back in the machine's own context: an agent's `theorem` session on oryx
+  come back in the machine's own context: an agent's work session on oryx
   would come back `personal`, and load Sami's personal MCP servers. A session
   whose omp names no such overlay gets no variable; the shim selects the context
   as it does for a new session.
@@ -261,11 +262,28 @@ def cmdline(pid: int) -> str:
         return ""
 
 
-SCOPE_OVERLAY = re.compile(r"(?:/omp/config|/agent/config\.scopes)\.(?P<context>personal|theorem)\.yml$")
+SCOPE_OVERLAY = re.compile(r"(?:/omp/config|/agent/config\.scopes)\.(?P<context>[A-Za-z0-9_-]+)\.yml$")
+NOT_CONTEXTS = frozenset({"local", "probe"})
+OVERLAY_ENV_SH = Path(__file__).resolve().parent / "overlay-env.sh"
+
+
+def known_context(word: str) -> bool:
+    """WORD names an omp context: a config.WORD.yml in the checkout's omp/ or in the private overlay's,
+    which scripts/overlay-env.sh finds (shims/omp reads the same two places). config.local.yml and
+    config.probe.yml are overlays of another kind."""
+    if word in NOT_CONTEXTS:
+        return False
+    dotfiles = os.environ.get("DOTFILES_DIR") or str(OVERLAY_ENV_SH.parents[1])
+    name = f"omp/config.{word}.yml"
+    if Path(dotfiles, name).is_file():
+        return True
+    found = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_file "$1"', str(OVERLAY_ENV_SH), name],
+                           env={**os.environ, "DOTFILES_DIR": dotfiles}, capture_output=True, check=False, timeout=10)
+    return found.returncode == 0
 
 
 def session_context(pid: int) -> str | None:
-    """`personal` or `theorem` from the context overlay in PI_CONFIG_FILES, or None."""
+    """The omp context the context overlay in PI_CONFIG_FILES names, or None."""
     try:
         environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     except OSError:
@@ -275,7 +293,7 @@ def session_context(pid: int) -> str | None:
         if name == b"PI_CONFIG_FILES":
             for path in value.decode("utf-8", "replace").split(":"):
                 found = SCOPE_OVERLAY.search(path)
-                if found:
+                if found and known_context(found.group("context")):
                     return found.group("context")
     return None
 

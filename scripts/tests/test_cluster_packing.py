@@ -1,12 +1,14 @@
 """cluster-packing reads Kubernetes quantities and shares them out by node class.
 
-The packing reading is half of the build-farm target in the speed log (dispatch://INFRA-6).
+The packing reading is half of the build-farm target in the speed log.
 The scripts that used to take it lived in /tmp, were lost in the 2026-11-04 18:05:53Z reset and
 were in no repository, so three ticks in a row reported the measurement as unmeasured with no
 way to restore it. This file exists so the arithmetic that target rests on is checked.
 
 The quantity suffixes are the error-prone part: Ki/Mi/Gi/Ti are powers of 1024 and K/M/G/T are
-powers of 1000, a bare number is bytes, and a cpu value ending in `m` is millicores.
+powers of 1000, a bare number is bytes, and a cpu value ending in `m` is millicores. The default
+contexts come from CLUSTER_PACKING_CONTEXTS: the caller's, else an overlay env.sh fixture under a
+scratch DOTFILES_DIR.
 """
 
 from __future__ import annotations
@@ -89,13 +91,22 @@ def test_a_pending_pod_raises_demand_without_raising_capacity(monkeypatch):
     assert reading["pending"] == {"pods": 1, "cpu_requested": 6.0, "mem_requested": 8.0}
 
 
-def test_a_node_with_no_instance_type_label_is_named_rather_than_dropped():
-    assert "unknown" not in mod.DEFAULT_CONTEXTS
+CONTEXTS = ("gke_example-project_us-west1_alpha", "gke_example-project_us-central1_beta",
+            "gke_example-project_us-west1-b_gamma")
 
 
-def test_with_no_context_it_reads_each_worker_of_the_multikueue_manager(monkeypatch, capsys):
-    """The manager theorem-multikueue runs no pod, so the pool is its workers: dispatch and
-    theorem-us-central1 run the build Jobs, grade-us-west1 the grade Jobs."""
+def overlay(monkeypatch, tmp_path, env_sh):
+    """DOTFILES_DIR names a scratch checkout whose overlay env.sh is env_sh (none when None), and the
+    caller sets no CLUSTER_PACKING_CONTEXTS."""
+    if env_sh is not None:
+        env = tmp_path / ".secrets" / "dotfiles" / "env.sh"
+        env.parent.mkdir(parents=True)
+        env.write_text(env_sh, encoding="utf-8")
+    monkeypatch.setenv("DOTFILES_DIR", str(tmp_path))
+    monkeypatch.delenv("CLUSTER_PACKING_CONTEXTS", raising=False)
+
+
+def asking(monkeypatch):
     asked = []
 
     def read(context, kind):
@@ -103,10 +114,34 @@ def test_with_no_context_it_reads_each_worker_of_the_multikueue_manager(monkeypa
         return {"items": []}
 
     monkeypatch.setattr(mod, "read", read)
+    return asked
+
+
+def test_with_no_context_it_reads_each_context_the_overlay_names(monkeypatch, capsys, tmp_path):
+    overlay(monkeypatch, tmp_path, f'CLUSTER_PACKING_CONTEXTS="{" ".join(CONTEXTS)}"\n')
+    asked = asking(monkeypatch)
     assert mod.main([]) == 0
     capsys.readouterr()
-    assert asked == [(context, kind) for context in (
-        "gke_theorem-agent-infra_us-west1_dispatch",
-        "gke_theorem-agent-infra_us-central1_theorem-us-central1",
-        "gke_theorem-agent-infra_us-west1-b_grade-us-west1",
-    ) for kind in ("nodes", "pods")]
+    assert asked == [(context, kind) for context in CONTEXTS for kind in ("nodes", "pods")]
+
+
+def test_the_callers_contexts_win_over_the_overlay_and_a_context_flag_over_both(monkeypatch, capsys, tmp_path):
+    overlay(monkeypatch, tmp_path, f'CLUSTER_PACKING_CONTEXTS="{" ".join(CONTEXTS)}"\n')
+    monkeypatch.setenv("CLUSTER_PACKING_CONTEXTS", "caller-a caller-b")
+    asked = asking(monkeypatch)
+    assert mod.main([]) == 0
+    assert [context for context, _ in asked] == ["caller-a", "caller-a", "caller-b", "caller-b"]
+    asked.clear()
+    assert mod.main(["--context", "flag"]) == 0
+    capsys.readouterr()
+    assert asked == [("flag", "nodes"), ("flag", "pods")]
+
+
+def test_without_the_overlay_it_reads_nothing_and_names_it(monkeypatch, capfd, tmp_path):
+    overlay(monkeypatch, tmp_path, None)
+    asked = asking(monkeypatch)
+    assert mod.main([]) == 1
+    assert asked == []
+    err = capfd.readouterr().err
+    assert ("cluster-packing: no --context was given, and CLUSTER_PACKING_CONTEXTS, the clusters it reads by default,"
+            f" comes from the private overlay at {tmp_path}/.secrets/dotfiles") in err

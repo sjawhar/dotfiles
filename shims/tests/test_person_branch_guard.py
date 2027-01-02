@@ -533,7 +533,7 @@ class PersonBranchGuardTest(unittest.TestCase):
 
     def test_a_name_that_starts_with_an_issue_key_passes(self):
         w = self.git_repo()
-        for name in ("SAMI-12-codex-first", "SAMI-12", "SAMI-13/x", "STUB-7_y", "INFRA-9191-z"):
+        for name in ("SAMI-12-codex-first", "SAMI-12", "SAMI-13/x", "STUB-7_y", "PROJ-9191-z"):
             with self.subTest(name=name):
                 self.assert_passed(self.git(w, "push", "origin", f"HEAD:refs/heads/{name}"), name)
         for name in ("sami/foo", "sami-12-x", "Sami-12-x", "SAMI-x", "SAMI-12x", "SAMI/12-x", "stub-7_y"):

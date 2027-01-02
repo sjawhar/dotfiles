@@ -2,7 +2,7 @@
 """installers/ssh-known-hosts.sh: ~/.ssh/known_hosts append-only, so no session's program can
 write over the file every session shares.
 
-On sami-rocqperf at 16:46Z on 2026-11-02 a test run with the real HOME wrote one github.com line
+On a dev box at 16:46Z on 2026-11-02 a test run with the real HOME wrote one github.com line
 over the box's 73-line known_hosts (`printf ... > "$HOME/.ssh/known_hosts"`), and ssh failed in
 every session until the file was restored. These tests run that same write against a file the
 installer protected, in a HOME of their own. They need passwordless sudo and a file system with

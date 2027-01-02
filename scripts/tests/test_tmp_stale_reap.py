@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""devbox/tmp-stale-reap ends each pass at its own deadline (dispatch://INFRA-672).
+"""devbox/tmp-stale-reap ends each pass at its own deadline.
 
 At load 500 on 2026-11-03 a pass ran from 08:16:48Z until systemd killed it at the unit's
 30-minute TimeoutStartSec, 265 removals in: the listing and the /proc scan took 7 minutes and

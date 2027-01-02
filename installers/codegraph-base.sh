@@ -2,8 +2,10 @@
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=scripts/overlay-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/overlay-env.sh"
 # installers/codegraph-base.sh: the host's copy of a Legion worker release's CodeGraph, which shims/codegraph runs for
-# the host's own sessions, and never in an agent box (dispatch://INFRA-6812; spec R7 and R31).
+# the host's own sessions, and never in an agent box (spec R7 and R31).
 #
 # In that release, /opt/codegraph/bin/codegraph is the Legion launcher: in a checkout of a repository its
 # codegraph-base lists, the first index comes from the base of the default branch and stock sync, not a full build.
@@ -49,8 +51,20 @@ dest="$root/$digest"
 # The checks run the system's tools (git, timeout, and python3 for the launcher's build lock) from the PATH that
 # `command -p` uses: a shim or a wrapper earlier on the caller's PATH could read the caller's HOME or configuration.
 probe_path=/usr/bin:/bin
-# The repositories whose checkouts start from a base (spec R7); a release must list both.
-listed_repositories=(github.com/cybermonklabs/legion github.com/theorem-labs/agent-infra)
+# The repositories whose checkouts start from a base (spec R7); a release must list each. The work repositories come from
+# the private overlay's CODEGRAPH_BASE_REPOSITORIES (space-joined, as github.com/<owner>/<name>), and a value the
+# caller exports wins. Without them the check covers legion alone, and says so once.
+listed_repositories=(github.com/cybermonklabs/legion)
+work_repositories="${CODEGRAPH_BASE_REPOSITORIES:-}"
+[[ -n "$work_repositories" ]] || work_repositories="$(dotfiles_overlay_value CODEGRAPH_BASE_REPOSITORIES)" \
+    || work_repositories=""
+read -ra work_listed <<< "$work_repositories"
+if ((${#work_listed[@]})); then
+    listed_repositories+=("${work_listed[@]}")
+else
+    # In a subshell that ignores SIGPIPE: a stderr nobody can write to (/dev/full, a pipe nobody reads) cannot stop the run.
+    (trap '' PIPE; dotfiles_overlay_missing "codegraph-base: the check covers github.com/cybermonklabs/legion alone. The work repositories that host sessions also start from a base (CODEGRAPH_BASE_REPOSITORIES)") || true
+fi
 probe="" probe_pid="" launching="" stopping=""
 
 # in_probe DIR CMD...: CMD in DIR with an environment of its own (env -i): the system's PATH; HOME, TMPDIR, the build
@@ -139,8 +153,9 @@ check_copy() {
     mkdir "$probe/home" "$probe/tmp" "$probe/buckets" "$probe/store" "$probe/empty" \
         && checkout unlisted https://github.com/codegraph-base/unlisted.git probe.ts \
             'export function codegraphBaseProbe(): number { return 1; }' || failed=scratch
-    for repository in "${listed_repositories[@]}"; do
-        [[ -n "$failed" ]] || checkout "${repository##*/}" "https://$repository.git" README probe || failed=scratch
+    # Each listed repository's checkout is named by its place in the list: two repositories can share a last path part.
+    for i in "${!listed_repositories[@]}"; do
+        [[ -n "$failed" ]] || checkout "listed-$i" "https://${listed_repositories[$i]}.git" README probe || failed=scratch
     done
     [[ "$failed" != scratch ]] \
         || failed="check cannot make its scratch checkouts in $probe with the git in $probe_path"
@@ -151,9 +166,9 @@ check_copy() {
             || rc=$?
         ((rc == 10)) || failed="codegraph-base classify of an empty directory exited $rc, not 10 (unlisted)"
     fi
-    for repository in "${listed_repositories[@]}"; do
+    for i in "${!listed_repositories[@]}"; do
         [[ -z "$failed" ]] || break
-        dir="$probe/${repository##*/}" rc=0
+        repository="${listed_repositories[$i]}" dir="$probe/listed-$i" rc=0
         in_probe "$dir" "$copy/libexec/codegraph-base/codegraph-base" classify "$dir" > "$probe/classify.out" 2>&1 \
             || rc=$?
         ((rc == 0)) && grep -q '"state":"listed"' "$probe/classify.out" \
@@ -169,9 +184,9 @@ check_copy() {
         fi
     fi
     # The pod step names the repository as the config spells it, and GitHub names are not case-sensitive.
-    for repository in "${listed_repositories[@]}"; do
+    for i in "${!listed_repositories[@]}"; do
         [[ -z "$failed" ]] || break
-        dir="$probe/${repository##*/}" rc=0
+        repository="${listed_repositories[$i]}" dir="$probe/listed-$i" rc=0
         in_probe "$dir" "$copy/bin/codegraph" init --yes "$dir" > /dev/null 2> "$probe/init.err" || rc=$?
         said="$(grep -i -m1 '^CodeGraph base: base-missing for ' "$probe/init.err" || true)"
         said="${said#*base-missing for }"
@@ -244,7 +259,14 @@ else
         docker pull --quiet "$image" > /dev/null
         pulled=yes
     fi
-    container="$(docker create "$image" /bin/true)"
+    # docker create prints the warnings the daemon returns with the container it made (an image platform that does not
+    # match the host's). They go through a file: on a stderr pipe nobody reads, SIGPIPE would end the docker client
+    # after the container exists and before this run has its ID to remove it. A warning that cannot be written is dropped.
+    created=0
+    container="$(docker create "$image" /bin/true 2> "$staging/create.err")" || created=$?
+    (trap '' PIPE; cat -- "$staging/create.err" >&2) || true
+    rm -f -- "$staging/create.err"
+    ((created == 0)) || exit "$created"
     docker cp "$container:/opt/codegraph" "$staging/codegraph"
     rm -f -- "$staging/codegraph/node"
     docker cp "$container:/opt/node/bin/node" "$staging/codegraph/node"

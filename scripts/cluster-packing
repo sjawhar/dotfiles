@@ -6,12 +6,15 @@ Usage: cluster-packing [--context NAME]... [--json]
 For every machine class (a node's GKE machine type, since the build farm's pools are
 auto-provisioned and their names carry no meaning), it prints the nodes in that class, the vCPU
 and memory they hold, what the pods on them ask for, and the share that is asked for -- the
-packing. It reads nodes and pods and writes nothing. With no --context it reads each worker
-cluster of the Kueue MultiKueue manager theorem-multikueue, since the manager sends each build or
-grade Job to one of them and runs no pod itself.
+packing. It reads nodes and pods and writes nothing. With no --context it reads the contexts
+CLUSTER_PACKING_CONTEXTS names (space-separated): the caller's value, else the private overlay's
+env.sh (scripts/overlay-env.sh). For the build farm these are the worker clusters of its Kueue
+MultiKueue manager, which sends each build or grade Job to one of them and runs no pod itself.
+With neither --context nor CLUSTER_PACKING_CONTEXTS it reads nothing, says where the list comes
+from, and exits 1.
 
 Why it is here rather than in /tmp: this reading is half of the build-farm target in the speed
-log (dispatch://INFRA-6), and the two helper scripts that used to take it lived in /tmp, were
+log, and the two helper scripts that used to take it lived in /tmp, were
 lost in the 2026-11-04 18:05:53Z reset, and were in no repository. Three ticks in a row then
 reported the measurement as unmeasured with no way to restore it. A number a target depends on
 lives with the code.
@@ -25,14 +28,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
-DEFAULT_CONTEXTS = (
-    "gke_theorem-agent-infra_us-west1_dispatch",
-    "gke_theorem-agent-infra_us-central1_theorem-us-central1",
-    "gke_theorem-agent-infra_us-west1-b_grade-us-west1",
-)
+OVERLAY_ENV_SH = Path(__file__).resolve().parent / "overlay-env.sh"
+
+
+def default_contexts() -> list[str] | None:
+    """CLUSTER_PACKING_CONTEXTS from the caller, else from the private overlay; None when neither
+    names it. The overlay reader is this checkout's scripts/overlay-env.sh, and the overlay is the
+    one under DOTFILES_DIR, else under this checkout."""
+    named = os.environ.get("CLUSTER_PACKING_CONTEXTS", "")
+    if not named:
+        env = {**os.environ, "DOTFILES_DIR": os.environ.get("DOTFILES_DIR") or str(OVERLAY_ENV_SH.parents[1])}
+        done = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_value "$1"', str(OVERLAY_ENV_SH),
+                               "CLUSTER_PACKING_CONTEXTS"], capture_output=True, text=True, env=env, timeout=30)
+        named = done.stdout.strip() if done.returncode == 0 else ""
+    return named.split() or None
+
+
+def overlay_missing(what: str) -> None:
+    env = {**os.environ, "DOTFILES_DIR": os.environ.get("DOTFILES_DIR") or str(OVERLAY_ENV_SH.parents[1])}
+    subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_missing "$1"', str(OVERLAY_ENV_SH), what],
+                   env=env, timeout=30, check=False)
 
 
 def cpu(value: str | None) -> float:
@@ -119,13 +139,18 @@ def share(part: float, whole: float) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--context", action="append", dest="contexts",
-                        help="a kubectl context; repeatable (default: each worker cluster of the"
-                             " MultiKueue manager: dispatch, theorem-us-central1, grade-us-west1)")
+                        help="a kubectl context; repeatable (default: the contexts CLUSTER_PACKING_CONTEXTS"
+                             " names, from the caller or the private overlay)")
     parser.add_argument("--json", action="store_true", help="print the reading as JSON")
     options = parser.parse_args(argv)
+    contexts = options.contexts or default_contexts()
+    if not contexts:
+        overlay_missing("cluster-packing: no --context was given, and CLUSTER_PACKING_CONTEXTS, the clusters it reads"
+                        " by default,")
+        return 1
     out = []
     status = 0
-    for context in options.contexts or list(DEFAULT_CONTEXTS):
+    for context in contexts:
         try:
             out.append(measure(context))
         except Exception as error:

@@ -43,10 +43,10 @@ fi
 echo "config=${AZURE_CONFIG_DIR-unset} args=$*"
 """
 
-USER_PROFILE = '{"subscriptions": [{"user": {"name": "Sami@Theorem.dev", "type": "user"}}]}'
+USER_PROFILE = '{"subscriptions": [{"user": {"name": "Person@Example.com", "type": "user"}}]}'
 BOX_PROFILE = '{"subscriptions": [{"user": {"name": "systemAssignedIdentity", "type": "servicePrincipal"}}]}'
 CLIENT_ID = "00000000-1111-2222-3333-444444444444"
-TENANT = "aaa6ad34-51af-41e7-891f-f16f5c53c396"
+TENANT = "00000000-aaaa-4bbb-8ccc-dddddddddddd"
 FEDERATED_STUB = """
 if [ "${1-}" = login ]; then
     { printf '%s\\n' "$@"; printf 'STDIN=%s\\n' "$(cat)"; } >> "$LOGIN_LOG"
@@ -170,8 +170,11 @@ class AzShim(unittest.TestCase):
         self.addCleanup(stub.stop)
         write_stub(self.stub_dir, "az", FEDERATED_STUB)
         self.login_log = self.root / "login.log"
+        self.overlay_env = self.root / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True, exist_ok=True)
+        self.overlay_env.write_text(f"AZURE_AGENT_TENANT_ID={TENANT}\n", encoding="utf-8")
         return {**self.agent, "GCE_METADATA_HOST": stub.host, "LOGIN_LOG": str(self.login_log),
-                "SP_PROFILE": SP_PROFILE, **extra}
+                "SP_PROFILE": SP_PROFILE, "DOTFILES_DIR": str(self.root / "dotfiles"), **extra}
 
     def logins(self) -> list[list[str]]:
         if not self.login_log.exists():
@@ -254,6 +257,27 @@ class AzShim(unittest.TestCase):
         self.assertIn("AADSTS700213", result.stderr)
         self.assertFalse((self.box / ".agent-azure-login").exists())
 
+    def test_without_the_overlay_a_google_vm_refuses_the_federated_sign_in(self) -> None:
+        """The tenant is a work value from the private overlay: with no env.sh the sign-in is refused
+        before az runs, and the refusal names AZURE_AGENT_TENANT_ID and the overlay."""
+        env = self.google_vm(AGENT_AZURE_CLIENT_ID=CLIENT_ID)
+        self.overlay_env.unlink()
+        result = self.az(env, "account", "show")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("refusing the federated sign-in", result.stderr)
+        self.assertIn(f"AZURE_AGENT_TENANT_ID, the tenant, comes from the private overlay at {self.overlay_env.parent}",
+                      result.stderr)
+        self.assertEqual(self.logins(), [])
+        self.assertFalse((self.box / ".agent-azure-login").exists())
+
+    def test_a_tenant_the_caller_exports_wins_over_the_overlay(self) -> None:
+        own = "11111111-2222-4333-8444-555555555555"
+        result = self.az(self.google_vm(AGENT_AZURE_CLIENT_ID=CLIENT_ID, AZURE_AGENT_TENANT_ID=own), "account", "show")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        login = self.logins()[0]
+        self.assertEqual(login[login.index("--tenant") + 1], own)
+
     def test_a_google_vm_plain_shell_is_left_alone(self) -> None:
         env = {**self.google_vm(AGENT_AZURE_CLIENT_ID=CLIENT_ID)}
         del env["OMP_SESSION_ID"]
@@ -263,7 +287,7 @@ class AzShim(unittest.TestCase):
 
 
 class AzShimNonInteractiveSsh(unittest.TestCase):
-    """INFRA-1538: `ssh sami-devbox az account show` is an agent's command, not Sami's. The shim
+    """`ssh devbox az account show` is an agent's command, not Sami's. The shim
     takes the box identity for it and names the config dir it ended on; a person's own session —
     one with a terminal, sshd's (SSH_TTY set) or a tmux pane's, whatever one command reads on stdin
     — and a person who sets AGENT_SHIM_PERSON=1 keep their own login."""

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""`agentbox new --dir PATH` gives a box a host directory instead of a clone (dispatch://INFRA-702).
+"""`agentbox new --dir PATH` gives a box a host directory instead of a clone.
 
-50 of the 82 live sessions on sami-rocqperf on 2026-11-01 worked in a directory that is not a
+50 of the 82 live sessions on a dev box on 2026-11-01 worked in a directory that is not a
 repository — a lane's scratch tree, a directory of worktrees, a coordination root — so no box
 could be started for them: `new` demanded a `<repo>` and worked in its clone. `--dir` names an
 existing host directory, binds it read-write at its own path, and is the box's working directory
@@ -21,6 +21,7 @@ import shlex
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,8 @@ class AgentboxDirs(unittest.TestCase):
         (self.root / "dotfiles" / "agentbox").mkdir(parents=True, exist_ok=True)
         (self.root / "dotfiles" / "agentbox" / "mounts").symlink_to(DOTFILES / "agentbox" / "mounts")
         (self.root / "dotfiles" / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (self.root / "dotfiles" / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.root / "dotfiles" / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         self.run_args = self.root / "run-args"
         self.secretsd = self.root / "secretsd.sock"
         with socket.socket(socket.AF_UNIX) as sock:
@@ -97,10 +100,6 @@ class AgentboxDirs(unittest.TestCase):
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENTBOX_DISK": "0",
             "AGENTBOX_DURABLE": str(self.root / "durable"),
-            "AGENTBOX_COMPUTE_INVENTORY": str(self.root / "compute-inventory"),
-            "AGENTBOX_FARM_PKG": str(self.root / "farm-pkg"),
-            "AGENTBOX_FARM_ROOT": str(self.root / "grade-farm"),
-            "AGENTBOX_FARM_BOXID": str(self.root / "boxid"),
         }
 
     def tearDown(self) -> None:
@@ -317,8 +316,8 @@ class AgentboxDirs(unittest.TestCase):
         self.assertFalse(self.run_args.exists())
 
     def tree_with_store(self, name: str) -> tuple[Path, Path]:
-        """A checkout whose `.git/objects` is a SYMLINK to a store outside it, as
-        ~/src/machcsl-riscv and four other checkouts on sami-rocqperf are."""
+        """A checkout whose `.git/objects` is a SYMLINK to a store outside it, as five checkouts
+        on a dev box are."""
         tree = self.root / name
         (tree / ".git").mkdir(parents=True)
         store = self.root / "git-objects" / name
@@ -327,11 +326,11 @@ class AgentboxDirs(unittest.TestCase):
         return tree, store
 
     def test_a_named_tree_carries_the_object_store_that_lives_outside_it(self) -> None:
-        """A tree is not its objects. A box given ~/src/machcsl-riscv and not
-        /mnt/nvme/<user>/git-objects/machcsl-riscv answers `not a git repository` for every
+        """A tree is not its objects. A box given ~/src/<tree> and not
+        /mnt/nvme/<user>/git-objects/<tree> answers `not a git repository` for every
         command in it (measured 2026-11-01 in box agentbox-a0875d5a6f7c). `agentbox move` has
         always followed the store; `agentbox new --dir` did not."""
-        tree, store = self.tree_with_store("machcsl")
+        tree, store = self.tree_with_store("riscv")
         result = self.launch("--dir", str(tree))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         binds = self.binds_of(self.run_args.read_text(encoding="utf-8").splitlines())
@@ -438,72 +437,253 @@ class AgentboxDirs(unittest.TestCase):
         self.assertEqual([b for b in self.binds_of(args) if "durable" in b], [])
         self.assertEqual(self.env_of(args).get("AGENTBOX_DURABLE"), "none")
 
-    def test_every_box_binds_the_compute_ledger_rw_and_makes_it_when_missing(self) -> None:
-        """`ossv-vm create` from a box failed its ledger write (2026-11-03 03:01Z): boxes did not
-        bind /mnt/nvme/<user>/compute-inventory. Every box now gets it rw at its own path, made
-        when missing, and the launcher names it for doctor."""
-        ledger = self.root / "nvme" / "compute-inventory"
-        self.env["AGENTBOX_COMPUTE_INVENTORY"] = str(ledger)
-        args = self.run_args_of("--dir", str(self.lane))
-        self.assertTrue(ledger.is_dir())
-        self.assertIn(f"{ledger}:{ledger}", self.binds_of(args))
-        self.assertEqual(self.env_of(args).get("AGENTBOX_COMPUTE_INVENTORY"), str(ledger))
+    def private_mounts(self, *lines: str, name: str = "mounts") -> None:
+        """The private overlay's agentbox/mounts (or the agentbox/<name> beside it) in the
+        fixture's dotfiles tree."""
+        mounts = self.root / "dotfiles" / ".secrets" / "dotfiles" / "agentbox" / name
+        mounts.parent.mkdir(parents=True, exist_ok=True)
+        _ = mounts.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
 
-    def test_every_box_binds_the_grading_farm_paths_and_only_those_three(self) -> None:
-        """`farm` is ~/.local/bin/farm, a symlink to /mnt/nvme/<user>/farm-pkg/bin/farm, so a box
-        without that directory has a dangling link and every farm call dies (sami-devbox,
-        2026-11-04 18:05Z, which stopped the release builds). Each box binds the package
-        read-only and the farm root and the box identity read-write, each at its own path, and
-        /mnt/nvme/<user> as a whole is never bound (Sami, dispatch://INFRA-702)."""
-        pkg, root, boxid = (self.root / "nvme" / n for n in ("farm-pkg", "grade-farm", "boxid"))
-        for d in (pkg, root, boxid):
-            d.mkdir(parents=True)
-        self.env |= {"AGENTBOX_FARM_PKG": str(pkg), "AGENTBOX_FARM_ROOT": str(root),
-                     "AGENTBOX_FARM_BOXID": str(boxid)}
+    def test_an_absolute_private_allow_list_entry_is_bound_at_its_own_path(self) -> None:
+        """A host path outside the home (a lane's state on a local disk) goes in the private
+        overlay's agentbox/mounts as an absolute path. It is bound at its own path while it exists;
+        an absent rw one whose row says `make` is made (mode 700) when only its parent exists; an
+        absent rw one without `make`, like an absent ro one (even with `make`), is neither made nor
+        bound; an ro one is bound read-only; an entry the host can neither show nor make is left
+        out; and the parent is never bound whole."""
+        disk = self.root / "nvme"
+        (disk / "pkg").mkdir(parents=True)
+        made = disk / "ledger"
+        self.private_mounts("# a comment", f"rw {made} make", f"ro {disk / 'pkg'}", f"rw {disk / 'unmade'}",
+                            f"rw {self.root / 'no-parent' / 'x'} make", f"ro {disk / 'absent'} make")
         binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
-        self.assertIn(f"{pkg}:{pkg}:ro", binds)
-        self.assertNotIn(f"{pkg}:{pkg}", binds)
-        self.assertIn(f"{root}:{root}", binds)
-        self.assertIn(f"{boxid}:{boxid}", binds)
-        nvme = self.root / "nvme"
-        self.assertNotIn(f"{nvme}:{nvme}", binds)
+        self.assertTrue(made.is_dir())
+        self.assertEqual(stat.S_IMODE(made.stat().st_mode), 0o700)
+        self.assertIn(f"{made}:{made}", binds)
+        self.assertIn(f"{disk / 'pkg'}:{disk / 'pkg'}:ro", binds)
+        self.assertNotIn(f"{disk / 'pkg'}:{disk / 'pkg'}", binds)
+        for absent in (self.root / "no-parent", disk / "unmade", disk / "absent"):
+            self.assertFalse(absent.exists(), absent)
+        self.assertFalse(any(name in b for b in binds for name in ("no-parent", "unmade", "absent")), binds)
+        self.assertNotIn(f"{disk}:{disk}", binds)
 
-    def test_a_host_without_the_grading_farm_binds_none_of_its_paths(self) -> None:
-        """The fixture's three paths do not exist, as on a machine with no grading farm. The
-        allow-list's own ~/.config/grade-farm is a home path and is bound as ever."""
+    def test_each_mounts_file_beside_the_private_allow_list_is_read_with_it(self) -> None:
+        """The overlay may split its allow-list: agentbox/mounts and each agentbox/mounts.<name>
+        beside it are read together, home paths and absolute paths alike. A file of another name
+        there is not an allow-list and is not read."""
+        disk = self.root / "nvme"
+        (disk / "from-mounts").mkdir(parents=True)
+        (disk / "from-named").mkdir()
+        (disk / "from-other").mkdir()
+        (self.home / ".config" / "named-home").mkdir()
+        self.private_mounts(f"rw {disk / 'from-mounts'}")
+        self.private_mounts(f"rw {disk / 'from-named'}", "rw .config/named-home", name="mounts.work")
+        self.private_mounts(f"rw {disk / 'from-other'}", name="README")
         binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
-        gone = [str(self.root / n) for n in ("farm-pkg", "grade-farm", "boxid")]
-        self.assertEqual([b for b in binds if b.split(":")[0] in gone], [])
+        for path in (disk / "from-mounts", disk / "from-named", self.home / ".config" / "named-home"):
+            self.assertIn(f"{path}:{path}", binds)
+        self.assertFalse(any("from-other" in b for b in binds), binds)
 
-    def test_a_dir_naming_a_grading_farm_path_is_not_bound_twice(self) -> None:
-        """docker refuses two mounts at one destination and ends the launch."""
-        root = self.root / "nvme" / "grade-farm"
-        root.mkdir(parents=True)
-        self.env["AGENTBOX_FARM_ROOT"] = str(root)
-        result = self.launch("--dir", str(self.lane), "--dir", str(root))
+    def test_without_the_private_allow_list_no_absolute_path_is_bound(self) -> None:
+        """The control: the public allow-list holds home paths alone, so a host path outside the
+        home reaches a box only through the private overlay."""
+        public = (DOTFILES / "agentbox" / "mounts").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line for line in public if line[:3] in ("rw ", "ro ") and line[3:].startswith("/")], [])
+        disk = self.root / "nvme"
+        (disk / "pkg").mkdir(parents=True)
+        binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
+        self.assertFalse(any(b.startswith(f"{disk}") for b in binds), binds)
+
+    def test_a_dir_naming_an_absolute_allow_list_path_is_bound_once_and_writable(self) -> None:
+        """docker refuses two mounts at one destination and ends the launch, so a --dir that the
+        private allow-list already gives every box read-write is not bound again."""
+        key_dir = self.root / "run-user" / "keys"
+        key_dir.mkdir(parents=True)
+        self.private_mounts(f"rw {key_dir}")
+        result = self.launch("--dir", str(self.lane), "--dir", str(key_dir))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         binds = self.binds_of(self.run_args.read_text(encoding="utf-8").splitlines())
-        self.assertEqual([b for b in binds if b.startswith(f"{root}:")], [f"{root}:{root}"])
-        self.assertIn("grading farm's root", result.stderr + result.stdout)
+        self.assertEqual([b for b in binds if b.split(":")[1:2] == [str(key_dir)]], [f"{key_dir}:{key_dir}"], binds)
+        self.assertIn(f"gives every box {key_dir} read-write", result.stderr + result.stdout)
 
-    def test_doctor_checks_the_compute_ledger_is_writable(self) -> None:
-        ledger = self.root / "ledger"
-        ledger.mkdir()
-        def check(value: str | None) -> str:
-            env = {k: v for k, v in self.env.items() if k != "AGENTBOX_COMPUTE_INVENTORY"}
-            if value is not None:
-                env["AGENTBOX_COMPUTE_INVENTORY"] = value
-            script = (f'source "{AGENTBOX}"\n' 'ok() { echo "ok   $*"; }; fail() { echo "FAIL $*"; }\n'
-                      'eval "$DURABLE_CHECK"\ncheck_compute_inventory\n')
-            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60).stdout
-        self.assertIn(f"ok   compute ledger {ledger} is writable", check(str(ledger)))
-        ledger.chmod(0o555)
-        try:
-            self.assertIn("FAIL compute ledger", check(str(ledger)))
-        finally:
-            ledger.chmod(0o755)
-        self.assertIn("this box predates its bind", check(None))
-        self.assertIn("note box: no compute ledger", check("none"))
+    def test_a_dir_above_an_absolute_allow_list_path_carries_it(self) -> None:
+        """A --dir naming a directory above an entry already shows the entry at its own path."""
+        parent = self.root / "nvme"
+        entry = parent / "state"
+        entry.mkdir(parents=True)
+        self.private_mounts(f"rw {entry}")
+        binds = self.binds_of(self.run_args_of("--dir", str(parent)))
+        self.assertIn(f"{parent}:{parent}", binds)
+        self.assertFalse(any(b.startswith(f"{entry}:") for b in binds), binds)
+
+    def binds_at(self, binds: list[str], path: Path) -> list[str]:
+        """The binds whose destination is PATH."""
+        return [b for b in binds if b.split(":")[1:2] == [str(path)]]
+
+    def test_a_read_only_entry_under_a_read_write_bind_is_bound_after_it(self) -> None:
+        """An ro entry below an rw bind was left out as already shown, so the box could write it.
+        Whether the rw bind is a --dir or another allow-list row, the ro entry is bound read-only
+        after it, below it, where docker mounts it over the rw one. The control: an ro entry under
+        no bind is bound read-only too."""
+        disk = self.root / "nvme"
+        pkg = disk / "pkg"
+        pkg.mkdir(parents=True)
+        alone = self.root / "elsewhere" / "pkg"
+        alone.mkdir(parents=True)
+        for parent_from in ("--dir", "row"):
+            with self.subTest(parent=parent_from):
+                self.private_mounts(f"ro {pkg}", f"ro {alone}", *([f"rw {disk}"] if parent_from == "row" else []))
+                options = ("--dir", str(self.lane), *(("--dir", str(disk)) if parent_from == "--dir" else ()))
+                binds = self.binds_of(self.run_args_of(*options))
+                self.assertEqual(self.binds_at(binds, disk), [f"{disk}:{disk}"], binds)
+                self.assertEqual(self.binds_at(binds, pkg), [f"{pkg}:{pkg}:ro"], binds)
+                self.assertGreater(binds.index(f"{pkg}:{pkg}:ro"), binds.index(f"{disk}:{disk}"), binds)
+                self.assertEqual(self.binds_at(binds, alone), [f"{alone}:{alone}:ro"], binds)
+
+    def test_entries_are_decided_from_the_top_down_so_each_keeps_its_mode(self) -> None:
+        """In any row order, an rw entry under an ro entry under an rw entry is bound three times,
+        each in its own mode and after the one above it; an entry below one of its own mode is not
+        bound again."""
+        disk = self.root / "nvme"
+        pkg, cache = disk / "pkg", disk / "pkg" / "cache"
+        cache.mkdir(parents=True)
+        (pkg / "docs").mkdir()
+        (disk / "state" / "deeper").mkdir(parents=True)
+        self.private_mounts(f"rw {cache}", f"ro {pkg / 'docs'}", f"rw {disk / 'state' / 'deeper'}", f"ro {pkg}",
+                            f"rw {disk}")
+        binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
+        self.assertEqual([b for b in binds if b.startswith(f"{disk}")],
+                         [f"{disk}:{disk}", f"{pkg}:{pkg}:ro", f"{cache}:{cache}"], binds)
+
+    def test_one_path_named_twice_is_bound_once_and_read_only(self) -> None:
+        """docker refuses a second mount at one destination and ends the launch. Read-only wins,
+        being the safer: an rw row and an ro row naming one path, a home path or a host path, give
+        one read-only bind, and the rw row does not make a path that is absent; an ro row naming a
+        ~/src link's target turns that link's bind read-only. One path named twice in one mode is
+        bound once."""
+        disk = self.root / "nvme"
+        for name in ("both", "twice", "linked"):
+            (disk / name).mkdir(parents=True, exist_ok=True)
+        (self.home / ".config" / "both").mkdir()
+        (self.src / "linked").symlink_to(disk / "linked")
+        self.private_mounts(f"rw {disk / 'both'}", f"rw {disk / 'twice'}", f"ro {disk / 'linked'}",
+                            f"rw {disk / 'absent'} make", "rw .config/both", "rw .config/twice", "rw .config/absent")
+        self.private_mounts(f"ro {disk / 'both'}/", f"rw {disk / 'twice'}", f"ro {disk / 'absent'}",
+                            "ro .config/both", "rw .config/twice", "ro .config/absent", name="mounts.work")
+        binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
+        twice = self.home / ".config" / "twice"
+        for path, mode in ((disk / "both", ":ro"), (disk / "twice", ""), (disk / "linked", ":ro"),
+                           (self.home / ".config" / "both", ":ro"), (twice, "")):
+            self.assertEqual(self.binds_at(binds, path), [f"{path}:{path}{mode}"], binds)
+        for path in (disk / "absent", self.home / ".config" / "absent"):
+            self.assertEqual(self.binds_at(binds, path), [], binds)
+            self.assertFalse(path.exists(), path)
+
+    def test_a_dir_under_a_read_only_entry_below_a_read_write_one_is_said_to_be_read_only(self) -> None:
+        """The deepest entry above a --dir decides, as in the box: one under an ro entry below an
+        rw entry is read-only there and is not bound again. The control: a --dir beside it, under
+        the rw entry alone, is read-write."""
+        disk = self.root / "nvme"
+        inside, beside = disk / "pkg" / "sub", disk / "state"
+        inside.mkdir(parents=True)
+        beside.mkdir()
+        self.private_mounts(f"rw {disk}", f"ro {disk / 'pkg'}")
+        result = self.launch("--dir", str(self.lane), "--dir", str(inside), "--dir", str(beside))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        said = {path: [line for line in result.stderr.splitlines() if f"--dir '{path}' is not mounted again" in line]
+                for path in (inside, beside)}
+        self.assertEqual(len(said[inside]), 1, result.stderr)
+        self.assertTrue(said[inside][0].endswith(f"gives every box {disk / 'pkg'} READ-ONLY"), said[inside])
+        self.assertEqual(len(said[beside]), 1, result.stderr)
+        self.assertTrue(said[beside][0].endswith(f"gives every box {disk} read-write"), said[beside])
+        binds = self.binds_of(self.run_args.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(self.binds_at(binds, inside) + self.binds_at(binds, beside), [], binds)
+
+    def test_restart_registry_check_counts_the_rows_a_box_gets(self) -> None:
+        """scripts/restart-registry-check mirrors these allow-list rules (its home_allow_list), since
+        sourcing this script would make directories. This pins the two to one fixture: of the paths
+        the rows name, the check counts exactly those a box gets. The check runs before the launch,
+        because the launch makes the rw paths it binds."""
+        disk = self.root / "nvme"
+        for top in (self.home, disk):
+            for name in ("rw-present", "ro-present", "banned", "both-present"):
+                (top / name).mkdir(parents=True, exist_ok=True)
+        public = self.root / "dotfiles" / "agentbox" / "mounts"
+        public.unlink()
+        _ = public.write_text("rw rw-present\nrw rw-absent/\nro ro-present\nro ro-absent\nban banned\n# rw commented\n"
+                              "rw .gitconfig\n", encoding="utf-8")
+        self.private_mounts("rw both-present", "ro both-present", "rw both-absent", "ro both-absent",
+                            f"rw {disk}/rw-present", f"rw {disk}/rw-made/ make", f"rw {disk}/rw-unmade",
+                            f"rw {self.root}/no-parent/x make",
+                            f"ro {disk}/ro-present", f"ro {disk}/ro-absent", f"ban {disk}/banned",
+                            f"rw {disk}/both-present", f"ro {disk}/both-present", f"rw {disk}/both-absent make",
+                            f"ro {disk}/both-absent")
+        names = ("rw-present", "rw-absent", "rw-made", "rw-unmade", "ro-present", "ro-absent", "banned", "both-present",
+                 "both-absent", "commented", ".gitconfig")
+        named = {top / name for top in (self.home, disk) for name in names} | {self.root / "no-parent" / "x"}
+        gets = {self.home / name for name in ("rw-present", "rw-absent", "ro-present", "both-present")} \
+            | {disk / name for name in ("rw-present", "rw-made", "ro-present", "both-present")}
+        load = ("import importlib.machinery, importlib.util, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('check', sys.argv[1])\n"
+                "spec = importlib.util.spec_from_loader('check', loader)\n"
+                "assert spec is not None\n"
+                "module = importlib.util.module_from_spec(spec)\n"
+                "loader.exec_module(module)\n"
+                "print('\\n'.join(module.home_allow_list(module.private_mounts())))\n")
+        counted = subprocess.run([sys.executable, "-c", load, str(DOTFILES / "scripts" / "restart-registry-check")],
+                                 env=self.env, capture_output=True, text=True, check=True, timeout=60).stdout
+        bound = {Path(b.split(":")[1]) for b in self.binds_of(self.run_args_of("--dir", str(self.lane))) if ":" in b}
+        self.assertEqual(named & bound, gets, sorted(map(str, named & bound)))
+        self.assertEqual(named & {Path(p) for p in counted.splitlines()}, gets, counted)
+
+    def overlay(self, **values: str) -> None:
+        """The private overlay's env.sh in the fixture's dotfiles tree."""
+        env_sh = self.root / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        env_sh.parent.mkdir(parents=True, exist_ok=True)
+        _ = env_sh.write_text("# a comment\n" + "".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+
+    def test_a_box_session_takes_its_context_slack_secret_and_memory_address_from_the_overlay(self) -> None:
+        """As scripts/agent-session does: the overlay's omp context and slack_post secret name
+        always, over the caller's; the memory graph address from the overlay when the caller has
+        none; and jj reads the overlay's config after the public one, as ~/.bashrc orders them."""
+        self.overlay(OMP_DEFAULT_CONTEXT="work", SLACK_POST_SECRET_NAME="EXAMPLE:SECRET",
+                     CTX_SERVER="http://ctx.example.com")
+        jj = self.root / "dotfiles" / ".secrets" / "dotfiles" / "jj" / "config.toml"
+        jj.parent.mkdir(parents=True)
+        _ = jj.write_text("[user]\nemail = \"agent@example.com\"\n", encoding="utf-8")
+        result = self.launch("--dir", str(self.lane), OMP_CONTEXT="personal", SLACK_POST_SECRET_NAME="caller-token")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        env = self.env_of(self.run_args.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(env.get("OMP_CONTEXT"), "work")
+        self.assertEqual(env.get("SLACK_POST_SECRET_NAME"), "EXAMPLE:SECRET")
+        self.assertEqual(env.get("CTX_SERVER"), "http://ctx.example.com")
+        dot = self.root / "dotfiles"
+        self.assertEqual(env.get("JJ_CONFIG"), f"{self.home}/.config/jj/config.toml:{dot}/.jjconfig.toml:{jj}")
+        self.assertNotIn("comes from the private overlay", result.stderr)
+
+    def test_the_callers_memory_address_wins_over_the_overlay(self) -> None:
+        self.overlay(CTX_SERVER="http://ctx.example.com")
+        args = self.run_args_of("--dir", str(self.lane), CTX_SERVER="http://mine.example.com")
+        self.assertEqual(self.env_of(args).get("CTX_SERVER"), "http://mine.example.com")
+
+    def test_without_the_overlay_a_box_session_leaves_each_value_out_and_says_so_once(self) -> None:
+        """No committed value stands in: the context is the caller's (a bare -e), the Slack
+        secret name and the memory address are not passed at all, and jj reads the public config
+        alone. One line names all four."""
+        result = self.launch("--dir", str(self.lane), SLACK_POST_SECRET_NAME="caller-token")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = self.run_args.read_text(encoding="utf-8").splitlines()
+        env = self.env_of(args)
+        self.assertIn(("-e", "OMP_CONTEXT"), list(zip(args, args[1:])))
+        for name in ("OMP_CONTEXT", "SLACK_POST_SECRET_NAME", "CTX_SERVER"):
+            self.assertNotIn(name, env, env)
+        dot = self.root / "dotfiles"
+        self.assertEqual(env.get("JJ_CONFIG"), f"{self.home}/.config/jj/config.toml:{dot}/.jjconfig.toml")
+        said = [line for line in result.stderr.splitlines() if line.startswith("agentbox: the box session's ")]
+        self.assertEqual(len(said), 1, result.stderr)
+        for name in ("jj/config.toml", "OMP_DEFAULT_CONTEXT", "SLACK_POST_SECRET_NAME", "CTX_SERVER"):
+            self.assertIn(name, said[0])
+        self.assertIn(f"comes from the private overlay at {self.root / 'dotfiles'}/.secrets/dotfiles", said[0])
 
     def check_durable(self, durable: Path | None, host_fs: str | None,
                       **extra_env: str) -> subprocess.CompletedProcess[str]:
@@ -581,8 +761,8 @@ class AgentboxDirs(unittest.TestCase):
         """01a1798a's box spec of its 2026-11-02T10:42Z move, under the fixture root: its
         working tree, the git object store and two lane trees, which still exist, and its old
         omp's TMPDIR (session-tmp/53458-LivaHYZv), which was removed when that omp exited."""
-        work = self.root / "src-machcsl-riscv"
-        kept = [self.root / "nvme" / name for name in ("git-objects", "frac-verify", "tmp/verified-linux")]
+        work = self.root / "src-riscv"
+        kept = [self.root / "nvme" / name for name in ("git-objects", "frac-verify", "tmp/shared-reviews")]
         gone = self.root / "nvme" / "session-tmp" / "53458-LivaHYZv"
         for path in (work, *kept, gone):
             path.mkdir(parents=True)
@@ -625,7 +805,7 @@ class AgentboxDirs(unittest.TestCase):
 
     def test_a_resume_goes_on_without_a_file_and_past_a_dir_the_durable_disk_covers(self) -> None:
         """2026-11-04 10:09:59Z: a re-box's spec named /mnt/durable/sami/nvme-cold/sami/tmp/cvp,
-        which the durable disk's bind already covers, and /mnt/nvme/sami/tmp/ossv172-codex-turns.md,
+        which the durable disk's bind already covers, and /mnt/nvme/sami/tmp/codex-turns.md,
         a FILE; `agentbox new` refused the file and the session was dead for 20 minutes. The
         resume now starts: the covered path is not bound twice and the file is left out, each
         named with its reason. A plain launch still refuses the file, and a resume whose FIRST
@@ -634,7 +814,7 @@ class AgentboxDirs(unittest.TestCase):
         work.mkdir(parents=True)
         covered = self.root / "durable" / "nvme-cold" / "sami" / "tmp" / "cvp"
         covered.mkdir(parents=True)
-        a_file = self.root / "nvme" / "tmp" / "ossv172-codex-turns.md"
+        a_file = self.root / "nvme" / "tmp" / "codex-turns.md"
         a_file.parent.mkdir(parents=True)
         a_file.write_text("x", encoding="utf-8")
         spec = ["--dir", str(work), "--dir", str(covered), "--dir", str(a_file)]
@@ -656,31 +836,19 @@ class AgentboxDirs(unittest.TestCase):
         self.assertIn(f"--dir '{a_file}', the first --dir", first.stderr)
         self.assertFalse(self.run_args.exists(), "no box may start")
 
-
-    def test_a_named_checkout_carries_its_borrowed_store_and_gateway_ssh_identity(self) -> None:
+    def test_a_named_checkout_carries_its_borrowed_store(self) -> None:
         """Storage follows the selected checkout; unrelated workspace roots stay private."""
-        store = self.root / "oss-verifier" / "oss-verify-proofs-internal"
+        store = self.root / "shared" / "proofs-store"
         (store / "objects").mkdir(parents=True)
         alternates = self.src / "repo1" / ".git" / "objects" / "info"
         alternates.mkdir(parents=True)
         (alternates / "alternates").write_text(f"{store}/objects\n", encoding="utf-8")
-        ssh_dir = self.root / "oss-verifier" / "ssh"
-        ssh_dir.mkdir(parents=True)
-        args = self.run_args_of(f"--dir {self.src / 'repo1'}", **{"AGENTBOX_OSSV_SSH": str(ssh_dir)})
+        args = self.run_args_of(f"--dir {self.src / 'repo1'}")
         self.assertIn(f"{store}:{store}", args, args)
-        self.assertIn(f"{ssh_dir}:{ssh_dir}", args, args)
-
-    def test_a_named_runtime_key_directory_is_bound_writable_once(self) -> None:
-        """The gateway-key writer keeps writable access without duplicate mount destinations."""
-        key_dir = f"/run/user/{os.getuid()}/verified-grader"
-        args = self.run_args_of(f"--dir {key_dir}")
-        self.assertIn(f"{key_dir}:{key_dir}", args, args)
-        self.assertNotIn(f"{key_dir}:{key_dir}:ro", args, args)
 
     def test_the_key_dir_is_a_mount_of_its_own_under_no_other_bind(self) -> None:
         """A box can replace anything in a directory it has bound read-write, a link at the key
-        dir's name included, and each host write into the key dir then follows that link
-        (dispatch://INFRA-3462). So the key dir (box_keydir) is bound on its own, at the path the
+        dir's name included, and each host write into the key dir then follows that link. So the key dir (box_keydir) is bound on its own, at the path the
         box's agent-secrets client reads, and no other bind's source is the key dir or a
         directory above it. The key dir was run-user/agent-secrets before, inside the source of
         the box's /run/user/<uid>. The secretsd socket is the fixture's, so the launch does not

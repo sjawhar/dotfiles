@@ -39,6 +39,7 @@ class ModelsCheck(unittest.TestCase):
             if source.exists():
                 shutil.copy2(source, self.dot / "scripts" / name)
         shutil.copy2(DOTFILES / "shims" / "omp", self.dot / "shims" / "omp")
+        shutil.copy2(DOTFILES / "scripts" / "overlay-env.sh", self.dot / "scripts" / "overlay-env.sh")
         write(self.home / "bin" / "mise", '#!/bin/sh\n[ "$*" = "env -s bash" ]\n', True)
         write(self.dot / "scripts" / "agent-session", '#!/bin/sh\nprintf "launched\\n"\n', True)
         tools = [str(Path(sys.executable).parent), str(Path(shutil.which("yq")).parent)]

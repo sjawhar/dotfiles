@@ -11,16 +11,24 @@ auto_restart=yes:
    are both valid (omp --help: --restore resumes, then continues the interrupted turn and subagents),
    and so are an id, an id prefix, or a transcript path.
 2. drift from a known-good restart: for each session that also has a script in KNOWN_GOOD_DIR
-   (default /mnt/durable/sami/restart-2026-11-04/entries, the 11-04 restart that worked), a lost
+   (default <durable>/restart-2026-11-04/entries, the 11-04 restart that worked; <durable> is the
+   /mnt/durable/<user> that holds the registry), a lost
    agentbox, --dir binds the known-good command had and the entry lacks, and a changed cwd.
    Drift is a question for the owner, not an error: a finished worktree is a fine bind to drop.
    A bind the session still needs is not: inside a box an unbound path is an EMPTY LOOKALIKE, so
    the session comes back reading empty directories with no error.
 
 3. after= paths a box cannot see: an absolute path the restart message names that is under no --dir,
-   not ~/src, /mnt/durable/sami, the dotfiles or the home allow-list (~/.dotfiles/agentbox/mounts),
-   for an entry whose resume= makes a box. A box's own /tmp and $HOME files die with the box. A hit
+   not ~/src, /mnt/durable/sami, the dotfiles or the home allow-list (the rows of agentbox/mounts and
+   of the private overlay's agentbox/mounts and agentbox/mounts.*, all under $DOTFILES_DIR, default
+   ~/.dotfiles, each optional, counted as scripts/agentbox binds them: home_allow_list; with no
+   overlay file, the check says so once and counts the public rows alone), for an entry whose
+   resume= makes a box. A box's own /tmp and $HOME files die with the box. A hit
    is a question for the owner too: a note may name a path to say NOT to use it, or reach it over ssh.
+   A path counts when it starts with ~, $HOME, /home, /mnt, /tmp, /var, /opt or a root that
+   RESTART_REGISTRY_ROOTS names (colon-joined: the caller's, else the private overlay's; with
+   neither, the check says so once and reads the generic roots alone). One line says what of the
+   two the overlay lacks.
 
 Read-only. Exit 1 when any auto_restart entry has a fault from (1).
 """
@@ -29,6 +37,7 @@ import getpass
 import os
 import pathlib
 import re
+import subprocess
 
 HOME = os.path.expanduser('~')
 
@@ -46,8 +55,6 @@ DURABLE = durable_dir()
 DEFAULT_REGISTRY = DURABLE / 'restart-registry/sessions'
 DEFAULT_KNOWN_GOOD = DURABLE / 'restart-2026-11-04/entries'
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-REG = DEFAULT_REGISTRY
-GOOD = DEFAULT_KNOWN_GOOD
 
 
 def entry(path):
@@ -60,11 +67,11 @@ def entry(path):
     return kv
 
 
-def known_good():
+def known_good(directory: pathlib.Path = DEFAULT_KNOWN_GOOD):
     out = {}
-    if not GOOD.is_dir():
+    if not directory.is_dir():
         return out
-    for f in sorted(GOOD.glob('*.sh')):
+    for f in sorted(directory.glob('*.sh')):
         text = f.read_text()
         m = re.search(UUID, text)
         if not m:
@@ -113,8 +120,8 @@ def covered_by(path, binds):
 
     A box mounts a --dir at its own absolute path, so binding a parent shows every child under
     it. Replacing twelve sibling binds with their one parent is a tidier entry, not a loss, and
-    on 2026-11-05 three lanes had to prove that to me one `findmnt -T` at a time (the INFRA
-    deploy lane's twelve under /theorem-ext4/sami, PROCS's worktree under /mnt/nvme/sami/wt,
+    on 2026-11-05 three lanes had to prove that to me one `findmnt -T` at a time (one lane's
+    twelve under a host's own work filesystem, PROCS's worktree under /mnt/nvme/sami/wt,
     TASKCOACH's under /mnt/durable/sami). Comparing path lists literally made each look lost.
     """
     p = pathlib.PurePosixPath(path)
@@ -141,31 +148,106 @@ def drift(kv, good):
 
 
 ALWAYS_IN_A_BOX = [f'{HOME}/src', str(DURABLE), f'{HOME}/.dotfiles']
-PATH_RE = re.compile(r'(?<![\w:/.-])(?:~|\$HOME|/home|/mnt|/tmp|/theorem-ext4|/theorem-xfs|/var|/opt)/[^\s\'"`),;<>]+')
+GENERIC_ROOTS = ('/home', '/mnt', '/tmp', '/var', '/opt')
+ROOTS_NAME = 'RESTART_REGISTRY_ROOTS'
+OVERLAY_ENV_SH = pathlib.Path(__file__).resolve().parent / 'overlay-env.sh'
+
+
+def path_re(extra: tuple[str, ...] | list[str] = ()) -> re.Pattern[str]:
+    """An absolute path, or one under ~ or $HOME, below one of the generic roots or EXTRA."""
+    roots = '|'.join(re.escape(r.rstrip('/')) for r in (*GENERIC_ROOTS, *extra))
+    return re.compile(r'(?<![\w:/.-])(?:~|\$HOME|' + roots + r')/[^\s\'"`),;<>]+')
+
+
+PATH_RE = path_re()
+
+
+def dotfiles_dir() -> str:
+    """The checkout whose allow-list and private overlay this reads: the caller's DOTFILES_DIR, else ~/.dotfiles,
+    as scripts/overlay-env.sh and the agentbox on PATH that a resume= line runs read them."""
+    return os.environ.get('DOTFILES_DIR') or f'{HOME}/.dotfiles'
+
+
+def overlay_sh(function: str, argument: str, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run one function of scripts/overlay-env.sh on dotfiles_dir()'s private overlay; its stdout
+    captured when CAPTURE, its stderr passed on."""
+    env = {**os.environ, 'DOTFILES_DIR': dotfiles_dir()}
+    return subprocess.run(['sh', '-c', f'. "$0"; {function} "$1"', str(OVERLAY_ENV_SH), argument],
+                          env=env, text=True, check=False, stdout=subprocess.PIPE if capture else None)
+
+
+def registry_roots() -> list[str] | None:
+    """The roots RESTART_REGISTRY_ROOTS names beside the generic ones: the caller's value, else the
+    private overlay's; None when neither names one."""
+    value = os.environ.get(ROOTS_NAME, '')
+    if not value:
+        found = overlay_sh('dotfiles_overlay_value', ROOTS_NAME, capture=True)
+        value = found.stdout.strip() if found.returncode == 0 else ''
+    roots = [r for r in value.split(':') if r.startswith('/')]
+    return roots or None
+
+
 MIN_DEPTH = {'home': 3, 'mnt': 4, 'tmp': 2}
 
 
-def home_allow_list():
-    mounts = pathlib.Path(f'{HOME}/.dotfiles/agentbox/mounts')
-    if not mounts.is_file():
-        return []
-    out = []
-    for line in mounts.read_text().splitlines():
-        words = line.split()
-        if len(words) >= 2 and not words[0].startswith('#'):
-            out.append(f'{HOME}/{words[1].rstrip("/")}')
+def private_mounts() -> list[pathlib.Path]:
+    """The private overlay's mounts files, which a box binds beside the public file's rows:
+    agentbox/mounts and each agentbox/mounts.* in name order, every one optional; [] for none.
+    overlay-env.sh reads one named file, so this lists the overlay's directory itself, at the root
+    that file's dotfiles_overlay_file uses for the same DOTFILES_DIR."""
+    agentbox = pathlib.Path(dotfiles_dir()) / '.secrets' / 'dotfiles' / 'agentbox'
+    return [p for p in (agentbox / 'mounts', *sorted(agentbox.glob('mounts.*'))) if p.is_file()]
+
+
+HOME_FILE_ROWS = ('.npmrc', '.gitconfig')
+
+
+def home_allow_list(private: list[pathlib.Path] | None = None) -> list[str]:
+    """The paths the allow-list rows show in every box, by scripts/agentbox's rules (mount_lines, mounts_abs_rows,
+    mount_args; sourcing it would make directories, so they are mirrored here, and test_agentbox_dirs.py pins the
+    two to one fixture). The rows are those of the public agentbox/mounts under dotfiles_dir() and of the private
+    files PRIVATE. Only an `rw` or `ro` row counts; its PATH loses a trailing /; a relative PATH is under $HOME, an
+    absolute one its own path. A path with an ro row (read-only wins over an rw row) is shown when it exists. One
+    with rw rows alone is shown when it exists or agentbox makes it: a home path always, but the files
+    HOME_FILE_ROWS; an absolute path when the third word of one of its rows is `make` and its parent is a
+    directory agentbox can write in."""
+    modes: dict[str, str] = {}
+    makes: set[str] = set()
+    for mounts in (pathlib.Path(dotfiles_dir()) / 'agentbox' / 'mounts', *(private or ())):
+        if not mounts.is_file():
+            continue
+        for line in mounts.read_text().splitlines():
+            words = line.split()
+            if len(words) < 2 or words[0] not in ('rw', 'ro') or not words[1].rstrip('/'):
+                continue
+            path = words[1].rstrip('/')
+            modes[path] = 'ro' if 'ro' in (words[0], modes.get(path)) else 'rw'
+            if words[0] == 'rw' and words[2:3] == ['make']:
+                makes.add(path)
+    out: list[str] = []
+    for path, mode in modes.items():
+        full = path if path.startswith('/') else f'{HOME}/{path}'
+        parent = full[:full.rfind('/')]
+        if os.path.exists(full):
+            out.append(full)
+        elif mode == 'rw' and not path.startswith('/') and path not in HOME_FILE_ROWS:
+            out.append(full)
+        elif mode == 'rw' and path.startswith('/') and path in makes and parent and os.path.isdir(parent) \
+                and os.access(parent, os.W_OK | os.X_OK):
+            out.append(full)
     return out
 
 
-def unseen_after_paths(kv, allow):
-    """Paths the after= line names that a box made by resume= cannot see (an empty lookalike there)."""
+def unseen_after_paths(kv, allow, after_re: re.Pattern[str] = PATH_RE):
+    """Paths the after= line names that a box made by resume= cannot see (an empty lookalike there);
+    AFTER_RE finds the paths, the generic roots alone by default."""
     r = kv.get('resume', '')
     if 'agentbox' not in r:
         return []
     dirs = [d.replace('$HOME', HOME).replace('~', HOME, 1).rstrip('/') for d in re.findall(r'--dir[=\s]+(\S+)', r)]
     roots = dirs + ALWAYS_IN_A_BOX + allow
     out = []
-    for raw in PATH_RE.findall(kv.get('after', '')):
+    for raw in after_re.findall(kv.get('after', '')):
         p = raw.replace('$HOME', HOME)
         p = (HOME + p[1:]) if p.startswith('~') else p
         p = p.rstrip('.:/')
@@ -178,23 +260,35 @@ def unseen_after_paths(kv, allow):
 
 
 def main(argv=None):
-    global REG, GOOD
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or '').split('\n', 1)[0])
     parser.add_argument('--registry', type=pathlib.Path, default=DEFAULT_REGISTRY,
                         help=f'the restart registry (default {DEFAULT_REGISTRY})')
     parser.add_argument('--known-good', type=pathlib.Path, default=DEFAULT_KNOWN_GOOD,
                         help=f'scripts of a restart that worked, to compare with (default {DEFAULT_KNOWN_GOOD})')
     options = parser.parse_args(argv)
-    REG, GOOD = options.registry, options.known_good
-    good = known_good()
-    allow = home_allow_list()
-    entries = [entry(p) for p in sorted(REG.glob('*.entry'))]
+    registry, good_dir = options.registry, options.known_good
+    extra = registry_roots()
+    private = private_mounts()
+    lacks: list[str] = []
+    if extra is None:
+        lacks.append(f"{ROOTS_NAME}, the host's other roots (without it, check 3 reads after= paths under "
+                     + f"{', '.join(GENERIC_ROOTS)} alone)")
+    if not private:
+        lacks.append('agentbox/mounts and agentbox/mounts.*, the rows a box binds beside the public ones (without '
+                     + 'them, check 3 counts the public rows alone)')
+    if lacks:
+        _ = overlay_sh('dotfiles_overlay_missing',
+                       'restart-registry-check: ' + (lacks[0] if len(lacks) == 1 else 'each of ' + ' and '.join(lacks)))
+    after_re = path_re(extra or ())
+    good = known_good(good_dir)
+    allow = home_allow_list(private)
+    entries = [entry(p) for p in sorted(registry.glob('*.entry'))]
     live = [kv for kv in entries if kv.get('auto_restart', 'yes') == 'yes']
     bad = [(kv, faults(kv)) for kv in live if faults(kv)]
     drifted = [(kv, drift(kv, good)) for kv in live if drift(kv, good)]
-    unseen = [(kv, unseen_after_paths(kv, allow)) for kv in live if unseen_after_paths(kv, allow)]
+    unseen = [(kv, unseen_after_paths(kv, allow, after_re)) for kv in live if unseen_after_paths(kv, allow, after_re)]
     untested = [kv for kv in live if kv['session'] not in good]
-    print(f'{len(entries)} entries, {len(live)} with auto_restart=yes; known-good scripts: {len(good)} ({GOOD})')
+    print(f'{len(entries)} entries, {len(live)} with auto_restart=yes; known-good scripts: {len(good)} ({good_dir})')
     print(f'\nFAULTS (will not come back as written): {len(bad)}')
     for kv, f in bad:
         print(f"  {kv.get('title', '?')[:50]} {kv['session']}: {'; '.join(f)}")

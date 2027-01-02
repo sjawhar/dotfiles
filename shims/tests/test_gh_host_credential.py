@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """git outside an agent session on a machine with no person's GitHub login gets the App's token.
 
-~/.gitconfig names `!gh auth git-credential` as the user's helper for github.com. On sami-devbox
-(dispatch://INFRA-993) no person's login is allowed, so an ssh shell's `git ls-remote` of a private
-theorem-labs repository failed with "could not read Username". A machine like that sets
+~/.gitconfig names `!gh auth git-credential` as the user's helper for github.com. On a dev box
+where no person's login is allowed, an ssh shell's `git ls-remote` of a private
+example-org repository failed with "could not read Username". A machine like that sets
 `gh-app.host-profile` in its own git config (installers/gh-app-host.sh), and shims/gh then answers
 the helper call with `gh-app-token <profile> get`. Everywhere else the call reaches the real gh as
 before. gh-app-token and the real gh are stubs that record how they were called.
@@ -20,7 +20,7 @@ from pathlib import Path
 SHIMS = Path(__file__).parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
-REQUEST = "protocol=https\nhost=github.com\npath=theorem-labs/machcsl-riscv\n\n"
+REQUEST = "protocol=https\nhost=github.com\npath=example-org/private-repo\n\n"
 PROFILE = "[gh-app]\n\thost-profile = agent\n"
 
 

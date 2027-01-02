@@ -4,7 +4,7 @@
 A test that runs a command with HOME set to a temporary directory and the caller's PATH reaches a
 mise shim. With the working directory under the real home, mise looked for project config in each
 parent directory, found ~/.config/mise/config.toml, loaded it as a project config that is not
-trusted under that HOME, and exited 1. On 2026-12-31 that failed 78 agent-infra Go test cases in
+trusted under that HOME, and exited 1. On 2026-12-31 that failed 78 Go test cases of work code in
 legion/dbsnapshot and TestTheLeanKitSetupCommand in a worktree under /home/sami, which passed in a
 tree under /mnt/scratch. A ceiling at the home stops the search below it, and mise reads
 ~/.miserc.toml from any directory under the home when the caller's HOME is outside the home.

@@ -8,9 +8,10 @@ fi
 case "$OMP_SESSION_ID" in
     *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]*) exit 1 ;;
 esac
+# With no broker URL, broker-url.sh says where it comes from and returns 1: no header.
 # shellcheck source=/dev/null
-. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
-reason="the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
+. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" || exit 1
+reason="the slack MCP server of Sami's omp sessions"
 state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)-$OMP_SESSION_ID"
 umask 077
 { mkdir -p "$state" && [ ! -L "$state" ] && chmod 0700 "$state"; } || exit 1

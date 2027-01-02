@@ -11,7 +11,8 @@ that push fails, migrate's own report and exit status say so, and the install st
 Runs against the knives in KNIVES_BIN, else the pinned one mise resolves (never the
 shims/knives wrapper), and is skipped when that knives has no `knives ledger`. Two more
 tests pin the link to the registry's private part (repos.local.toml from the .secrets clone),
-and one the copy of repos.toml the installer renders through scripts/knives-registry-render.
+and two the copy of repos.toml the installer renders through scripts/knives-registry-render: the
+committed one, or the overlay's whole repos.toml where the .secrets clone holds one.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ DOTFILES = Path(__file__).resolve().parents[2]
 INSTALLER = DOTFILES / "installers" / "knives.sh"
 LIB = DOTFILES / "installers" / "lib.sh"
 RENDER = DOTFILES / "scripts" / "knives-registry-render"
+OVERLAY_ENV = DOTFILES / "scripts" / "overlay-env.sh"
 LEDGER_URL = "https://github.com/trajectory-labs-pbc/knives-ledger"
 HOSTNAME = "installer-test"
 MACHINE = f"{HOSTNAME}-{Path('/etc/machine-id').read_text(encoding='utf-8')[:8]}"
@@ -90,6 +92,7 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         render = self.dotfiles / "scripts" / RENDER.name
         render.write_text(RENDER.read_text(encoding="utf-8"), encoding="utf-8")
         render.chmod(0o755)
+        (self.dotfiles / "scripts" / OVERLAY_ENV.name).write_text(OVERLAY_ENV.read_text(encoding="utf-8"), encoding="utf-8")
         (self.dotfiles / "knives" / "repos.toml").write_text(
             '[repos.smoke]\nupstream = "https://github.com/sjawhar/legion-smoke"\n'
             'origin = "https://github.com/sjawhar/legion-smoke-installer-test"\n'
@@ -624,6 +627,20 @@ class KnivesInstallerMigratedPush(RegistryCopy, unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("unchanged", again.stdout)
         self.assertEqual([self.identity(p) for p in (self.copy, self.render_record)], before)
+
+    def test_an_install_renders_the_overlays_registry_where_the_private_clone_holds_one(self) -> None:
+        (self.config / "state.json").unlink()
+        source = (self.dotfiles / "knives" / "repos.toml").read_text(encoding="utf-8")
+        overlay = source.replace("legion-smoke-omp-installer-test", "legion-smoke-omp-overlay-test")
+        overlay_file = self.dotfiles / ".secrets" / "dotfiles" / "knives" / "repos.toml"
+        overlay_file.parent.mkdir(parents=True)
+        overlay_file.write_text(overlay, encoding="utf-8")
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.copy.read_text(encoding="utf-8"), self.rendered(overlay))
+        self.assertEqual(self.render_record.read_text(encoding="utf-8").splitlines()[-1], f"source {overlay_file.resolve()}")
 
 
 if __name__ == "__main__":

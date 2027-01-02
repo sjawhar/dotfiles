@@ -293,36 +293,27 @@ check_modal() {
     fi
 }
 
-check_dispatch() {
-    local out rc identity detail err="$tmp/dispatch.stderr"
-    if ! command -v dispatch >/dev/null 2>&1; then
-        row dispatch missing - - "command -v dispatch" \
-            "no dispatch on PATH; the session's harness plugin puts it there, so this shell is not an agent session's"
-        return
-    fi
-    out="$(timeout "$TIMEOUT_S" dispatch whoami 2>"$err")"
-    rc=$?
-    if ((rc == 0)); then
-        identity="$(first_line "$out")"
-        row dispatch live "${identity:-unknown}" "n/a" "dispatch whoami"
-    else
-        detail="$(first_line "$(<"$err")")"
-        row dispatch missing - - "dispatch whoami" "$(failure_detail "$rc" "${detail:-$(first_line "$out")}")"
-    fi
-}
-
 dotfiles="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 extra_checks=()
 extra_rows=()
+private_checks_found=0
 for extra in "$dotfiles"/.secrets/dotfiles/agent-access.d/*.sh; do
     [[ -r "$extra" ]] || continue
+    private_checks_found=1
     # shellcheck disable=SC1090
     source "$extra"
 done
+# The private checks only add rows to the public ones: without any, the table holds the public
+# rows, and one line on stderr says the private ones are left out.
+if ((!private_checks_found)); then
+    # shellcheck source=SCRIPTDIR/overlay-env.sh
+    . "$dotfiles/scripts/overlay-env.sh"
+    DOTFILES_DIR="$dotfiles" dotfiles_overlay_missing "agent-access: the table leaves out the private checks' rows. The list of those checks (agent-access.d)"
+fi
 
 for fn in check_aws check_github_app check_ant "${extra_checks[@]}" check_vercel \
     check_datadog check_gcloud check_gws check_fleetctl check_sentry check_kubectl \
-    check_secretsd check_agent_secrets_broker check_modal check_dispatch; do
+    check_secretsd check_agent_secrets_broker check_modal; do
     "$fn" &
 done
 wait
@@ -330,7 +321,7 @@ wait
 gws_rows=("$tmp"/google_workspace_*)
 order=(aws github_app anthropic_ant "${extra_rows[@]}" google_workspace "${gws_rows[@]##*/}" \
     gcloud vercel datadog_pup \
-    fleetctl sentry kubectl secretsd_grants agent_secrets_broker modal dispatch)
+    fleetctl sentry kubectl secretsd_grants agent_secrets_broker modal)
 
 if ((json)); then
     for name in "${order[@]}"; do

@@ -551,7 +551,6 @@ class OmpSessionLive(unittest.TestCase):
         (dotfiles / "shims").mkdir()
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo /nonexistent")
-        (dotfiles / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
         shutil.copy(LIVE, dotfiles / "scripts" / "omp-session-live")
         return dotfiles
 
@@ -747,9 +746,9 @@ class OmpSessionLive(unittest.TestCase):
         self.assertFalse((self.root / "DOCKER").exists())
 
     def test_session_live_names_a_boxed_session(self) -> None:
-        """A box started after dispatch://INFRA-1720 names its session in its session file,
+        """A box started after its session file was added names its session in that file,
         whatever its command line names: a fresh `-- omp` box's command line names no id, so this
-        script called a live boxed session dead (dispatch://INFRA-1890), and every resume path
+        script called a live boxed session dead, and every resume path
         that asks it could start the session a second time. It prints the HOST's pid of that omp,
         found through the box's cgroup and NSpid, and counts only a box that runs: the session
         file of a box whose container is gone names nobody."""
@@ -806,11 +805,10 @@ class OmpSessionLive(unittest.TestCase):
 
     def test_a_boxed_session_whose_transcript_was_deleted_is_still_live(self) -> None:
         """The descriptor of a transcript deleted under its omp reads `<path> (deleted)`, so no
-        reading by open transcript sees that omp (devbox-offbox-act's two scans match
-        `-lname '*.jsonl'`). A boxed session is still live here by its box's session file, which
-        names the session whatever became of the transcript, and devbox-offbox-act's `live` asks
-        this script for every id: the watch does not restart a boxed session for a deleted
-        transcript."""
+        reading by open transcript sees that omp (a scan that matches `-lname '*.jsonl'` misses
+        it). A boxed session is still live here by its box's session file, which names the
+        session whatever became of the transcript, so a caller that asks this script about every
+        id does not take a boxed session for dead because its transcript was deleted."""
         box_name = "agentbox-0123456789ab"
         self.omp(900, ["omp"])
         self.box(900, 42)
@@ -831,7 +829,7 @@ class OmpSessionLive(unittest.TestCase):
     def prompt_omp(self, pid: int = 800) -> None:
         """The measured shape: an omp on SQL storage started from a prompt. Its command line names
         no session, and it holds no transcript open, since SQL storage writes none."""
-        self.omp(pid, ["omp", "You own the conflicting pull requests of Dispatch issue INFRA-3570."])
+        self.omp(pid, ["omp", "You own the conflicting pull requests of Dispatch issue DEMO-3570."])
 
     def test_an_omp_started_from_a_prompt_is_live_by_its_sql_lease(self) -> None:
         """At 08:23Z on 2026-12-24, 16 such sessions on sami-devbox exited 1 for their own ids and

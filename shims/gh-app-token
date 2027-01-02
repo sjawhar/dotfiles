@@ -90,12 +90,12 @@ into a covered-owner file that never shrinks.
 
 The client needs no registered session: outside one it acts as the person signed in on this
 machine, or as the machine itself (cybermonklabs/legion packages/envoy/cmd/cipher/chain.go).
-That serves the callers no list can keep: the lane relays, units such as ossv-ops-sync, the
+That serves the callers no list can keep: the lane relays, units such as a sync service, the
 speed services, and any job an agent detached, which systemd --user adopts once the tool call
 that started it exits, so it no longer descends from its session's registered root. The client
 also needs AGENT_SECRETS_URL, which such units may lack, and an eval kernel has only if its omp had
-it, so it runs after agent-secrets/broker-url.sh, which loads broker.env's URL when the caller has
-none.
+it, so it runs after agent-secrets/broker-url.sh, which reads the URL from the private overlay's
+env.sh, or from ~/.config/agent-secrets/env.local, when the caller has none.
 
 In an agent box the broker identity arrives after the box does, so a request waits while the
 launcher's enrollment.pending marker says one is still under way, up to 300 s
@@ -103,7 +103,7 @@ launcher's enrollment.pending marker says one is still under way, up to 300 s
 reads: AGENT_SECRETS_KEY_DIR, else $XDG_RUNTIME_DIR/agent-secrets, else
 /run/user/<uid>/agent-secrets. Nowhere else is there such a marker, so nothing else waits.
 
---repo and --read-only narrow the token of one owner (INFRA-322). This helper passes the client
+--repo and --read-only narrow the token of one owner. This helper passes the client
 --target <owner>, or --target <owner>/<repo> once for each --repo. --read-only asks for the
 profile's read secret, its broker-secret with _READ appended (GITHUB_APP_<PERSON>_READ, which
 holds contents:read and metadata:read), in place of broker-secret itself (GITHUB_APP_<PERSON>,
@@ -166,7 +166,7 @@ alone, never from a failed request:
 A profile of the repository's own .gitconfig (SHIPPED_GITCONFIG), and the agent profile
 (AGENT_PROFILE, which gh-app-routes.gitconfig and shims/gh name) whatever that file says, never
 answers with a personal token, whatever any git config says, and takes its public-read-repo from
-that file alone (Sami's decision of 2026-12-30, dispatch://INFRA-6812). On 2026-12-31 a review
+that file alone (Sami's decision of 2026-12-30). On 2026-12-31 a review
 showed what reading them from any git config allowed: a fallback-secret added with `git config
 --local` answered git's request for an owner the App does not cover with the personal token, an
 empty public-read-repo did so for a gh read, and a public-read-repo of a private repository moved
@@ -215,13 +215,13 @@ from typing import Any, NamedTuple, TypedDict
 
 def default_cache_dir() -> Path:
     """The token cache, covered-owner files and decisions.log: /mnt/nvme/<user>/gh-app-token on a
-    machine with that disk, else ~/.cache/gh-app-token. On sami-rocqperf ~/.cache is on the root disk,
+    machine with that disk, else ~/.cache/gh-app-token. On one dev box ~/.cache is on the root disk,
     whose ext4 journal ran out of space under load: on 2026-11-03 at 09:50Z 428 helper processes sat
     writing decisions.log there and every push on the box hung.
 
     /mnt/nvme/<user> counts only when this process can write it. Inside an agent box that does not bind
     it, the path exists as an empty root-owned directory, and choosing it failed every push from that box
-    with 'failed to update covered-owner cache' (LINUX-1274, 2026-11-04 12:57Z)."""
+    with 'failed to update covered-owner cache' (2026-11-04 12:57Z)."""
     user = os.environ.get("USER") or ""
     nvme = Path("/mnt/nvme", user)
     if user and nvme.is_dir() and os.access(nvme, os.W_OK | os.X_OK):
@@ -700,7 +700,7 @@ def mise_environment() -> dict[str, str]:
     which installers link mise's global config to. Without them, mise's shims under a moved
     HOME have no version of anything.
 
-    A pod of Sami's image from theorem-labs/sami 267ca9f2 on keeps its global config at mise's
+    A pod of Sami's image from its revision 267ca9f2 on keeps its global config at mise's
     default path, ~/.config/mise/config.toml, and links ~/.local/share/mise, ~/.cargo and ~/.rustup
     into /opt/mise, so mise finds the image's tools and config from HOME alone, and a caller that
     dropped MISE_GLOBAL_CONFIG_FILE loses nothing. Images before it kept that config at
@@ -733,7 +733,7 @@ def mise_environment() -> dict[str, str]:
 
 def mise_shims() -> Path:
     """mise's shims dir, as mise reads it: MISE_SHIMS_DIR, else shims in its data dir
-    (mise_environment). A pod of Sami's image from theorem-labs/sami INFRA-9191 on keeps its data
+    (mise_environment). A pod of Sami's image from late 2026-12 on keeps its data
     dir on the work disk and its shims in MISE_SHIMS_DIR, /opt/mise/shims, with nothing at the data
     dir's shims; tool_path looks here last."""
     shims = os.environ.get("MISE_SHIMS_DIR")
@@ -825,7 +825,7 @@ def refuse_under_own_client() -> None:
     credential_command, `gh-app-token agent --owner sjawhar` (mise.toml): this shim again, which
     ran the same mise in the same directory, which ran it again, with nothing to end it. On
     2026-12-27 a gh-app-token started with no MISE_* variables in a session pod of Sami's image did
-    this from about 13:39Z until it was killed at 13:44:55Z (dispatch://INFRA-9191). A gh-app-token
+    this from about 13:39Z until it was killed at 13:44:55Z. A gh-app-token
     there can only start that mise again, so it refuses and exits 1; mise then makes its GitHub call
     with no token, and the gh-app-token above goes on. mise does not show a credential_command's
     stderr, so the refusal is in decisions.log too (main). It comes after the token cache
@@ -843,7 +843,7 @@ def refuse_under_own_client() -> None:
         raise AppTokenError(
             f"refused: this gh-app-token runs under the agent-secrets client or secrets of gh-app-token "
             f"{value} ({CLIENT_PARENT_VARIABLE}), most likely as mise's [settings.github] credential_command; "
-            "running either here would start that mise again, without end (INFRA-9191)"
+            "running either here would start that mise again, without end"
         )
 
 
@@ -867,10 +867,10 @@ def tool_path(name: str, environment: dict[str, str]) -> str | None:
 
     mise runs [settings.github] credential_command with its own shims dir taken off PATH, and
     outside an interactive shell (where `mise activate` adds the install dirs) PATH then holds
-    neither `secrets` nor `agent-secrets`: every mint failed (2026-10-24, INFRA-219). Their shims
+    neither `secrets` nor `agent-secrets`: every mint failed (2026-10-24). Their shims
     were looked up at $MISE_DATA_DIR/shims alone until a pod of Sami's image moved mise's data dir
     to the work disk and kept the shims in MISE_SHIMS_DIR: from then on every mint mise asked for
-    there exited 127, "exec: agent-secrets: not found" (2026-12-28, INFRA-9191). Offline, `mise
+    there exited 127, "exec: agent-secrets: not found" (2026-12-28). Offline, `mise
     which` asks GitHub nothing, so it runs no credential_command; a gh-app-token it ran anyway
     would refuse (refuse_under_own_client)."""
     found = shutil.which(name, path=environment.get("PATH"))
@@ -902,8 +902,8 @@ def client_command() -> tuple[list[str], dict[str, str]]:
     (mise_tool_environment), with the directory tool_path finds the client in and mise's shims
     dir (mise_shims) after the caller's PATH, so the client, and secrets under it, resolve where
     the caller's PATH lacks them. DOTFILES_DIR is this checkout
-    where the caller names none, so BROKER_URL_SH loads the broker.env beside it: without it the
-    file reads $HOME/.dotfiles, which a pod of Sami's image does not have (its dotfiles are at
+    where the caller names none, so BROKER_URL_SH reads the private overlay of this checkout: without
+    it the file reads $HOME/.dotfiles, which a pod of Sami's image does not have (its dotfiles are at
     /opt/sami/dotfiles), and omp's eval kernel passed neither DOTFILES_DIR nor AGENT_SECRETS_URL on
     before omp/config.yml admitted them, so a git push from an eval cell there got no token."""
     environment = mise_tool_environment()
@@ -978,8 +978,7 @@ def public_read_asked() -> bool:
     password, not the refusal: an exception to that refusal (module docstring), kept on purpose.
     The password is the read profile's token (contents:read, metadata:read) narrowed to the public
     public-read-repo, which reads nothing a call with no token cannot, and GitHub answered a write
-    with it with 403 "Resource not accessible by integration" (2026-12-30,
-    dispatch://INFRA-6812/artifact/dotfiles-gh-app-live-verification-md)."""
+    with it with 403 "Resource not accessible by integration" (2026-12-30)."""
     return os.environ.get(PUBLIC_READ_ENV) == "1"
 
 
@@ -1025,7 +1024,7 @@ def fallback_token(profile: str, owner: str, public_read: bool) -> str:
 
     Read on every request, from secretsd, or from the broker where this machine has no secretsd
     config: a pod of Sami's image has none, and there `secrets get` failed every upstream call
-    (INFRA-9191). The token is static, so no cache file is written for it. Never silent: the
+    (2026-12). The token is static, so no cache file is written for it. Never silent: the
     identity about to act is the human's, and the caller has no other way to tell. A profile of
     the repository's own .gitconfig reads no fallback-secret from any git config: it never answers
     with a personal token (module docstring). With no fallback-secret, the refusal of a caller that

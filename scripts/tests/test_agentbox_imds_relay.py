@@ -3,7 +3,7 @@
 
 On a Google VM `ensure_forwarders` runs one user unit, agentbox-imds, for every box on the machine.
 A launch from another checkout (a scratch clone, a worktree) stopped it and started it from that
-checkout: INFRA-1720's real-box run did so from a clone that was then deleted, and from 19:20Z on
+checkout: a real-box run did so from a clone that was then deleted, and from 19:20Z on
 2026-11-16 to 00:57:43Z every box's metadata relay ran a deleted script (Proof1720). Here the
 launch comes from a second checkout while the installed one is $HOME/.dotfiles; systemctl and
 systemd-run are stubs that keep the unit's ExecStart in a file and log each call.
@@ -52,8 +52,10 @@ class ImdsRelay(unittest.TestCase):
             on_vm.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
             on_vm.chmod(0o755)
             (checkout / "agent-secrets").mkdir()
-            for name in ("broker-url.sh", "broker.env", "machine-route.sh"):
+            for name in ("broker-url.sh", "machine-route.sh"):
                 shutil.copyfile(DOTFILES / "agent-secrets" / name, checkout / "agent-secrets" / name)
+            # broker-url.sh reads the overlay reader beside the checkout's scripts.
+            _ = shutil.copyfile(DOTFILES / "scripts" / "overlay-env.sh", checkout / "scripts" / "overlay-env.sh")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for name, body in (("systemctl", SYSTEMCTL), ("systemd-run", SYSTEMD_RUN)):
@@ -65,6 +67,7 @@ class ImdsRelay(unittest.TestCase):
             "HOME": str(self.home),
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "DOTFILES_DIR": str(self.second),
+            "AGENT_SECRETS_URL": "https://broker.example.test",
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "STUB_LOG": str(self.log),
             "STUB_STATE": str(self.state),

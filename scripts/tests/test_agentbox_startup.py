@@ -125,7 +125,7 @@ secrets() { echo unexpected-login >&2; return 1; }
             config = ssh / "config"
             config.write_text("Host custom\n  Port 2222\n")
             config.chmod(0o640)
-            (ssh / "sami-rocqperf").write_text("fixture key")
+            (ssh / "build-a").write_text("fixture key")
             before = {path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
                       for path in ssh.iterdir()}
             binary = root / "bin"
@@ -138,15 +138,15 @@ secrets() { echo unexpected-login >&2; return 1; }
                 [str(SSH_CONFIG), str(home), "ubuntu"], capture_output=True, text=True, timeout=30,
                 env={**os.environ, "PATH": f"{binary}:/usr/bin:/bin", "EVENTS": str(events),
                      "AGENTBOX_SSH_SYSTEM_DIR": str(root / "etc"), "AGENTBOX_SSH_SHARED": "1",
-                     "XDG_RUNTIME_DIR": str(root / "runtime")},
+                     "AGENTBOX_SSH_HOSTS": "build-a:443 devbox:22", "XDG_RUNTIME_DIR": str(root / "runtime")},
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             after = {path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
                      for path in ssh.iterdir()}
             self.assertEqual(after, before)
             self.assertNotIn(str(ssh), events.read_text())
-            generated = (root / "etc/50-agentbox-sami-rocqperf.conf").read_text()
-            self.assertIn(f"IdentityFile {ssh}/sami-rocqperf", generated)
+            generated = (root / "etc/50-agentbox-build-a.conf").read_text()
+            self.assertIn(f"IdentityFile {ssh}/build-a", generated)
 
     def test_an_empty_home_gets_the_image_users_bashrc_and_an_existing_one_is_kept(self) -> None:
         """omp's bash tool reads its functions from ~/.bashrc alone, and a box's HOME starts empty:

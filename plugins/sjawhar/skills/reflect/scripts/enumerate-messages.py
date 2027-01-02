@@ -33,8 +33,10 @@ with the reason, so the coverage check can count it and a reader can audit the r
   the named artifact before it can be read.
 - `legion-daemon-prompt`: a typed row on a `legion-*` host, which is the Legion daemon's own
   phase prompt; his words reach a Legion pod as a Dispatch row, counted above.
-- `not-his-machine`: a typed row on a `machcsl-gcp-*` host. No typed row of Sami's is on these
-  hosts in the 14 days to 2026-11-07; the human ones there are Nickolai's.
+- `not-his-machine`: a typed row on a host that --other-people-hosts matches: a machine other
+  people type on, where none of the typed rows are Sami's. The default regex is
+  REFLECT_OTHER_PEOPLE_HOSTS, from the environment or else from the private overlay
+  (scripts/overlay-env.sh); with neither, no row is excluded for this reason and the run says so.
 - `scheduler-item`: a typed row a proof scheduler sent the session it keeps per owner — an item
   file, the owner's standing brief, or the notice that it resumed a paused step. 233 rows of the
   11-02..11-08 window, each read as a message of his and holding no finding.
@@ -43,12 +45,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 TQ = "tq"
 DISPATCH_USER = "\n  dispatch:\n(?:    [^\n]*\n)*?    actor:\n(?:      [^\n]*\n)*?      kind: user(?:\n|$)"
@@ -57,11 +61,51 @@ NEEDLE_LEN = 48
 BATCH = 200
 WORKERS = 4
 LEGION_HOST = re.compile(r"^legion-")
-OTHER_PEOPLE_HOST = re.compile(r"^machcsl-gcp-")
+OTHER_PEOPLE_HOSTS = "REFLECT_OTHER_PEOPLE_HOSTS"
 SCHEDULER_ITEM = re.compile(
     r"\A\s*(?:<file name=\"[^\"]*\">\s*\n)?#+ (?:Item \d+ for owner |Standing brief of owner )"
     r"|\A\s*Your item is \S+: read it again if your context no longer holds its header\."
 )
+
+
+def overlay_sh() -> tuple[Path, dict[str, str]]:
+    """The checkout's scripts/overlay-env.sh, and the environment that points it at that checkout."""
+    here = Path(__file__).resolve()
+    if len(here.parents) > 5 and (here.parents[5] / "scripts" / "overlay-env.sh").is_file():
+        return here.parents[5] / "scripts" / "overlay-env.sh", {**os.environ, "DOTFILES_DIR": str(here.parents[5])}
+    root = Path(os.environ.get("DOTFILES_DIR") or Path.home() / ".dotfiles")
+    return root / "scripts" / "overlay-env.sh", dict(os.environ)
+
+
+def overlay_value(name: str) -> str | None:
+    sh, env = overlay_sh()
+    if not sh.is_file():
+        return None
+    got = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_value "$1"', str(sh), name],
+                         capture_output=True, text=True, env=env)
+    if got.returncode != 0:
+        return None
+    return got.stdout.rstrip("\n") or None
+
+
+def overlay_missing(what: str) -> None:
+    sh, env = overlay_sh()
+    if sh.is_file():
+        _ = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_missing "$1"', str(sh), what], env=env)
+    else:
+        print(f"{what} comes from the private overlay at ~/.dotfiles/.secrets/dotfiles, which this machine lacks.",
+              file=sys.stderr)
+
+
+def other_people_hosts(flag: str | None) -> re.Pattern[str] | None:
+    """--other-people-hosts, else the caller's REFLECT_OTHER_PEOPLE_HOSTS, else the overlay's; None, said
+    once on stderr, when none of them has it."""
+    value = flag or os.environ.get(OTHER_PEOPLE_HOSTS) or overlay_value(OTHER_PEOPLE_HOSTS)
+    if not value:
+        what = f"The host regex of the not-his-machine exclusion ({OTHER_PEOPLE_HOSTS}, or pass --other-people-hosts)"
+        overlay_missing(what)
+        return None
+    return re.compile(value)
 
 
 def sql_str(s: str) -> str:
@@ -212,8 +256,10 @@ def agent_sent(rows: list[dict], start: str, end: str) -> set[int]:
     return hits
 
 
-def build(start: str, end: str, actor: str) -> tuple[list[dict], dict[str, dict]]:
-    """Rows in window order, and the Dispatch rows by event id (so Legion rows dedupe against them)."""
+def build(start: str, end: str, actor: str, other_hosts: re.Pattern[str] | None = None
+          ) -> tuple[list[dict], dict[str, dict]]:
+    """Rows in window order, and the Dispatch rows by event id (so Legion rows dedupe against them).
+    A typed row on a host that other_hosts matches is excluded as not-his-machine."""
     out: list[dict] = []
     typed = typed_rows(start, end)
     first: dict[tuple, int] = {}
@@ -240,7 +286,7 @@ def build(start: str, end: str, actor: str) -> tuple[list[dict], dict[str, dict]
             excluded = "single-prompt"
         elif LEGION_HOST.match(r["host"] or ""):
             excluded = "legion-daemon-prompt"
-        elif OTHER_PEOPLE_HOST.match(r["host"] or ""):
+        elif other_hosts is not None and other_hosts.match(r["host"] or ""):
             excluded = "not-his-machine"
         elif SCHEDULER_ITEM.match(r["text"] or ""):
             excluded = "scheduler-item"
@@ -275,9 +321,13 @@ def main() -> None:
     ap.add_argument("--to", dest="end", required=True, help="UTC end (exclusive), same forms")
     ap.add_argument("--actor", default="^sami@", help="regex on the Dispatch actor id (default ^sami@)")
     ap.add_argument("--legion", action="append", default=[], help="JSONL of Legion rows in this script's shape")
+    ap.add_argument("--other-people-hosts", metavar="REGEX",
+                    help=f"regex on a session's host: a machine other people type on, whose typed rows are "
+                         f"excluded as not-his-machine (default {OTHER_PEOPLE_HOSTS}, from the environment or "
+                         "the private overlay)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    rows, by_event = build(window(a.start), window(a.end), a.actor)
+    rows, by_event = build(window(a.start), window(a.end), a.actor, other_people_hosts(a.other_people_hosts))
     merged = 0
     for path in a.legion:
         for line in open(path):

@@ -24,8 +24,8 @@ def plain_env(home: Path) -> dict[str, str]:
     """A person's environment, independent of whoever runs this suite.
 
     No agent marker; no SSH_CONNECTION or SSH_TTY, since a command in an SSH session with no
-    terminal is an agent's (INFRA-1538); and a HOME and git configuration of its own — until the
-    review of INFRA-1538 this fixture inherited the reviewer's, so `git commit` here took their
+    terminal is an agent's; and a HOME and git configuration of its own — until a
+    review of that rule this fixture inherited the reviewer's, so `git commit` here took their
     author, signing key and hooks, and with an empty HOME it failed with "Author identity
     unknown" before reaching an assertion.
     """

@@ -1,4 +1,8 @@
-"""Exercise the Slack header command with a broker client stand-in."""
+"""Exercise the Slack header command with a broker client stand-in.
+
+The broker URL comes from agent-secrets/broker-url.sh, which reads the private overlay's env.sh: a
+scratch DOTFILES_DIR holds a fixture of it.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ import pytest
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts/slack-mcp-header"
-REASON = "the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
+REASON = "the slack MCP server of Sami's omp sessions"
 REQUEST = ["request", "SAMI_SLACK_MCP", "--reason", REASON, "--json"]
 STATUS = ["status", "r1", "--json"]
 RELEASE = ["SAMI_SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
@@ -23,9 +27,23 @@ RELEASE = ["SAMI_SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c
 SESSION_ID = "01a27c74-0000-7000-8000-00000000d1f7"
 
 
+def overlay_checkout(root: Path, env_sh: str | None = "AGENT_SECRETS_URL=https://broker.example.com\n") -> Path:
+    """A DOTFILES_DIR: links to agent-secrets/ and scripts/overlay-env.sh, and, unless env_sh is
+    None, the private overlay's env.sh."""
+    (root / "scripts").mkdir(parents=True)
+    (root / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+    (root / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
+    if env_sh is not None:
+        env = root / ".secrets" / "dotfiles" / "env.sh"
+        env.parent.mkdir(parents=True)
+        _ = env.write_text(env_sh, encoding="utf-8")
+    return root
+
+
 class Broker:
     def __init__(self, root: Path) -> None:
         self.root: Path = root
+        self.dotfiles: Path = overlay_checkout(root / "dotfiles")
         self.state: Path = self.state_for(SESSION_ID)
         stub = root / "agent-secrets"
         _ = stub.write_text(f"#!{sys.executable}\n" + '''
@@ -84,7 +102,7 @@ else:
         return subprocess.run(
             ["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=15,
             env={"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
-                 "DOTFILES_DIR": str(DOTFILES), "PATH": f"{self.root}:{os.defpath}",
+                 "DOTFILES_DIR": str(self.dotfiles), "PATH": f"{self.root}:{os.defpath}",
                  "STUB_LOG": str(self.root / "calls"), "REQUEST_STATE": request, "STATUS_STATE": status,
                  "OMP_SESSION_ID": current, "REQUEST_ID": request_id, "CHECK_SESSION": str(int(check_session)),
                  "STUB_SLEEP": str(delay)},
@@ -302,18 +320,28 @@ def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> No
     assert not (broker.root / "calls").exists()
 
 
-def test_the_theorem_profile_reads_slack_through_the_broker(tmp_path: Path) -> None:
-    slack = json.loads((DOTFILES / "omp/mcp.theorem.json").read_text(encoding="utf-8"))["mcpServers"]["slack"]
-    assert "oauth" not in slack and "auth" not in slack
-    command = slack.get("headers", {}).get("Authorization", "")
-    assert command.startswith("!")
+def test_a_profiles_header_command_reads_slack_through_the_broker(tmp_path: Path) -> None:
+    """An omp MCP profile names the header as `!slack-mcp-header`; omp runs the rest with sh, and
+    the script is found on PATH."""
+    command = "!slack-mcp-header"
     broker = Broker(tmp_path)
     result = subprocess.run(
         ["sh", "-c", command[1:]], capture_output=True, text=True, timeout=15,
-        env={"HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(tmp_path), "DOTFILES_DIR": str(DOTFILES),
+        env={"HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(tmp_path), "DOTFILES_DIR": str(broker.dotfiles),
              "PATH": f"{tmp_path}:{DOTFILES / 'scripts'}:{os.defpath}", "STUB_LOG": str(tmp_path / "calls"),
              "REQUEST_STATE": "granted", "STATUS_STATE": "pending", "OMP_SESSION_ID": SESSION_ID,
              "REQUEST_ID": "", "CHECK_SESSION": "0", "STUB_SLEEP": "0"},
     )
     assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
     assert broker.calls() == [REQUEST, RELEASE]
+
+
+def test_without_a_broker_url_no_header_and_no_broker_call(tmp_path: Path) -> None:
+    """No overlay env.sh and no env.local: exit 1 before the broker is asked, and stderr says where
+    the URL comes from."""
+    broker = Broker(tmp_path)
+    broker.dotfiles = overlay_checkout(tmp_path / "no-overlay", None)
+    result = broker.run()
+    assert (result.returncode, result.stdout) == (1, "")
+    assert f"comes from the private overlay at {broker.dotfiles}/.secrets/dotfiles" in result.stderr
+    assert not (broker.root / "calls").exists()

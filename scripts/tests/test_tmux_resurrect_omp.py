@@ -53,7 +53,7 @@ class NamedSession(unittest.TestCase):
 class ProfileSurvivesRestore(unittest.TestCase):
     """A named profile's pane must come back in that profile, in the form the restore list matches.
 
-    Before 2026-11-25 a theorem pane was saved as `omp --resume <id>`, which reopens the session in
+    Before 2026-11-25 a named profile's pane was saved as `omp --resume <id>`, which reopens the session in
     the default profile as a fork of a stale copy; and a pane whose omp runs under the shim (memory
     ceiling) is saved with `bash` as its command, which the hook skipped entirely.
     """
@@ -75,6 +75,23 @@ class ProfileSurvivesRestore(unittest.TestCase):
         self.fake_omp = self.root / "omp"
         _ = self.fake_omp.write_bytes(Path("/bin/sleep").read_bytes())
         self.fake_omp.chmod(0o755)
+
+    def checkout(self, overlay: bool) -> None:
+        """DOTFILES_DIR for this case: a checkout whose omp/ has personal's config and probe's, and,
+        with OVERLAY, a private overlay whose omp/ has work's."""
+        dotfiles = self.root / "dotfiles"
+        for name in ("config.personal.yml", "config.probe.yml"):
+            (dotfiles / "omp").mkdir(parents=True, exist_ok=True)
+            _ = (dotfiles / "omp" / name).write_text("{}\n", encoding="utf-8")
+        private = dotfiles / ".secrets" / "dotfiles" / "omp"
+        if overlay:
+            private.mkdir(parents=True, exist_ok=True)
+            _ = (private / "config.work.yml").write_text("{}\n", encoding="utf-8")
+        else:
+            (private / "config.work.yml").unlink(missing_ok=True)
+        environ = patch.dict(os.environ, {"DOTFILES_DIR": str(dotfiles)})
+        _ = environ.start()
+        self.addCleanup(environ.stop)
 
     def pane_running_omp(self, session_dir: str, config_files: str | None = None) -> int:
         """A shell (the pane) whose child, named omp, holds a session file open, as omp's writer does,
@@ -104,9 +121,9 @@ class ProfileSurvivesRestore(unittest.TestCase):
         return save.read_text().split("\n")[0].split("\t", 10)[10][1:]
 
     def test_a_named_profile_session_under_the_shim_resumes_in_its_profile(self) -> None:
-        pid = self.pane_running_omp(".omp/profiles/theorem/agent/sessions/-src")
-        restored = self.restored_command(pid, "bash", "bash /home/u/.dotfiles/shims/omp --profile theorem")
-        self.assertEqual(restored, f"omp --resume {self.SID} --profile theorem")
+        pid = self.pane_running_omp(".omp/profiles/work/agent/sessions/-src")
+        restored = self.restored_command(pid, "bash", "bash /home/u/.dotfiles/shims/omp --profile work")
+        self.assertEqual(restored, f"omp --resume {self.SID} --profile work")
         self.assertIn(self.RESTORE_LIST, restored)
 
     def test_a_default_profile_session_names_no_profile(self) -> None:
@@ -118,8 +135,8 @@ class ProfileSurvivesRestore(unittest.TestCase):
         self.addCleanup(shell.wait)
         self.addCleanup(shell.kill)
         restored = self.restored_command(
-            shell.pid, "bash", f"bash /home/u/.dotfiles/shims/omp --profile=theorem --resume {self.SID}")
-        self.assertEqual(restored, f"omp --resume {self.SID} --profile theorem")
+            shell.pid, "bash", f"bash /home/u/.dotfiles/shims/omp --profile=work --resume {self.SID}")
+        self.assertEqual(restored, f"omp --resume {self.SID} --profile work")
 
     def test_a_pane_that_runs_no_omp_is_left_as_saved(self) -> None:
         shell = Popen(["sleep", "30"])
@@ -129,11 +146,12 @@ class ProfileSurvivesRestore(unittest.TestCase):
 
     def test_a_host_session_comes_back_in_the_context_it_ran_in(self) -> None:
         """A restored pane runs in the tmux server's environment, not the session's, so without the
-        variable an agent's `theorem` session on oryx, whose file says `personal`, would come back
+        variable an agent's work session on oryx, whose file says `personal`, would come back
         `personal` and load Sami's personal MCP servers. Read the context overlay from
-        PI_CONFIG_FILES in either the committed or legacy form.
+        PI_CONFIG_FILES in either the committed or legacy form; `work` is a context of the overlay.
         """
-        for context in ("theorem", "personal"):
+        self.checkout(overlay=True)
+        for context in ("work", "personal"):
             for dirname, name in ((".dotfiles/omp", "config"), (".omp/agent", "config.scopes")):
                 with self.subTest(context=context, name=name):
                     overlays = f"/home/u/.dotfiles/omp/config.yml:/home/u/{dirname}/{name}.{context}.yml"
@@ -142,17 +160,29 @@ class ProfileSurvivesRestore(unittest.TestCase):
                     self.assertEqual(restored, f"OMP_CONTEXT={context} omp --resume {self.SID}")
                     self.assertIn(self.RESTORE_LIST, restored)
 
+    def test_the_context_is_the_overlay_that_names_one(self) -> None:
+        """PI_CONFIG_FILES also names omp/config.probe.yml and omp/config.local.yml, which are no
+        contexts, before and after the context's own."""
+        self.checkout(overlay=True)
+        overlays = ":".join(f"/home/u/.dotfiles/omp/config{name}.yml" for name in ("", ".probe", ".work", ".local"))
+        pid = self.pane_running_omp("ordered/.omp/agent/sessions/-src", overlays)
+        self.assertEqual(self.restored_command(pid, "omp", "omp"), f"OMP_CONTEXT=work omp --resume {self.SID}")
+
     def test_a_session_with_no_readable_context_gets_no_variable(self) -> None:
-        """Legacy overlays without a context name do not set OMP_CONTEXT."""
+        """Legacy overlays without a context name, a word with no config anywhere, probe, and work on a
+        machine without the overlay do not set OMP_CONTEXT."""
+        self.checkout(overlay=False)
         for index, overlays in enumerate((None, "/home/u/.omp/agent/config.scopes.yml",
-                                          "/home/u/.omp/agent/config.scopes.unknown.yml")):
+                                          "/home/u/.omp/agent/config.scopes.unknown.yml",
+                                          "/home/u/.dotfiles/omp/config.probe.yml",
+                                          "/home/u/.dotfiles/omp/config.work.yml")):
             with self.subTest(overlays=overlays):
                 pid = self.pane_running_omp(f"{index}/.omp/agent/sessions/-src", overlays)
                 self.assertEqual(self.restored_command(pid, "omp", "omp"), f"omp --resume {self.SID}")
 
     def test_a_box_line_sets_no_context(self) -> None:
         """session_env in scripts/agentbox gives a box's session its context."""
-        self.assertEqual(resurrect.resume_command("--dir /src", self.SID, None, "theorem"),
+        self.assertEqual(resurrect.resume_command("--dir /src", self.SID, None, "work"),
                          f"agentbox new --drop-gone-dirs --dir /src -- omp --resume {self.SID}")
 
 

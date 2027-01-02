@@ -3,6 +3,9 @@ set -euo pipefail
 
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+export DOTFILES_DIR
+# shellcheck source=scripts/overlay-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/overlay-env.sh"
 
 usage() {
     echo "Usage: $(basename "$0") {serve|daemon}" >&2
@@ -233,10 +236,30 @@ oryx_process_is_running() {
     [[ "${process_stat##*) }" != Z* ]]
 }
 
+# oryx's old tailnet name, the host of the master socket the old oryx tunnel left
+# (tunnel-agent@<name>): the HostKeyAlias of Host oryx in the private overlay's ssh/config
+# ($oryx_alias_config), which pins oryx's host key under that name. Prints nothing when that file
+# or line is missing or the value is not a host name, so no socket of that form is closed.
+oryx_legacy_host() {
+    local host
+    [[ -n "${oryx_alias_config:-}" && -r "$oryx_alias_config" ]] || return 0
+    host="$(awk '
+        { sub(/^[ \t]+/, "") }
+        $0 == "" || /^#/ { next }
+        { n = split($0, w, /[ \t]*=[ \t]*|[ \t]+/); key = tolower(w[1]) }
+        key == "host" { oryx = 0; for (i = 2; i <= n; i++) if (w[i] == "oryx") oryx = 1; next }
+        key == "match" { oryx = 0; next }
+        oryx && key == "hostkeyalias" { print w[2]; exit }
+    ' "$oryx_alias_config")" || return 0
+    [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 0
+    printf '%s\n' "$host"
+}
+
 oryx_old_units() {
     local found_units
     local unit
-    local socket
+    local socket legacy_host
+    local -a sockets=()
     local pids
     local pid
     local deadline
@@ -290,9 +313,10 @@ oryx_old_units() {
         return 1
     fi
 
-    for socket in \
-        "$HOME/.ssh/sockets/tunnel-agent@oryx.tail12ec1c.ts.net" \
-        "$HOME/.ssh/sockets/tunnel-agent@oryx-pcsc.thecybermonk.com"; do
+    legacy_host="$(oryx_legacy_host)"
+    [[ -z "$legacy_host" ]] || sockets+=("$HOME/.ssh/sockets/tunnel-agent@$legacy_host")
+    sockets+=("$HOME/.ssh/sockets/tunnel-agent@oryx-pcsc.thecybermonk.com")
+    for socket in "${sockets[@]}"; do
         [[ -S "$socket" ]] || continue
         ssh -o "ControlPath=$socket" -O exit oryx-old >/dev/null 2>&1 || true
         actions=$((actions + 1))
@@ -361,7 +385,8 @@ oryx_is_stale() {
         "$DOTFILES_DIR/forward/forward-oryx.service" \
         "$DOTFILES_DIR/forward/forward-oryx" \
         "$DOTFILES_DIR/forward/forward-oryx.ssh-config" \
-        "$DOTFILES_DIR/forward/forward-oryx.known_hosts" \
+        "$oryx_alias_config" \
+        "$oryx_known_hosts" \
         "$DOTFILES_DIR/forward/config-daemon-oryx.toml" \
         "$DOTFILES_DIR/forward/forward-daemon" <<'PY'
 import calendar
@@ -564,6 +589,11 @@ oryx_ctx() {
 install_oryx() {
     ORYX_ERROR=""
     ORYX_TOKEN_REPLACED=0
+    if ! oryx_alias_config="$(dotfiles_overlay_file ssh/config)" \
+        || ! oryx_known_hosts="$(dotfiles_overlay_file ssh/known_hosts)"; then
+        dotfiles_overlay_missing "forward.sh daemon: oryx: not installed: the pinned host key of oryx"
+        return 0
+    fi
     oryx_cloudflared || oryx_fail cloudflared "$ORYX_ERROR"
     oryx_key || oryx_fail key "$ORYX_ERROR"
     oryx_enrol || oryx_fail enrol "$ORYX_ERROR"

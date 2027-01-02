@@ -5,6 +5,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage="usage: installers/agent-identity.sh [SERVICE_ACCOUNT_EMAIL]"
 DOTFILES_DIR="${DOTFILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+export DOTFILES_DIR
+# shellcheck source=scripts/overlay-env.sh
+. "$DOTFILES_DIR/scripts/overlay-env.sh"
 RELAY="${AGENT_IDENTITY_RELAY:-127.0.0.1:8170}"
 UPSTREAM="${AGENTBOX_GCE_METADATA_UPSTREAM:-169.254.169.254:80}"
 ACCOUNT_FILE="$HOME/.config/agent-identity/account"
@@ -33,6 +36,20 @@ if [[ -n "$account" || -s "$ACCOUNT_FILE" ]] &&
     exit 1
 fi
 
+# installers/gcloud-box.sh and installers/gcloud-boxid.sh, which make gcloud's configuration box and
+# the box identity's own gcloud config follow the account the relay serves, are the work's: they live
+# in the private overlay. A run that would switch the clients finds both first, so a machine without
+# them fails before anything changes: a switch whose gcloud configurations still name the old account
+# is worse than no switch.
+box_installer="" boxid_installer=""
+if [[ -n "$account" || -s "$ACCOUNT_FILE" ]]; then
+    if ! box_installer="$(dotfiles_overlay_file installers/gcloud-box.sh)" \
+        || ! boxid_installer="$(dotfiles_overlay_file installers/gcloud-boxid.sh)"; then
+        dotfiles_overlay_missing "agent-identity: nothing changed. installers/gcloud-box.sh and installers/gcloud-boxid.sh, which make gcloud follow the switch,"
+        exit 1
+    fi
+fi
+
 old="$(tr -d '[:space:]' 2>/dev/null <"$ACCOUNT_FILE" || true)"
 changed=no
 if [[ -n "$account" && "$account" != "$old" ]]; then
@@ -52,8 +69,8 @@ if [[ -n "$account" && "$account" != "$old" ]]; then
         fi
         echo "agent-identity: the run failed, so $ACCOUNT_FILE is restored (${old:-none})" >&2
         if [[ "$gcloud_touched" == yes ]]; then
-            bash "$DOTFILES_DIR/installers/gcloud-box.sh" >&2 || true
-            bash "$DOTFILES_DIR/installers/gcloud-boxid.sh" >&2 || true
+            bash "$box_installer" >&2 || true
+            bash "$boxid_installer" >&2 || true
         fi
     }
     trap rollback_switch EXIT
@@ -146,8 +163,8 @@ fi
 
 export GCE_METADATA_HOST="$RELAY" GCE_METADATA_ROOT="$RELAY" GCE_METADATA_IP="$RELAY"
 gcloud_touched=yes
-bash "$DOTFILES_DIR/installers/gcloud-box.sh"
-bash "$DOTFILES_DIR/installers/gcloud-boxid.sh"
+bash "$box_installer"
+bash "$boxid_installer"
 
 if [[ "$account" != "$applied" ]]; then
     printf '%s\n' "$account" >"$APPLIED_FILE.tmp.$$"

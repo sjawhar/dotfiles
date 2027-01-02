@@ -13,7 +13,6 @@ rw .npm
 rw .cache/uv
 rw .local/share/uv
 rw .cache/ms-playwright
-rw .cache/ossv-n6-runs
 
 rw .aws
 rw .kube
@@ -51,9 +50,7 @@ rw .config/sops
 rw .config/ctx
 rw .config/mailbox
 ro .config/gitleaks
-rw .config/agent-spend
 rw .config/transcript-store
-rw .config/grade-farm
 rw .config/legion
 rw .npmrc
 rw .gitconfig

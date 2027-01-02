@@ -47,8 +47,8 @@ PROCESS_TIMEOUT = 300
 @functools.cache
 def keydir_in_box_dir() -> str:
     """Where scripts/agentbox puts a box's key dir, relative to the box's run dir ($RUN_BASE/<box>):
-    box_keydir's own answer, so every fixture here has the layout of the script under test. From
-    dispatch://INFRA-3462 on that is `agent-secrets`, beside the box's run-user/ and not in it;
+    box_keydir's own answer, so every fixture here has the layout of the script under test. Since a
+    review that is `agent-secrets`, beside the box's run-user/ and not in it;
     test_agentbox_dirs.py and test_agentbox_run_user_mode.py hold the layout itself."""
     done = subprocess.run(
         ["bash", "-c", f'source "{AGENTBOX}"\nRUN_BASE=/run-base\nbox_keydir a-box'],
@@ -384,6 +384,8 @@ class EnrollFixture(unittest.TestCase):
             "AGENTBOX_RUN_BASE": str(self.run_base),
             "STUB_THUMBPRINT": THUMBPRINT,
             "STUB_BROKER": str(self.broker),
+            "AGENT_SECRETS_URL": "https://broker.example.test",
+            "AGENTBOX_POD_IMAGE": "example.com/pod@sha256:0001",
             **stubs,
         }
 
@@ -830,8 +832,7 @@ class SessionIdentity(EnrollFixture):
     then cancelled every request still pending under it and revoked its grants (legion
     packages/envoy/internal/broker/enroll/enroll.go endEnrollment, before the broker's carry). So
     a key made inside the box and an enrollment keyed by the box's name meant `agentbox move`
-    orphaned every card Sami had not answered and threw away every grant he had given
-    (dispatch://INFRA-1167).
+    orphaned every card Sami had not answered and threw away every grant he had given.
     """
 
     def second_box(self, name: str = "box2") -> Path:
@@ -963,7 +964,7 @@ class SessionIdentity(EnrollFixture):
         self.assertFalse((self.run_base / "session-keys" / "sid-1").exists())
 
     def test_unenroll_calls_returns_only_once_the_waiters_revoke_reached_the_broker(self) -> None:
-        """dispatch://INFRA-3462, testing after review round 2. unenroll_calls must not return
+        """Testing after review round 2: unenroll_calls must not return
         while the detached waiter still works in this test's temp dir, because tearDown removes
         that dir. The stub's revoke (end_enrollment, a `sed -i` on the broker table) makes a temp
         file there, so the stub logs its unenroll call only after the revoke, and unenroll_calls
@@ -1433,7 +1434,7 @@ class OpenAttempts(EnrollFixture):
 
     def test_a_waiter_whose_checkout_is_removed_in_the_grace_finds_a_box_by_its_session_file(self) -> None:
         """As the row above, but box2 has no enrollment-session yet, only its omp's session file
-        naming the session, as a box that is still enrolling has (dispatch://INFRA-1720). The
+        naming the session, as a box that is still enrolling has. The
         waiter reads that file through box_session_read, box_file_lines and box_run_user, all from
         the text it carries: when any of them is not carried it fails with status 127 there, box2
         reads as no box, and the waiter ends the live box's enrollment."""
@@ -1834,9 +1835,9 @@ class EnrollWhenUp(EnrollFixture):
         self.assertNotIn("--session-id", enroll)
 
     def test_enroll_uses_the_reported_session_within_120s(self) -> None:
-        """A fresh `-- omp` box has no transcript until its first reply, so before
-        dispatch://INFRA-1720 its launcher found no id and enrolled it under the box's name (two
-        boxes on 2026-11-14, dispatch://INFRA-3462/comment/7b61823d). Its omp now writes the
+        """A fresh `-- omp` box has no transcript until its first reply, so before a
+        fix its launcher found no id and enrolled it under the box's name (two boxes on
+        2026-11-14). Its omp now writes the
         session file a few seconds into its start, and the launcher waits for that file: the
         enrollment comes after the file and carries its id, and the host asks the box nothing."""
         result = self.when_up("omp", STUB_SESSION_AT="3", STUB_SESSION_ID=self.SID)
@@ -1960,7 +1961,7 @@ class Reenroll(EnrollFixture):
         self.assertEqual(str((self.keydir / "key.pem").stat().st_ino), inode)
 
     def test_no_other_renew_exit_makes_an_enroll_call(self) -> None:
-        """Case 2 of the plan (dispatch://INFRA-3462): renew exits 0, 1, 2 or 143, or prints a
+        """Case 2 of the plan: renew exits 0, 1, 2 or 143, or prints a
         PROOF_INVALID that does not say not live and exits 1. The launcher's pass after the loop,
         in the same process after enroll_box, makes no enroll call beyond enroll_box's own. The
         line after the pass shows it ran, and the count comes before the marker, so a loop that
@@ -1974,7 +1975,7 @@ class Reenroll(EnrollFixture):
                     self.assertFalse(self.marked())
 
     def test_an_enrollment_not_live_is_made_again_with_the_key_the_box_holds(self) -> None:
-        """Case 3 of the plan (dispatch://INFRA-3462): the broker revoked the enrollment and the
+        """Case 3 of the plan: the broker revoked the enrollment and the
         loop marked it. One enroll call, as recorded, with no key made and key.pem's bytes
         unchanged; the broker ends with the old row ended and a new one live; the host's record
         and renew.log name the new id; the marker is gone."""
@@ -1996,7 +1997,7 @@ class Reenroll(EnrollFixture):
                     self.assertFalse((self.hostdir / "enrollment-session").exists())
 
     def test_a_stray_marker_on_a_live_enrollment_makes_no_second_enrollment(self) -> None:
-        """Case 4 of the plan (dispatch://INFRA-3462): a marker while the enrollment is live
+        """Case 4 of the plan: a marker while the enrollment is live
         costs one enroll call, which gets the same id back; the broker still holds one row, the
         log says the enrollment is live, and the marker is gone."""
         for shape, (sid, runtime) in self.BOXES.items():
@@ -2080,7 +2081,7 @@ class Reenroll(EnrollFixture):
     )
 
     def test_a_failed_attempt_keeps_the_key_and_tries_again_after_the_back_off(self) -> None:
-        """Case 5 of the plan (dispatch://INFRA-3462): the broker unreachable, then the helper
+        """Case 5 of the plan: the broker unreachable, then the helper
         with no launcher credential, then success. Each failure keeps key.pem and the marker,
         puts its reason in enrollment.error, leaves no enrollment.pending, and is not tried again
         before its back-off (30 s, then 60 s, each plus up to 9 s); the test moves SECONDS on, as
@@ -2137,7 +2138,7 @@ class Reenroll(EnrollFixture):
                 self.assertEqual(lines[2], "agentbox: box1 enrolled again: enrollment enr-1 -> enr-2")
 
     def test_a_marker_that_is_a_link_or_a_fifo_is_neither_read_nor_followed(self) -> None:
-        """Case 7 of the plan (dispatch://INFRA-3462): the box can put anything at
+        """Case 7 of the plan: the box can put anything at
         enrollment.not-live. The launcher only tests that the name is there and removes it: a
         FIFO (which blocks whoever opens it), a link to one, a link to a host file and a link to
         nothing each count as the marker, the launcher does not hang (the run's timeout is 60 s),
@@ -2356,7 +2357,7 @@ class CmdNew(EnrollFixture):
 
     def test_the_suite_writes_no_box_outside_its_temp_dir(self) -> None:
         """Each place the script writes a box to is this fixture's temp dir, and a launch's exit row
-        lands in the fixture's tally. Before dispatch://INFRA-1720's fix each run of this file on
+        lands in the fixture's tally. Before a fix each run of this file on
         sami-devbox wrote four box records to /mnt/scratch/<user>/agentbox/disks and four rows to
         the host's /mnt/durable/<user>/agentbox-exits.tsv."""
         roots = self.bash(
@@ -2401,7 +2402,7 @@ class CmdNew(EnrollFixture):
         self.assertIn(f"close_box {box} revokes=enr-2", calls[ended:])
 
     def test_an_omp_box_refused_as_not_live_is_enrolled_again_by_its_wait(self) -> None:
-        """Case 6 of the plan (dispatch://INFRA-3462), a box with a session id. Its session-id
+        """Case 6 of the plan, a box with a session id. Its session-id
         poll ends once the id is known, so box_wait enrolls it again: its renew loop starts only
         once box_wait's first `sleep 10` is in the call log. No pass after the box ended starts an
         attempt: the box's end writes a fresh marker and its `docker run` exits at once, while
@@ -2415,7 +2416,7 @@ class CmdNew(EnrollFixture):
         self.assertTrue(self.marked(keydir))
 
     def test_a_box_without_a_session_refused_as_not_live_is_enrolled_again_by_its_poll(self) -> None:
-        """Case 6 of the plan (dispatch://INFRA-3462), a box with no session id: its session-id
+        """Case 6 of the plan, a box with no session id: its session-id
         poll lasts its whole life and enrolls it again."""
         box, keydir, calls = self.renew_refused_while_it_runs("bash -c true")
         self.assert_enrolled_again_while_it_ran(box, keydir, calls, "", box)

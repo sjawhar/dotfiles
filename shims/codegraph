@@ -1,6 +1,6 @@
 #!/bin/bash
 # codegraph: on a host, the CodeGraph launcher of the Legion worker release that installers/codegraph-base.sh copied
-# to ~/.local/share/codegraph-base/<digest> and named in ~/.local/share/codegraph-base/current (dispatch://INFRA-6812).
+# to ~/.local/share/codegraph-base/<digest> and named in ~/.local/share/codegraph-base/current.
 # In a checkout of a repository that its codegraph-base lists, the first index comes from the base of the default
 # branch and stock sync, never from a full build; every other command runs as before. Its store of bases is
 # ~/.cache/codegraph-shared (or CODEGRAPH_BASES_STORE), on the disk of the checkouts, so a copy into a checkout can

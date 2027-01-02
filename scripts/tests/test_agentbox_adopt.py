@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """`agentbox adopt <box>` puts a running box under a launcher of this version and stops nothing in
-it (scripts/agentbox cmd_adopt, dispatch://INFRA-4893).
+it (scripts/agentbox cmd_adopt).
 
 A launcher keeps the copy of scripts/agentbox it started from. One from before box_client takes
 its Docker client's end for the box's end, so a dockerd restart removes the box. `adopt` ends that
@@ -68,6 +68,7 @@ class Fixture(unittest.TestCase):
             "HOME": str(self.home),
             "PATH": f"{self.stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(DOTFILES),
+            "AGENT_SECRETS_URL": "https://broker.example.test",
             "AGENTBOX_PROC": str(self.proc),
             "AGENTBOX_RUN_BASE": str(self.run_base),
             "AGENTBOX_DISKS": str(self.disks),

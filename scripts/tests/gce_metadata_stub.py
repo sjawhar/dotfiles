@@ -20,9 +20,9 @@ import sys
 import threading
 import urllib.parse
 
-ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
-PROJECT = "theorem-agent-infra"
-NUMERIC_PROJECT = "805240912354"
+ACCOUNT = "box@example-project.iam.gserviceaccount.com"
+PROJECT = "example-project"
+NUMERIC_PROJECT = "123456789012"
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"]
 STUB_BEARER = "stub-metadata-bearer"
 

@@ -3,7 +3,7 @@
 
 Claude Code's async SessionStart hook (.claude/settings.json) runs it with the hook's JSON on
 stdin. It runs `agent-secrets register --session-id <session_id>` only after `agent-secrets
-identity` exits 0 (dispatch://INFRA-3848), and not when `agent-secrets-helper sessions` shows the
+identity` exits 0, and not when `agent-secrets-helper sessions` shows the
 nearest session root above it named already or an omp process: a claude process names one id,
 `/clear` gives it another, and an omp root is another session, which a claude id must never name.
 It does nothing in an agent box, with no helper socket, or with no session id. A refusal

@@ -95,8 +95,11 @@ bind_docker() { bind_data docker /var/lib/docker; }
 bind_containerd() { bind_data containerd /var/lib/containerd; }
 bind_sysbox() { bind_data sysbox /var/lib/sysbox; }
 
+# A lane is a top-level directory of the state disk: /NAME bound from /mnt/nvme/NAME, made for the
+# box user when it is missing.
 bind_lane() {
     local src="/mnt/nvme/$1" entry
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "lane '$1': a lane name is letters, digits, '.', '_' and '-' (DEVBOX_LANE_BINDS)"
     mountpoint -q /mnt/nvme || die "/$1: /mnt/nvme is not mounted"
     if [[ ! -d "$src" ]]; then
         entry="$(getent passwd "$DEVBOX_UID")" || die "/$1: no user with uid $DEVBOX_UID"
@@ -105,9 +108,21 @@ bind_lane() {
     bind_data "$1" "/$1"
 }
 
-bind_theorem() { bind_lane theorem; }
-bind_theorem_ext4() { bind_lane theorem-ext4; }
-bind_theorem_xfs() { bind_lane theorem-xfs; }
+# The lanes are DEVBOX_LANE_BINDS, space-joined names. gce-disks.service reads it from
+# /etc/default/gce-disks, which devbox/gce-host.sh writes from the private overlay; with no value
+# no lane is bound. Each lane is its own step, so one that fails leaves the others bound.
+bind_lanes() {
+    local -a lanes
+    local lane
+    read -ra lanes <<<"${DEVBOX_LANE_BINDS:-}"
+    if ((${#lanes[@]} == 0)); then
+        log "lanes: none bound: DEVBOX_LANE_BINDS is empty (/etc/default/gce-disks, from devbox/gce-host.sh)"
+        return 0
+    fi
+    for lane in "${lanes[@]}"; do
+        run bind_lane "$lane"
+    done
+}
 
 local_ssds() {
     local link
@@ -364,14 +379,14 @@ run() {
     set +e
     (
         set -e
-        "$1"
+        "$@"
     )
     rc=$?
     set -e
     if ((rc == 0)); then
-        done_ok[$1]=1
+        done_ok["$*"]=1
     else
-        failed+=("$1")
+        failed+=("$*")
     fi
 }
 
@@ -384,9 +399,7 @@ if [[ -n "${done_ok[mount_state]:-}" ]]; then
     run bind_docker
     run bind_containerd
     run bind_sysbox
-    run bind_theorem
-    run bind_theorem_ext4
-    run bind_theorem_xfs
+    bind_lanes
 fi
 run mount_cold
 run mount_scratch
@@ -397,7 +410,8 @@ if [[ -n "${done_ok[mount_scratch]:-}" ]]; then
 fi
 
 if ((${#failed[@]})); then
-    die "failed: ${failed[*]}"
+    printf -v said '%s, ' "${failed[@]}"
+    die "failed: ${said%, }"
 fi
 mkdir -p "${READY%/*}"
 touch "$READY"

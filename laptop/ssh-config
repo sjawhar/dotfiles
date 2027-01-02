@@ -1,4 +1,5 @@
 Include ~/.ssh/config.local
+Include ~/.dotfiles/.secrets/dotfiles/ssh/config
 
 Host devbox-ssm
   HostName i-01d7575cd0d055f0e
@@ -25,7 +26,6 @@ Host oryx
   IdentityFile ~/.ssh/id_ed25519_sk_oryx_sami
   ForwardAgent yes
   ProxyCommand env PATH="$HOME/.dotfiles/laptop/oryx-signin:$PATH" cloudflared access ssh --hostname %h
-  HostKeyAlias oryx.tail12ec1c.ts.net
   IPQoS lowdelay throughput
 
 Host oryx-ssm
@@ -33,7 +33,6 @@ Host oryx-ssm
   User agent
   IdentityFile ~/.ssh/id_ed25519_sk_oryx_sami
   ForwardAgent yes
-  HostKeyAlias oryx.tail12ec1c.ts.net
   ProxyCommand aws ssm start-session --profile personal --region us-west-2 --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
   IPQoS lowdelay throughput
 

@@ -6,11 +6,11 @@
 
 A path may not leave this machine when:
   - it, or any directory above it up to /, holds an entry named `.local-only` or `.no-offbox`
-    (a marker; theorem-session's own guard reads `.local-only`, so that one keeps data here
-    for both);
+    (a marker; a session launcher's own guard reads `.local-only` too, so that one keeps data
+    here for both);
   - it holds a marked directory anywhere below it: the tree may not leave AS A WHOLE;
   - it, a directory above it, or a path below it matches a line of a patterns file:
-    ~/.config/no-offbox/patterns and ~/.config/local-only/patterns (theorem-session's guard
+    ~/.config/no-offbox/patterns and ~/.config/local-only/patterns (that launcher's guard
     reads the second), and, run as root (sudo, a system unit), those files in every /home
     user's home too.
     One pattern per line; `#` starts a comment line. A line with `*`, `?` or `[` is a shell
@@ -39,8 +39,8 @@ Exit 0: every path may leave. Exit 1: at least one may not; each refusal is prin
 `no-offbox: REFUSED <path>: <why>`, the why naming the marker file or the pattern it found.
 Exit 2: usage error, or a patterns file that exists and cannot be read. A mover refuses on any
 status but 0: the marker means refusal, never a prompt.
-Only scripts/backup-shared-state and `scripts/omp-teleport --host` call it: `agentbox move --to`
-copies a marked tree like any other.
+Only `scripts/omp-teleport --host` calls it: `agentbox move --to` copies a marked tree like any
+other.
 
 --excludes  print, one per line (NUL with -0), the paths whose exclusion lets the rest go: a
             marked directory, a path a pattern matches, an unreadable directory, or the given

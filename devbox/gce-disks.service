@@ -1,11 +1,12 @@
 [Unit]
-Description=sami-devbox disks: state and cold disks; /home, Docker data and /theorem* from the state disk; local-SSD RAID, swap, /tmp and /var/tmp at /mnt/scratch
+Description=Dev box disks: state and cold disks; /home, Docker data and the lanes of /etc/default/gce-disks from the state disk; local-SSD RAID, swap, /tmp and /var/tmp at /mnt/scratch
 After=local-fs.target systemd-udev-trigger.service
 Before=user@1000.service ssh.service cron.service google-guest-agent.service tailscaled.service docker.service containerd.service sysbox.service sysbox-mgr.service sysbox-fs.service datadog-agent.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+EnvironmentFile=-/etc/default/gce-disks
 ExecStart=/usr/local/sbin/gce-disks
 ExecStartPost=/usr/bin/systemctl --no-block start gce-disks-ready.target
 TimeoutStartSec=15min

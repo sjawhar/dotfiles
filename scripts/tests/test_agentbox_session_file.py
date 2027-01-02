@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The host finds a box's session by the session's own report (dispatch://INFRA-1720).
+"""The host finds a box's session by the session's own report.
 
 The omp a box's runner starts writes one file in the box's runtime directory, `agentbox-session`
 (omp/extensions/session-env.ts): its format version, its pid, the id of the session it runs and
@@ -8,7 +8,7 @@ nothing else for the session: no `docker exec` into the box, no launch line in t
 no directory named after the box. Before this change those three routes found no session for a
 session started fresh until its first reply, and none at all under omp's database store: on
 2026-11-08 13 of 70 live boxes could not be restarted, and on 2026-11-14 two fresh boxes enrolled
-with the secrets broker under the box's name (dispatch://INFRA-3462/comment/7b61823d).
+with the secrets broker under the box's name.
 
 The runner says at its start that it is a runner of this change (`agentbox-runner`), and answers
 each restart request in `agentbox-restart`, so no restart that does not happen is silent.
@@ -227,7 +227,7 @@ class BoxSessionId(SessionFileFixture):
 
 class SessionWaiterTest2(SessionFileFixture):
     def test_test_2_sees_a_box_of_the_session_that_is_still_enrolling(self) -> None:
-        """dispatch://INFRA-1720/comment/4fab10d7, gap 1. A box of the session that is still
+        """Gap 1 of a review. A box of the session that is still
         enrolling has no `enrollment-session` yet, so the waiter's test 2 (session_live_box)
         could not see it, and with a broker slower than the 180-second grace the waiter ended the
         session's enrollment while that box enrolled. The session file is written before the

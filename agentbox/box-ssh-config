@@ -2,7 +2,8 @@
 set -uo pipefail
 home="${1:-$HOME}"
 owner="${2:-}"
-hosts=("sami-rocqperf:${AGENTBOX_SSH_PORT:-443}" "sami-leanperf:${AGENTBOX_SSH_PORT:-443}" "sami-devbox:22")
+# The machines a box reaches by name, each <host>:<port>, space-separated.
+read -r -a hosts <<<"${AGENTBOX_SSH_HOSTS:-sami-devbox:22}"
 user="${AGENTBOX_SSH_USER:-sami}"
 system="${AGENTBOX_SSH_SYSTEM_DIR:-/etc/ssh/ssh_config.d}"
 shared="${AGENTBOX_SSH_SHARED:-0}"

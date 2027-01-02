@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -102,7 +103,7 @@ class CldProfiles(unittest.TestCase):
 
     def test_a_profiles_cld_settings_is_its_model_route(self) -> None:
         """A profile's own settings file supplies its model route."""
-        for name, args in (("default", ()), ("theorem", ("--profile", "theorem")), ("trajectory", ("--profile", "trajectory"))):
+        for name, args in (("default", ()), ("work", ("--profile", "work")), ("trajectory", ("--profile", "trajectory"))):
             directory = self.canonical if name == "default" else self.dotfiles / ".claude-profiles" / name
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "cld-settings.json").write_text('{"apiKeyHelper": "x"}', encoding="utf-8")
@@ -166,7 +167,7 @@ class CldProfiles(unittest.TestCase):
                 self.assertTrue(fields["ARGS"].endswith("-p hi"), fields["ARGS"])
 
     def test_named_profile_keeps_its_own_login(self) -> None:
-        self.assertEqual(self.fields(self.cld("--profile", "theorem"))["SETTINGS"], "unset")
+        self.assertEqual(self.fields(self.cld("--profile", "work"))["SETTINGS"], "unset")
 
     def test_no_profile_gets_an_envoy_variable(self) -> None:
         """The claude-envoy bridge reads Dispatch and Envoy from the profile's envoy.json, and each
@@ -179,24 +180,24 @@ class CldProfiles(unittest.TestCase):
         seed = runtime / "envoy" / "nats-nkey-seed-omp-session"
         seed.write_text("SU" + "A" * 56, encoding="utf-8")
         seed.chmod(0o600)
-        for name, args in (("default profile", ()), ("named profile", ("--profile", "theorem"))):
+        for name, args in (("default profile", ()), ("named profile", ("--profile", "work"))):
             with self.subTest(name):
                 fields = self.fields(self.cld(*args, XDG_RUNTIME_DIR=str(runtime)))
                 self.assertEqual(fields["ENVOY"], "unset unset unset")
 
     def test_profile_runs_claude_in_its_own_dir_without_the_flag(self) -> None:
-        profile = self.dotfiles / ".claude-profiles" / "theorem"
-        for flag in (["--profile", "theorem"], ["--profile=theorem"]):
+        profile = self.dotfiles / ".claude-profiles" / "work"
+        for flag in (["--profile", "work"], ["--profile=work"]):
             with self.subTest(flag=flag):
                 config, args = self.launched(self.cld("--resume", "abc", *flag, "-p", "hi"))
                 self.assertEqual(config, str(profile))
                 self.assertTrue(args.endswith("--resume abc -p hi"), args)
                 self.assertNotIn("--profile", args)
-                self.assertNotIn("theorem", args)
+                self.assertNotIn("work", args)
 
     def test_profile_shares_configuration_but_not_login_or_org_state(self) -> None:
-        profile = self.dotfiles / ".claude-profiles" / "theorem"
-        self.launched(self.cld("--profile", "theorem"))
+        profile = self.dotfiles / ".claude-profiles" / "work"
+        self.launched(self.cld("--profile", "work"))
         self.assertEqual(stat.S_IMODE(profile.stat().st_mode), 0o700)
         for name in SHARED:
             with self.subTest(shared=name):
@@ -214,13 +215,63 @@ class CldProfiles(unittest.TestCase):
         self.assertEqual((profile / "CLAUDE.md").read_text(encoding="utf-8"), "the profile's own")
         self.assertEqual(os.readlink(profile / "settings.json"), str(self.canonical / "settings.json"))
 
+    def test_a_profile_links_the_canonical_rules_dir_only_when_there_is_one(self) -> None:
+        """A named profile links the canonical config dir's rules/ like its other shared entries, and
+        links none while the canonical dir has none."""
+        profile = self.dotfiles / ".claude-profiles" / "named"
+        _ = self.launched(self.cld("--profile", "named"))
+        self.assertFalse(os.path.lexists(profile / "rules"))
+        (self.canonical / "rules").mkdir()
+        _ = self.launched(self.cld("--profile", "named"))
+        self.assertEqual(os.readlink(profile / "rules"), str(self.canonical / "rules"))
+
+    def path_without(self, *names: str) -> str:
+        """A PATH of this test's stubs and every command in /usr/bin and /bin but NAMES."""
+        tools = self.root / f"tools-without-{'-'.join(names)}"
+        tools.mkdir()
+        for directory in ("/usr/bin", "/bin"):
+            for entry in os.scandir(directory):
+                if entry.name not in names and not os.path.lexists(tools / entry.name):
+                    (tools / entry.name).symlink_to(entry.path)
+        path = f"{self.root / 'bin'}:{tools}"
+        for name in names:
+            self.assertIsNone(shutil.which(name, path=path), name)
+        self.assertIsNotNone(shutil.which("bash", path=path))
+        return path
+
+    def test_a_named_profile_starts_without_python3(self) -> None:
+        """Linking needs no python3. (This profile has no cld-settings.json, whose clean-up uses it.)"""
+        (self.canonical / "rules").mkdir()
+        profile = self.dotfiles / ".claude-profiles" / "named"
+        config, _ = self.launched(self.cld("--profile", "named", PATH=self.path_without("python3")))
+        self.assertEqual(config, str(profile))
+        for name in (*SHARED, "rules"):
+            with self.subTest(shared=name):
+                self.assertEqual(os.readlink(profile / name), str(self.canonical / name))
+
+    def test_a_link_that_cannot_be_made_stops_the_launch(self) -> None:
+        """ln's own message says why."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores the directory's mode")
+        (self.canonical / "rules").mkdir()
+        profile = self.dotfiles / ".claude-profiles" / "named"
+        profile.mkdir(parents=True, mode=0o700)
+        profile.chmod(0o500)
+        try:
+            result = self.cld("--profile", "named")
+        finally:
+            profile.chmod(0o700)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Permission denied", result.stderr)
+        self.assertNotIn("CONFIG=", result.stdout)
+
     def test_flag_beats_inherited_dir_which_beats_the_canonical_one(self) -> None:
         inherited = str(self.dotfiles / ".claude-profiles" / "parent")
         cases = [
             ((), {}, str(self.canonical)),
             ((), {"CLAUDE_CONFIG_DIR": inherited}, inherited),
             (("--profile", "default"), {"CLAUDE_CONFIG_DIR": inherited}, str(self.canonical)),
-            (("--profile", "theorem"), {"CLAUDE_CONFIG_DIR": inherited}, str(self.dotfiles / ".claude-profiles" / "theorem")),
+            (("--profile", "work"), {"CLAUDE_CONFIG_DIR": inherited}, str(self.dotfiles / ".claude-profiles" / "work")),
         ]
         for args, extra, expected in cases:
             with self.subTest(args=args, env=extra):

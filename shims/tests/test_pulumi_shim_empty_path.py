@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """shims/pulumi runs the real pulumi when PATH is empty, or names only directories without the utilities it calls.
 
-On 2027-01-01, the 9 tests in theorem-labs/agent-infra's root/handqueryremoval_test.go ran pulumi with PATH set to an
+On 2027-01-01, the 9 tests in one Go test file of a private repository ran pulumi with PATH set to an
 empty temporary directory and failed through shims/pulumi, which called readlink, dirname, awk and jq by name: it
 exited 127 at line 4 ("readlink: command not found"). The real pulumi binary passes those tests. With readlink found,
 line 5's dirname exited 127 the same way; with both found, the walk up from the working directory to a Pulumi.yaml

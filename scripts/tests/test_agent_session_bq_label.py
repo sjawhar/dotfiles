@@ -71,10 +71,9 @@ class AgentSessionBqLabel(BqLabelCase):
     def setUp(self) -> None:
         super().setUp()
         self.dotfiles = self.root / "dotfiles"
-        for name in ("scripts", "shims", "agent-spend"):
+        for name in ("scripts", "shims"):
             (self.dotfiles / name).mkdir(parents=True)
         executable(self.dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
-        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", self.dotfiles / "scripts")
         shutil.copy(DOTFILES / "shims" / "bq", self.dotfiles / "shims")
         self.bin = self.root / "bin"
         self.bin.mkdir()
@@ -102,7 +101,7 @@ class AgentSessionBqLabel(BqLabelCase):
         self.assertFalse((self.home / ".bigqueryrc").exists())
 
     def test_flags_before_the_command_keep_their_place(self) -> None:
-        before = ["--project_id", "theorem-app-spend", "--format=json", "--quiet"]
+        before = ["--project_id", "example-project", "--format=json", "--quiet"]
         self.assertEqual(self.bq(*before, "query", "--nouse_legacy_sql", SQL, OMP_SESSION_ID=SID),
                          [*before, "query", LABEL, "--nouse_legacy_sql", SQL])
 

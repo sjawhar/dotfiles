@@ -3,11 +3,12 @@
 
 A box's omp goes through two copies of scripts/agent-secrets-session: the host checkout's, which
 scripts/agent-session execs, and then the copy at /opt/sami/dotfiles in the image, which the image's
-omp-real execs with DOTFILES_DIR=/opt/sami/dotfiles (theorem-labs/sami devpods/omp-real). The pod
-image bakes that copy from the dotfiles commit it was built with. agentbox/Dockerfile installs this
+omp-real execs with DOTFILES_DIR=/opt/sami/dotfiles. The pod image (AGENTBOX_POD_IMAGE, from the
+private overlay) bakes that copy from the dotfiles commit it was built with. agentbox/Dockerfile installs this
 tree's file over it from the launcher's dotfiles-scripts build context, so the two copies are one
 reviewed file, and test_agent_secrets_session_pod.py runs the pair. scripts/agentbox's image_tag
-hashes the file, so an edit to it builds a new image at the next launch.
+hashes the file and the pod image's name, so an edit to either builds a new image at the next
+launch.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ IMAGE_INPUTS = (
     "scripts/gh-expand-aliases",
 )
 IMAGE_DOTFILES = "/opt/sami/dotfiles"
+POD = "example.com/pod@sha256:0001"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 
 
@@ -106,17 +108,30 @@ def stage_copies(tree: Path, root: Path) -> None:
             target.chmod(mode)
 
 
-def image_tag(tree: Path) -> str:
-    """scripts/agentbox's image_tag, run on the image inputs under tree. Sourced, the script
-    defines its functions and runs nothing (its source guard)."""
-    result = subprocess.run(
-        ["bash", "-c", f'source "{AGENTBOX}"\nDOTFILES_DIR="$STUB_TREE" image_tag'],
-        capture_output=True, text=True, check=False, timeout=60,
-        env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin", "DOTFILES_DIR": str(DOTFILES), "STUB_TREE": str(tree)},
-    )
+def run_image_tag(tree: Path, pod: str | None = POD) -> subprocess.CompletedProcess[str]:
+    """scripts/agentbox's image_tag, run on the image inputs under tree, with the caller's
+    AGENTBOX_POD_IMAGE set to pod (None: unset, so the overlay under tree decides). Sourced, the
+    script defines its functions and runs nothing (its source guard)."""
+    env = {"HOME": "/nonexistent", "PATH": "/usr/bin:/bin", "DOTFILES_DIR": str(DOTFILES), "STUB_TREE": str(tree),
+           "AGENT_SECRETS_URL": "https://broker.example"}
+    if pod is not None:
+        env["AGENTBOX_POD_IMAGE"] = pod
+    return subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\nDOTFILES_DIR="$STUB_TREE" image_tag'],
+                          capture_output=True, text=True, check=False, timeout=60, env=env)
+
+
+def image_tag(tree: Path, pod: str | None = POD) -> str:
+    result = run_image_tag(tree, pod)
     if result.returncode != 0:
         raise AssertionError(f"image_tag exited {result.returncode}: {result.stderr}")
     return result.stdout.strip()
+
+
+def image_inputs(tree: Path) -> None:
+    """A copy of the image inputs under tree."""
+    for name in IMAGE_INPUTS:
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = shutil.copyfile(DOTFILES / name, tree / name)
 
 
 class BoxImageWrapper(unittest.TestCase):
@@ -167,9 +182,8 @@ class BoxImageWrapper(unittest.TestCase):
                     self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
 
     def test_the_image_environment_names_no_shared_checker_the_pod_image_names(self) -> None:
-        """A pod image built before theorem-labs/sami#75 names the shared public leak check, which is
-        deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the hook Legion's
-        base installed would run it on a push, so a box must name none even if such an image is pinned
+        """An older pod image names the shared public leak check, which is deleted, and the hook
+        Legion's base installed would run it on a push, so a box must name none even if such an image is pinned
         again. This case starts a container's environment as docker would, from that image's value
         through every ENV instruction of the Dockerfile, and runs a stand-in for that inherited hook in
         it. The control runs the same hook with the checker named, so the case can see a checker
@@ -197,7 +211,7 @@ class BoxImageWrapper(unittest.TestCase):
                 with self.subTest(control=refused):
                     checked.unlink(missing_ok=True)
                     ran = subprocess.run(
-                        [str(hook), "origin", "https://github.com/theorem-labs/agent-infra.git"],
+                        [str(hook), "origin", "https://github.com/example-org/repo.git"],
                         input=f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n",
                         capture_output=True, text=True, check=False, timeout=60, cwd=root,
                         env={**inherited, "PATH": "/usr/bin:/bin", "HOME": str(home),
@@ -215,9 +229,7 @@ class BoxImageWrapper(unittest.TestCase):
         running the old copy. Control: an edit to a file image_tag does not read keeps the tag."""
         with tempfile.TemporaryDirectory() as temp:
             tree = Path(temp)
-            for name in IMAGE_INPUTS:
-                (tree / name).parent.mkdir(parents=True, exist_ok=True)
-                _ = shutil.copyfile(DOTFILES / name, tree / name)
+            image_inputs(tree)
             _ = (tree / "scripts" / "unread").write_text("one\n", encoding="utf-8")
             before = image_tag(tree)
             _ = (tree / "scripts" / "unread").write_text("two\n", encoding="utf-8")
@@ -229,6 +241,43 @@ class BoxImageWrapper(unittest.TestCase):
                     after = image_tag(tree)
                     self.assertNotEqual(after, before, f"an edit to {name} kept the tag")
                     before = after
+
+    def test_the_dockerfile_names_no_pod_image_of_its_own(self) -> None:
+        """The pod image is a value of the private overlay: the public Dockerfile declares the
+        build argument with no default, and scripts/agentbox passes it."""
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertIn("ARG POD_IMAGE\n", text)
+        self.assertNotIn("ARG POD_IMAGE=", text)
+        self.assertIn('--build-arg "POD_IMAGE=$pod"', AGENTBOX.read_text(encoding="utf-8"))
+
+    def test_a_new_pod_image_names_a_new_image(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tree = Path(temp)
+            image_inputs(tree)
+            first = image_tag(tree)
+            self.assertEqual(image_tag(tree), first, "the control: the same inputs give the same tag")
+            self.assertNotEqual(image_tag(tree, "example.com/pod@sha256:0002"), first)
+
+    def test_the_pod_image_comes_from_the_overlay_when_the_caller_has_none(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tree = Path(temp)
+            image_inputs(tree)
+            env_sh = tree / ".secrets" / "dotfiles" / "env.sh"
+            env_sh.parent.mkdir(parents=True)
+            _ = env_sh.write_text(f"AGENTBOX_POD_IMAGE={POD}\n", encoding="utf-8")
+            self.assertEqual(image_tag(tree, None), image_tag(tree, POD))
+            self.assertNotEqual(image_tag(tree, None), image_tag(tree, "example.com/pod@sha256:0002"),
+                                "the caller's value wins over the overlay's")
+
+    def test_without_a_pod_image_no_tag_is_named_and_the_overlay_is_said(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            tree = Path(temp)
+            image_inputs(tree)
+            result = run_image_tag(tree, None)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.strip(), "")
+            self.assertIn("agentbox: no box image can be built: AGENTBOX_POD_IMAGE, the pod image it builds on, "
+                          f"comes from the private overlay at {tree}/.secrets/dotfiles", result.stderr)
 
 
 if __name__ == "__main__":

@@ -27,8 +27,7 @@ import unittest
 from collections.abc import Iterator
 from pathlib import Path
 
-from scripts.tests import fake_omp
-from scripts.tests.test_dotfiles_follow import REGISTRY_COPY, REGISTRY_V1, REGISTRY_V2, SCRIPT, RegistryCopy, add_registry_render
+from scripts.tests.test_dotfiles_follow import REGISTRY_COPY, REGISTRY_V1, REGISTRY_V2, RegistryCopy, add_registry_render
 
 ROOT = Path(__file__).resolve().parents[2]
 SYNC = ROOT / "scripts" / "dotfiles-sync"
@@ -918,8 +917,9 @@ class DotfilesTools(ToolsStep):
         self.assertFalse((self.home / ".config" / "knives").exists())
 
     def with_rule_linker(self, rule: str = "new-rule.md") -> None:
-        """Main gains the real omp-link-rules, the installer helpers it sources, and one rule."""
-        for path in ("scripts/omp-link-rules", "installers/lib.sh"):
+        """Main gains the real omp-link-rules, the installer helpers and overlay reader it sources,
+        and one rule."""
+        for path in ("scripts/omp-link-rules", "scripts/overlay-env.sh", "installers/lib.sh"):
             target = self.upstream / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((ROOT / path).read_bytes())
@@ -972,9 +972,9 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
     """The laptop runs no dotfiles-follow timer and moves only through dotfiles-sync and
     dotfiles-publish, so the tools step starts with the real
     scripts/knives-registry-render --if-changed: the machine's copy of the knives registry,
-    ~/.config/knives/repos.toml, follows the committed knives/repos.toml with no person's command
-    (dispatch://INFRA-3365, R5). The copy the render must leave is worked out by RegistryCopy
-    (test_dotfiles_follow), never by running the render."""
+    ~/.config/knives/repos.toml, follows the committed knives/repos.toml with no person's command.
+    The copy the render must leave is worked out by RegistryCopy (test_dotfiles_follow), never by
+    running the render."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -1196,163 +1196,105 @@ class KnivesRegistry(RegistryCopy, ToolsStep):
             self.assert_render_failed(result)
 
 
-TEAM_CATALOG = "dotfiles-follow --team-catalog"
-TEAM_SOURCE = fake_omp.TEAM_SOURCE
-OLD = fake_omp.OLD_NAME
-NEW = fake_omp.NEW_NAME
-FOUR = fake_omp.TEAM_PLUGINS
+OVERLAY_INSTALLER = "bash .secrets/dotfiles/install.sh"
 
 
-class TeamCatalogTools(ToolsStep):
-    """The sync's tools step runs the team catalog step for ~/.dotfiles after Bun (SY1 to SY6 of
-    INFRA-5366's plan). Main holds the real scripts/dotfiles-follow (copied as add_registry_render
-    copies the render), fake_omp's fake as shims/omp and fake_omp.TEAM_LOCK; Oh My Pi holds the four
-    under the old name while the catalog is now named anew (ST1's start)."""
+class OverlayInstallerTools(ToolsStep):
+    """The sync's tools step runs the private overlay's installer, .secrets/dotfiles/install.sh,
+    last and for ~/.dotfiles alone: the overlay installs what this public checkout no longer names.
+    The installer here records its call, as the stand-ins do."""
 
     def setUp(self) -> None:
         super().setUp()
-        follow = self.upstream / "scripts" / "dotfiles-follow"
-        follow.parent.mkdir(parents=True, exist_ok=True)
-        follow.write_bytes(SCRIPT.read_bytes())
-        follow.chmod(SCRIPT.stat().st_mode)
-        fake_omp.write(self.upstream / "shims" / "omp")
-        (self.upstream / "omp" / "plugins" / "omp-plugins.lock.json").write_text(fake_omp.TEAM_LOCK)
-        gitignore = self.upstream / ".gitignore"
-        gitignore.write_text(gitignore.read_text() + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n")
-        self.commit_upstream("the team catalog step")
         exclude = self.checkout / ".git" / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         with exclude.open("a") as handle:
-            handle.write("/omp/plugins/installed_plugins.json\n")
-        self.installed_path = self.checkout / "omp" / "plugins" / "installed_plugins.json"
-        self.installed_path.parent.mkdir(parents=True, exist_ok=True)
-        fake_omp.write_installed(self.installed_path, {ident: "0.2.0" for ident in fake_omp.ids(OLD)})
-        self.omp_state = self.root / "omp-state.json"
-        self.omp_log = self.root / "omp-calls.jsonl"
-        self.write_omp_state()
-        self.env.update(FAKE_OMP_STATE=str(self.omp_state), FAKE_OMP_LOG=str(self.omp_log))
-
-    def write_omp_state(self, **state: object) -> None:
-        fake_omp.write_state(self.omp_state, {
-            "registrations": [[OLD, TEAM_SOURCE]],
-            "catalogs": {TEAM_SOURCE: {"name": NEW}},
-            **state,
-        })
-
-    def omp_calls(self) -> list[list[str]]:
-        return fake_omp.read_args(self.omp_log)
-
-    def installed(self) -> dict[str, object]:
-        return fake_omp.read_installed(self.installed_path)
-
-    def registrations(self) -> list[list[str]]:
-        return fake_omp.read_registrations(self.omp_state)
+            handle.write("/.secrets/\n")
+        self.installer = self.checkout / ".secrets" / "dotfiles" / "install.sh"
+        self.installer.parent.mkdir(parents=True)
+        self.installer.write_text(
+            'printf "overlay %s|%s\\n" "$DOTFILES_DIR" "${MISE_DATA_DIR:-}" >> "$RECORD"\n'
+            '[ "${OVERLAY_RC:-0}" = 0 ] || echo "overlay: a step failed" >&2\n'
+            'exit "${OVERLAY_RC:-0}"\n'
+        )
 
     def first_record(self, tool: str) -> int:
         return next(index for index, line in enumerate(self.records()) if line.startswith(f"{tool} "))
 
-    def assert_on_main(self) -> None:
+    def test_a_sync_runs_the_overlay_installer_after_bun(self) -> None:
+        result = self.sync("local")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls("overlay"), [f"overlay {self.checkout}|{self.home / '.mise'}"], self.records())
+        self.assertGreater(self.first_record("overlay"), self.first_record("bun"), self.records())
+        self.assertIn(f"tools: `{OVERLAY_INSTALLER}` passed in {self.checkout}\n", result.stdout)
+
+    def test_a_failed_overlay_installer_fails_the_sync_and_keeps_the_move(self) -> None:
+        result = self.sync("local", env={**self.env, "OVERLAY_RC": "6"})
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"dotfiles-sync: tools step: `{OVERLAY_INSTALLER}` in {self.checkout} exited 6", result.stderr)
+        self.assertIn("overlay: a step failed", result.stderr)
         self.assertEqual(
             self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"),
             self.jj("log", "-r", "main@origin", "--no-graph", "-T", "commit_id"),
         )
+        self.assert_tools_ran()
 
-    def test_sy1_a_sync_moves_the_four_after_bun(self) -> None:
-        result = self.sync("local")
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.omp_calls(), fake_omp.move_calls(OLD, NEW), result.stdout + result.stderr)
-        self.assertGreater(self.first_record("omp"), self.first_record("bun"), self.records())
-        self.assertIn(f"tools: `{TEAM_CATALOG}` passed in {self.checkout}\n", result.stdout)
-        self.assertEqual(self.installed(), {f"{plugin}@{NEW}": "0.2.0" for plugin in FOUR})
-        self.assertEqual(self.registrations(), [[NEW, TEAM_SOURCE]])
-        self.assertEqual((self.checkout / "omp" / "plugins" / "omp-plugins.lock.json").read_text(), fake_omp.TEAM_LOCK)
-
-    def test_tools_migrates_existing_team_plugins(self) -> None:
-        initial = self.sync("local")
-        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
-        self.omp_log.unlink()
-        producer = "theorem-labs/agent-infra"
-        self.write_omp_state(
-            registrations=[[NEW, TEAM_SOURCE]],
-            catalogs={
-                TEAM_SOURCE: {
-                    "name": NEW, "manifest_only": ["engineering", "dev-infra"],
-                    "versions": {"engineering": "2.0.0", "dev-infra": "2.0.0"},
-                },
-                producer: {"name": "agent-infra", "versions": {"agent-infra": "1.0.0"}},
-            },
-        )
-
-        result = self._run(SYNC, "--tools", str(self.checkout))
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.installed(), {
-            "agent-infra@agent-infra": "1.0.0",
-            f"verification@{NEW}": "0.2.0", f"tasks@{NEW}": "0.2.0",
-            f"engineering@{NEW}": "2.0.0", f"dev-infra@{NEW}": "2.0.0",
-        })
-
-    def test_sy2_a_failed_install_fails_the_sync_and_keeps_the_move(self) -> None:
-        self.write_omp_state(fail={"install": [f"tasks@{NEW}"]})
-
-        result = self.sync("local")
-
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(
-            f"dotfiles-sync: tools step: `{TEAM_CATALOG}` in {self.checkout} exited 1\nlast lines of its output:\n",
-            result.stderr,
-        )
-        report = result.stderr.split(f"`{TEAM_CATALOG}` in {self.checkout} exited 1", 1)[1]
-        self.assertIn(f"plugin install tasks@{NEW}", report)
-        self.assert_on_main()
-        self.assertEqual(self.registrations(), [[OLD, TEAM_SOURCE], [NEW, TEAM_SOURCE]])
-        self.assertEqual(self.omp_calls(), fake_omp.move_calls(OLD, NEW)[:-1])
-
-    def test_sy3_a_checkout_that_is_not_home_dotfiles_fetches_nothing(self) -> None:
+    def test_a_checkout_that_is_not_home_dotfiles_runs_no_overlay_installer(self) -> None:
         clone = self.root / "clone"
         self.run_ok("git", "clone", "-q", str(self.origin), str(clone))
         self._write_standin("mise", clone / "bin" / "mise")
+        (clone / ".secrets").symlink_to(self.checkout / ".secrets")
 
         result = self._run(SYNC, "--tools", str(clone))
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"tools: {clone} is not ~/.dotfiles; team catalog not fetched\n", result.stdout)
-        self.assertEqual(self.omp_calls(), [])
+        self.assertIn(f"tools: {clone} is not ~/.dotfiles; the private overlay's install.sh not run\n", result.stdout)
+        self.assertEqual(self.calls("overlay"), [])
         self.assert_tools_ran()
 
-    def test_sy4_a_checkout_without_dotfiles_follow_fetches_nothing(self) -> None:
-        (self.upstream / "scripts" / "dotfiles-follow").unlink()
-        self.commit_upstream("no dotfiles-follow")
-
-        result = self.sync("local")
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"tools: {self.checkout} has no scripts/dotfiles-follow; team catalog not fetched\n", result.stdout)
-        self.assertEqual(self.omp_calls(), [])
-        self.assert_tools_ran()
-
-    def test_sy5_a_failed_bun_runs_no_omp_command(self) -> None:
+    def test_a_failed_bun_runs_no_overlay_installer(self) -> None:
         result = self.sync("local", env={**self.env, "FAKE_BUN_RC": "8"})
 
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("`bun install --frozen-lockfile`", result.stderr)
-        self.assertIn("exited 8", result.stderr)
-        self.assertEqual(self.omp_calls(), [])
-        self.assertEqual(self.installed(), {f"{plugin}@{OLD}": "0.2.0" for plugin in FOUR})
+        self.assertEqual(self.calls("overlay"), [])
 
-    def test_sy6_without_a_plugin_manifest_the_step_runs_after_mise(self) -> None:
-        (self.upstream / "omp" / "plugins" / "package.json").unlink()
-        self.commit_upstream("no plugin manifest")
+    def test_no_overlay_installer_is_one_line(self) -> None:
+        self.installer.unlink()
 
         result = self.sync("local")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls("bun"), [], self.records())
-        self.assertEqual(self.omp_calls(), fake_omp.move_calls(OLD, NEW), result.stdout + result.stderr)
-        self.assertGreater(self.first_record("omp"), self.first_record("mise"), self.records())
-        self.assertIn(f"tools: `{TEAM_CATALOG}` passed in {self.checkout}\n", result.stdout)
-        self.assertEqual(self.installed(), {f"{plugin}@{NEW}": "0.2.0" for plugin in FOUR})
+        self.assertIn(
+            f"tools: {self.checkout} has no .secrets/dotfiles/install.sh; nothing of the private overlay to install\n",
+            result.stdout,
+        )
+        self.assert_tools_ran()
+
+    def test_a_sync_moves_an_old_gws_link_to_the_overlay_copy(self) -> None:
+        """The real scripts/overlay-relink, after the rule links: a link install.sh made to the
+        checkout's gws/accounts.json goes to the overlay's copy."""
+        for path in ("scripts/overlay-relink", "scripts/overlay-env.sh", "installers/lib.sh"):
+            target = self.upstream / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / path).read_bytes())
+            target.chmod((ROOT / path).stat().st_mode)
+        self.commit_upstream("the relinker")
+        copy = self.checkout / ".secrets" / "dotfiles" / "gws" / "accounts.json"
+        copy.parent.mkdir(parents=True)
+        copy.write_text("{}\n")
+        link = self.home / ".config" / "gws" / "accounts.json"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.checkout / "gws" / "accounts.json")
+
+        result = self.sync("local")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(Path(os.readlink(link)).resolve(), copy.resolve(), result.stdout + result.stderr)
+        self.assertIn(f"tools: `overlay-relink` passed in {self.checkout}\n", result.stdout)
+        self.assert_tools_ran()
 
 
 def tools_functions() -> str:

@@ -30,7 +30,7 @@ ADDRESS = "100.112.105.63"
 GATEWAY = "172.25.0.1"
 STATUS = {
     "Self": {
-        "DNSName": "sami-devbox.tail12ec1c.ts.net.",
+        "DNSName": "devbox.example.ts.net.",
         "TailscaleIPs": [ADDRESS, "fd7a:115c:a1e0::a136:6940"],
     }
 }
@@ -99,8 +99,8 @@ class TailnetServe(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         lines = run.stdout.splitlines()
         self.assertIn(f"address={ADDRESS}", lines, "the IPv6 address must not win")
-        self.assertIn("name=sami-devbox.tail12ec1c.ts.net", lines, "the trailing dot must be gone")
-        self.assertIn("name=sami-devbox", lines, "the short name is what a session often types")
+        self.assertIn("name=devbox.example.ts.net", lines, "the trailing dot must be gone")
+        self.assertIn("name=devbox", lines, "the short name is what a session often types")
         self.assertEqual([line for line in lines if line.startswith("port=")],
                          ["port=8446", "port=8448", "port=8450"])
 
@@ -129,8 +129,8 @@ class TailnetServe(unittest.TestCase):
             f'NETWORK_GATEWAY={GATEWAY}\ntailnet_serve\nbox_tailnet_hosts\n')
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.split(), [
-            "--add-host", f"sami-devbox.tail12ec1c.ts.net:{GATEWAY}",
-            "--add-host", f"sami-devbox:{GATEWAY}",
+            "--add-host", f"devbox.example.ts.net:{GATEWAY}",
+            "--add-host", f"devbox:{GATEWAY}",
         ])
 
     def test_a_machine_with_no_tailnet_relays_nothing_and_adds_no_host(self) -> None:
@@ -151,7 +151,7 @@ class TailnetServe(unittest.TestCase):
             f'NETWORK_GATEWAY={GATEWAY}\nNETWORK_SUBNET=172.25.0.0/24\n'
             'ensure_tailnet_serve\ntailnet_serve\nbox_tailnet_hosts\n')
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn(f"--add-host sami-devbox:{GATEWAY}", " ".join(run.stdout.split()))
+        self.assertIn(f"--add-host devbox:{GATEWAY}", " ".join(run.stdout.split()))
         self.assertFalse(self.started.exists(), "a relay was started for a port nothing serves")
 
     def test_no_tailscale_on_the_machine_is_not_an_error(self) -> None:

@@ -30,7 +30,7 @@ class AgentboxAccess(unittest.TestCase):
         self.assertIn(f"{durable}:{durable}", binds)
 
     def test_named_nvme_children_are_shared_without_granting_the_parent_tree(self) -> None:
-        for name in ("wt", "devbox-check-state", "oss-verifier/ssh"):
+        for name in ("wt", "devbox-check-state", "proof-lane/ssh"):
             child = self.nvme / name
             child.mkdir(parents=True)
             with self.subTest(name):

@@ -123,8 +123,7 @@ def runtime(tmp_path: Path) -> Runtime:
 """)
     dot = tmp_path / "dotfiles"
     (dot / "scripts").mkdir(parents=True)
-    for name in ("agent-spend-env.sh", "omp-session-adopt.py"):
-        (dot / "scripts" / name).symlink_to(DOTFILES / "scripts" / name)
+    (dot / "scripts" / "omp-session-adopt.py").symlink_to(DOTFILES / "scripts" / "omp-session-adopt.py")
     for name, body in {
         "agent-secrets-session": 'exec "$@"',
         "gh-agent-config": "echo /nonexistent",
@@ -321,7 +320,7 @@ def test_stored_prefix_accepts_a_row_its_session_appended_to_between_the_reads(
 
     The check reads byte_len, then reads the parts. A transcript whose session appends between the
     two is sound: the local file is still a prefix of the stored one. Reporting that as
-    noncontiguous parts sent INFRA-9191's move lane to reconcile transcripts that were never broken.
+    noncontiguous parts sent a move lane to reconcile transcripts that were never broken.
     """
     _, work, env, dsn, transcript, _, _ = runtime
     url = dsn.read_text().strip()

@@ -17,27 +17,48 @@ done
 [[ -n $program && -n $key && -n $message_file ]] || usage
 
 refusals=${FLEET_ALERT_REFUSALS:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/fleet-alert/refusals.log}
-not_posted() {
-  local count='' note
+# record_refusal REASON: count REASON in the refusal log, and set refusal_note to what the count is.
+record_refusal() {
+  local count=''
   if mkdir -p "$(dirname "$refusals")" 2> /dev/null &&
     printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$program" "$key" "$*" >> "$refusals" 2> /dev/null; then
     count=$(wc -l < "$refusals" 2> /dev/null | tr -d ' ')
   fi
   if [[ -n $count ]]; then
-    note="refusal $count on this machine, counted in $refusals"
+    refusal_note="refusal $count on this machine, counted in $refusals"
   else
-    note="the refusal log $refusals could not be written"
+    refusal_note="the refusal log $refusals could not be written"
   fi
-  printf 'fleet-alert: NOT POSTED: %s (%s)\n' "$*" "$note" >&2
+}
+not_posted() {
+  record_refusal "$*"
+  printf 'fleet-alert: NOT POSTED: %s (%s)\n' "$*" "$refusal_note" >&2
   exit 1
 }
 
-DEFAULT_TOPIC=projects/theorem-agent-infra/topics/alerts-to-slack
-DEFAULT_PUBLISHER=dev-box@theorem-agent-infra.iam.gserviceaccount.com
-topic=${FLEET_ALERT_TOPIC-$DEFAULT_TOPIC}
-publisher=${FLEET_ALERT_PUBLISHER-$DEFAULT_PUBLISHER}
+# The alert sink's route is a set of work values: FLEET_ALERT_TOPIC (its topic),
+# FLEET_ALERT_PUBLISHER (the account it lets publish) and FLEET_ALERT_ORIGIN (the origin it files a
+# notice under). Each comes from the caller when set there, even empty, else from the private
+# overlay's env.sh (scripts/overlay-env.sh). Each is required: a route that lacks one is refused,
+# counted in the refusal log with its reason, and said in one line, the overlay's sentence. A notice
+# under an origin of this script's own would reach the sink as another sender's.
+# shellcheck source=scripts/overlay-env.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/overlay-env.sh"
+route_value() {
+  if [[ -n ${!1+set} ]]; then printf '%s' "${!1}"; else dotfiles_overlay_value "$1"; fi
+}
+unrouted=()
+topic=$(route_value FLEET_ALERT_TOPIC) || { topic=''; unrouted+=(FLEET_ALERT_TOPIC); }
+publisher=$(route_value FLEET_ALERT_PUBLISHER) || { publisher=''; unrouted+=(FLEET_ALERT_PUBLISHER); }
+origin=$(route_value FLEET_ALERT_ORIGIN) || { origin=''; unrouted+=(FLEET_ALERT_ORIGIN); }
 mint_seconds=${FLEET_ALERT_MINT_SECONDS:-60}
+if ((${#unrouted[@]})); then
+  record_refusal "no route: neither the caller nor the overlay names ${unrouted[*]}"
+  dotfiles_overlay_missing "fleet-alert: NOT POSTED ($refusal_note). The alert sink's route ($(IFS=,; echo "${unrouted[*]}"))"
+  exit 1
+fi
 [[ -n $topic ]] || not_posted "no route: FLEET_ALERT_TOPIC is set, and empty"
+[[ -n $origin ]] || not_posted "no route: FLEET_ALERT_ORIGIN is set, and empty"
 
 if [[ $message_file == - ]]; then
   message=$(cat) || not_posted "could not read the message on stdin"
@@ -53,9 +74,9 @@ fi
 for tool in gcloud jq timeout; do
   command -v "$tool" > /dev/null 2>&1 || not_posted "no $tool on PATH"
 done
-payload=$(printf '%s' "$message" | jq -cRs --arg program "$program" --arg key "$key" \
+payload=$(printf '%s' "$message" | jq -cRs --arg origin "$origin" --arg program "$program" --arg key "$key" \
   --arg instructions "$instructions" \
-  '{origin: "agent-infra", program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||
+  '{origin: $origin, program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||
   not_posted "jq could not build the notification"
 
 # /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.

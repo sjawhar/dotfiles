@@ -286,7 +286,7 @@ SQL
     fi
     [[ -n "$why" ]] || return 0
     lease_rows=()
-    lease_error="cannot read the SQL session leases of the database $sql_dsn names: $why. An omp on SQL storage started without its session id on its command line is seen by its lease alone, so a session that no process shows live here is not called dead. On the host: systemctl --user status cloud-sql-proxy-agents-postgres.service"
+    lease_error="cannot read the SQL session leases of the database $sql_dsn names: $why. An omp on SQL storage started without its session id on its command line is seen by its lease alone, so a session that no process shows live here is not called dead. On the host: systemctl --user status on the session database's proxy unit, the one OMP_SESSION_SQL_PROXY_UNIT names"
     return 1
 }
 session_omp() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The /mnt/nvme/<user>/tmp root of devbox/session-scratch-reap (dispatch://INFRA-675).
+"""The /mnt/nvme/<user>/tmp root of devbox/session-scratch-reap.
 
 That root holds the working directories agents make by hand: 1,095 GB in 13,657 entries on
 2026-10-31, owned by nothing. The rule the SRE decided is an `OWNER` file at the top of an
@@ -188,7 +188,7 @@ class TmpRootTest(unittest.TestCase):
         self.assertIn("1 with a live owner", self.summary(out))
 
     def test_the_read_carries_the_users_broker_credential(self):
-        """dispatch://INFRA-7414: the reaper read GET /v1/sessions itself, with no credential. Through
+        """The reaper read GET /v1/sessions itself once, with no credential. Through
         the user's Envoy CLI the read carries the credential `dispatch envoy-credential` mints for it,
         and still decides who is live."""
         live = self.entry("live-lane", owner=LIVE)

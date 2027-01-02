@@ -4,7 +4,21 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
 
 DOTFILES_DIR="${DOTFILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+export DOTFILES_DIR
 DEVBOX_DIR="${DOTFILES_DIR}/devbox"
+# shellcheck source=scripts/overlay-env.sh
+. "${DOTFILES_DIR}/scripts/overlay-env.sh"
+
+# Run the overlay's installers/$1, which is the work's ($2 says what it sets up). Without it, say
+# so and go on: each one only adds the work's identity setup to a box that runs without it.
+overlay_installer() {
+    local installer
+    if installer="$(dotfiles_overlay_file "installers/$1")"; then
+        bash "$installer"
+    else
+        dotfiles_overlay_missing "devbox: skipped installers/$1, $2. It"
+    fi
+}
 
 bash "${DOTFILES_DIR}/installers/forward.sh" serve
 
@@ -12,15 +26,15 @@ bash "${DOTFILES_DIR}/installers/omp-embed.sh"
 
 bash "${DOTFILES_DIR}/installers/agent-secrets.sh"
 
-bash "${DOTFILES_DIR}/installers/agent-secrets-signin.sh"
+overlay_installer agent-secrets-signin.sh "the secrets broker's device sign-in client"
 
 bash "${DOTFILES_DIR}/installers/gcloud-sdk.sh"
 
-bash "${DOTFILES_DIR}/installers/gcloud-box.sh"
+overlay_installer gcloud-box.sh "the gcloud configuration box for the account the metadata server serves"
 
 bash "${DOTFILES_DIR}/installers/gcloud-metadata.sh"
 
-bash "${DOTFILES_DIR}/installers/gcloud-boxid.sh"
+overlay_installer gcloud-boxid.sh "the box identity's own gcloud config and kubeconfig"
 
 bash "${DOTFILES_DIR}/installers/agent-identity.sh"
 

@@ -195,7 +195,7 @@ All of one run's news is one message of at most 600 characters:
 - and last, always, `Full report: <path>`.
 
 A run that only clears posts nothing: fleet-alert cannot reply in the thread of the alert it
-clears, and a clear posted alone in #fleet-alerts reads as a new alert there. Its
+clears, and a clear posted alone in the fleet alert channel reads as a new alert there. Its
 `-clear.txt` report below keeps it.
 
 The report, `reports/<UTC YYYYmmddTHHMMSSZ>-open.txt` or `-clear.txt` beside the state file
@@ -226,17 +226,17 @@ days is said once.
 
 ## Where notices go
 
-Slack's #fleet-alerts, through `scripts/fleet-alert` beside the script, as program
-`unit-health-watch`: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack,
-and no alert route names a fan's role. `superfans/alert-areas.yaml` in theorem-labs/agent-infra
-gives the program its fan. The alert sink posts `agent-infra alert from unit-health-watch: <the
-message>`, one line per key and UTC day. A run's message has the key
+The fleet alert channel, through `scripts/fleet-alert` beside the script, as program
+`unit-health-watch`. Who reads a notice there is the alert sink's routing, not this file's. The
+alert sink posts `<origin> alert
+from unit-health-watch: <the message>`, one line per key and UTC day. A run's message has the key
 `unit-health-watch/<short host>/<UTC run stamp>`, so every message the watch decides to send is
 posted: it says each fact once by itself. A gone session's has
 `unit-health-watch/<short host>/session-gone/<id>`.
 
-The route is fleet-alert's own default, so a machine needs nothing installed for it;
-`FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the service's environment override it.
+The route is fleet-alert's: `FLEET_ALERT_TOPIC`, `FLEET_ALERT_PUBLISHER` and `FLEET_ALERT_ORIGIN`
+from the private overlay's env.sh, which the service's environment overrides. Without a topic and
+a publisher, fleet-alert posts nothing and says where the route comes from.
 fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`. One post has up to 120 s.
 
 **Every notice of a run is delivered by 150 s after the run starts**, 30 s inside the unit's 180 s
@@ -245,7 +245,7 @@ same notices again and could be killed the same way. The run's message goes firs
 written right after it. The gone sessions follow, each in what is left of the 150 s, and each is
 written to the state file the moment it is posted, so a later kill does not post it again. A post
 gets at most what is left, and is not started with less than 10 s left: the log says `COULD NOT
-POST to #fleet-alerts: not tried, <n> s are left of the run's 150 s for its notices, under the 10 s
+POST to the fleet alert channel: not tried, <n> s are left of the run's 150 s for its notices, under the 10 s
 it needs, so the next pass says it: <message>`.
 
 A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
@@ -253,27 +253,27 @@ run's message is kept in the state file with its key (`pending_alerts`), since i
 recorded, and the next pass tries it before its own message, oldest first, inside its own 150 s.
 A run that only clears has no message, so nothing waits for it.
 
-The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
-NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
+The log says what came of each notice that was tried: `told the fleet alert channel: <message>`, or `COULD
+NOT POST to the fleet alert channel: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
 counts the refusal in its own log. A run's message that was tried and not posted (a failed `gcloud`
 or Pub/Sub call) stays in `pending_alerts` under its own key with a count of failed tries, and is
 tried again on up to three more passes, as one not tried is; a pass that has no time to try it
 counts no try. After its fourth failed try it is dropped, and the log says `dropped the run's
 message <key> after 4 failed tries: <message>`. A post that is taken removes it. A retry under the
 same key is normally not posted twice: the alert sink claims each post as
-`agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
-(agent-infra's `envoy-cluster/alertsink.go`, `programPost` and `own`). It can post twice when a try
+`<origin>/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done. It can
+post twice when a try
 fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day, or when
 the sink could not save a claim as done or lost Slack's answer. A gone session's
 notice is not counted as said, so the next pass tells it again.
 
 There is no other route. `BOX_HEALTH_OWNER` is no longer read by this watch: a session it named got
 every notice over Envoy, whose send could not be bounded by the run's 150 s, and a box notice goes
-to no Envoy role and no session (dispatch://INFRA-7300's R2). A drop-in that still sets it changes
+to no Envoy role and no session. A drop-in that still sets it changes
 nothing, and the watch makes no Envoy request at all.
 
 Until this change the notices went to the Envoy role of the retired box-health lead, which no
-session held, and then to that lead's own session, which had ended (dispatch://INFRA-2397).
+session held, and then to that lead's own session, which had ended.
 
 ## What it will not catch
 
@@ -324,11 +324,10 @@ session, and the message says which it was.
 Each newly gone id is **one notice naming its id, title, its own role and the `lead=` its entry
 names, its last transcript write and its `owner_note`** — the promise about to be inherited by
 nobody, which gets whatever room is left of the 600 characters, with the entry file named for the
-rest and for the resume command. It is posted in #fleet-alerts like every notice here, under its
+rest and for the resume command. It is posted in the fleet alert channel like every notice here, under its
 own key. The role and the `lead=` are named so that whoever reads it can hand it on, and neither
 is where it goes: `role` is the dead session's *own* role, so sending there reaches the session
-that just died, and a `lead=` names a standing lead's role, and those leads are retired
-(dispatch://INFRA-2397). A notice that could not be posted is not counted as said, so the next pass
+that just died, and a `lead=` names a standing lead's role, and those leads are retired. A notice that could not be posted is not counted as said, so the next pass
 tells it again. The sink posts one line per key and UTC day, so a session that dies twice in one
 day is posted once.
 

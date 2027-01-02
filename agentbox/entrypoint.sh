@@ -151,7 +151,7 @@ fi
 ssh_shared=0
 mountpoint -q "$HOME/.ssh" && ssh_shared=1
 AGENTBOX_SSH_SHARED="$ssh_shared" /usr/local/bin/box-ssh-config "$HOME" "$AGENTBOX_USER" || \
-    echo "agentbox: no ssh config written; \`ssh sami-rocqperf\` from this box may be refused" >&2
+    echo "agentbox: no ssh config written; \`ssh <host>\` from this box to another machine may be refused" >&2
 
 # mise trusts this box's own directory (AGENTBOX_WORKSPACE), which holds the clones `agentbox new
 if [[ -z "${AGENTBOX_WORKSPACE:-}" ]]; then

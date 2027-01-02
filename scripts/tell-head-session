@@ -6,11 +6,10 @@ is the only address that is both in the commit and a thing Envoy can reach: a Gi
 an account, not a session.
 
 Why this exists. A verdict that reaches a peer in conversation and not the author is a verdict
-that was not delivered: agent infra's 2026-10-31 drop sweep put 233.3 of 240.0 delayed hours on
+that was not delivered: a 2026-10-31 sweep of dropped work put 233.3 of 240.0 delayed hours on
 owed gate verdicts. This closes the silence while a gate runs, which is minutes to an hour, so
 the author knows a verdict is coming and holds the head still rather than pushing under it.
-The measured form is
-FRAC's (tick 46-47, dispatch://BET-59/artifact/speed-log-md): 33 of 36 verdicts reached their
+The measured form is one lane's (its ticks 46-47): 33 of 36 verdicts reached their
 owner in 1-20 s.
 
 It never fails loudly: a commit with no trailer, an unreachable Envoy or a bad SHA prints one

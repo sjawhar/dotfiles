@@ -2,10 +2,10 @@
 """Compare, in both directions, what omp lists for one provider with what the model
 gateway serves this machine's key.
 
-R2 of dispatch://INFRA-5923 says `omp models <provider>` lists each model the gateway
-lets this box call AND lists no other chat row. The check that served R2 before took its
+The requirement this serves says `omp models <provider>` lists each model the gateway
+lets this box call AND lists no other chat row. The check that served it before took its
 models from the gateway, so it could never fail on a row omp lists and the gateway
-refuses: 61 such rows under `openai` on 2026-12-01 (dispatch://INFRA-5923/comment/7a6556f0).
+refuses: 61 such rows under `openai` on 2026-12-01.
 
 Both directions, each with a control that makes it fail:
   --plant-served <id>  puts <id> in the served set: `served but not listed` must name it.

@@ -1,7 +1,7 @@
 ---
 name: gpt-api
 description: |
-  Retired to Sol on 2026-11-03 (GPT-6.2 Sol since 2026-12-21; dispatch://INFRA-165: per-token OpenAI spend);
+  Retired to Sol on 2026-11-03 (GPT-6.2 Sol since 2026-12-21; the reason: per-token OpenAI spend);
   use `sol` instead. This name stays so old briefs still resolve. Full tool access; finishes
   the task it is handed and reports with evidence.
 model:

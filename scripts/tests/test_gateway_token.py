@@ -8,7 +8,8 @@ stdin) as one JSON line, and answers by URL: this instance's id (`scripts/on-goo
 refused when STUB_OFF_GOOGLE is set), the GCE metadata server's email, token and identity paths
 (the VM's account is STUB_GCE_EMAIL), an Azure-style token endpoint, Google STS, and IAM
 Credentials' generateIdToken. HOME, XDG_RUNTIME_DIR and the credential file are scratch paths, so
-the test never reads the box's own login.
+the test never reads the box's own login. The token audience comes from an overlay env.sh under a
+scratch DOTFILES_DIR.
 
 What it pins, beyond the mint itself: that a refresher's two leftovers are gone. The script writes
 no file anywhere (test_nothing_is_written), and every run asks the metadata server again rather
@@ -26,15 +27,16 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 SCRIPT = SCRIPTS / "gateway-token"
-DEV_BOX = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
-VM_ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+DEV_BOX = "dev-box@example-project.iam.gserviceaccount.com"
+VM_ACCOUNT = "devbox-vm@example-project.iam.gserviceaccount.com"
+AUDIENCE = "example-gateway"
 POOL_ACCOUNT = "dev-x@p.iam.gserviceaccount.com"
 GENERATE = f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{DEV_BOX}:generateIdToken"
 BASE = "http://metadata.test/computeMetadata/v1/instance"
 PROBE = f"{BASE}/id"
 EMAIL = f"{BASE}/service-accounts/default/email"
 GCE_TOKEN = f"{BASE}/service-accounts/default/token"
-IDENTITY = f"{BASE}/service-accounts/default/identity?audience=model-gateway-gce&format=full"
+IDENTITY = f"{BASE}/service-accounts/default/identity?audience={AUDIENCE}&format=full"
 JWT = "header.payload.signature"
 
 CURL_STUB = r'''#!/usr/bin/env python3
@@ -94,7 +96,7 @@ elif "/service-accounts/default/identity" in url:
         sys.exit(22)
     emit(os.environ.get("STUB_ID_TOKEN", "header.payload.signature"))
 elif url.endswith("/service-accounts/default/email"):
-    emit(os.environ.get("STUB_GCE_EMAIL", "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"), end="")
+    emit(os.environ.get("STUB_GCE_EMAIL", "devbox-vm@example-project.iam.gserviceaccount.com"), end="")
 elif url.endswith("/service-accounts/default/token"):
     emit(json.dumps({ACCESS: "gce-token"}))
 elif url.endswith(":generateIdToken"):
@@ -128,7 +130,11 @@ class GatewayToken(unittest.TestCase):
             "GOOGLE_APPLICATION_CREDENTIALS": str(self.cred),
             "GCE_METADATA_HOST": "metadata.test",
             "STUB_LOG": str(self.log),
+            "DOTFILES_DIR": str(root / "dotfiles"),
         }
+        self.overlay_env = root / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True)
+        self.overlay_env.write_text(f"GATEWAY_TOKEN_AUDIENCE={AUDIENCE}\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -155,9 +161,8 @@ class GatewayToken(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def test_a_google_vm_prints_its_own_identity_and_impersonates_nobody(self) -> None:
-        """sami-devbox: the account its metadata server serves is a gateway account of its own (agent-infra
-        model-gateway/vm/ossv_box_accounts.py, team `box`), so the box needs no impersonation and IAM Credentials is
-        never asked."""
+        """A dev box on Google: the account its metadata server serves is a gateway account of its own, so the box
+        needs no impersonation and IAM Credentials is never asked."""
         result = self.run_token()
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -192,10 +197,10 @@ class GatewayToken(unittest.TestCase):
         self.assertEqual([r["url"] for r in self.requests()], [PROBE, EMAIL, GCE_TOKEN, GENERATE])
         generate = self.requests()[3]
         self.assertIn("Authorization: Bearer gce-token", generate["headers"])
-        self.assertEqual(json.loads(generate["data"]), {"audience": "model-gateway-gce", "includeEmail": True})
+        self.assertEqual(json.loads(generate["data"]), {"audience": AUDIENCE, "includeEmail": True})
 
     def test_a_box_off_google_acts_as_the_named_account_through_the_pool(self) -> None:
-        """sami-rocqperf: an external_account credential, the federated access token, then
+        """A box off Google: an external_account credential, the federated access token, then
         dev-box's ID token. The credential's own dev-<name> impersonation URL is not used."""
         self.azure_credential()
         result = self.run_token(DEV_BOX, STUB_OFF_GOOGLE="1")
@@ -252,9 +257,8 @@ class GatewayToken(unittest.TestCase):
         self.assertIn("not a token", result.stderr)
 
     def test_nothing_is_written(self) -> None:
-        """The whole point of the change: no file to keep fresh, so no timer (dispatch://INFRA-993,
-        Sami 2026-11-04: "The idea that we have a mono gateway credential refresher is just
-        nonsense")."""
+        """The whole point of the change: no file to keep fresh, so no timer (Sami 2026-11-04: "The
+        idea that we have a mono gateway credential refresher is just nonsense")."""
         self.azure_credential()
         self.run_token()
         self.run_token(DEV_BOX, STUB_OFF_GOOGLE="1")
@@ -273,6 +277,25 @@ class GatewayToken(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual([r["url"] for r in self.requests()], urls)
+
+    def test_without_the_overlay_nothing_is_asked_for_and_the_audience_is_named(self) -> None:
+        """The audience is a work value: with no overlay env.sh the script asks no server for a
+        token, prints nothing, and says GATEWAY_TOKEN_AUDIENCE comes from the overlay."""
+        self.overlay_env.unlink()
+        for args in ((), (DEV_BOX,)):
+            with self.subTest(args=args):
+                result = self.run_token(*args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("GATEWAY_TOKEN_AUDIENCE", result.stderr)
+                self.assertIn(f"comes from the private overlay at {self.overlay_env.parent}", result.stderr)
+                self.assertEqual(self.requests(), [])
+
+    def test_an_audience_the_caller_exports_wins_over_the_overlay(self) -> None:
+        result = self.run_token(GATEWAY_TOKEN_AUDIENCE="caller-audience")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.requests()[-1]["url"],
+                         f"{BASE}/service-accounts/default/identity?audience=caller-audience&format=full")
 
 
 if __name__ == "__main__":

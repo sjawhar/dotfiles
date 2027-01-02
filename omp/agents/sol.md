@@ -2,7 +2,7 @@
 name: sol
 description: |
   The default cross-family subagent: Sami's preference of 2026-11-02
-  (dispatch://BET-545) is Sol over Astra unless Astra is asked for. Use it when a task benefits from a non-Anthropic model: independent verification, cross-model
+  is Sol over Astra unless Astra is asked for. Use it when a task benefits from a non-Anthropic model: independent verification, cross-model
   second opinions, adversarial review of Claude-authored work, or bounded implementation and
   debugging. Full tool access; finishes the task it is handed and reports with evidence.
 model:

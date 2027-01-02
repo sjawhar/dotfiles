@@ -181,6 +181,9 @@ class GhPublicRead(BoundedTestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "AGENT_SECRETS_KEY_DIR": str(self.root / "agent-secrets"),
+            # The broker address comes from the private overlay, which a runner has not got: the
+            # caller's value wins, and the stand-in client never dials it.
+            "AGENT_SECRETS_URL": "https://broker.example.test",
             "SECRETS_STUB_LOG": str(self.secrets_log),
             "SECRETSD_CONFIG": str(secretsd_config),
             "CLIENT_STUB_LOG": str(self.client_log),

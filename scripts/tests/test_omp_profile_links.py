@@ -56,18 +56,34 @@ class Scratch:
 
 def dotfiles_tree(root: Path) -> Path:
     """ROOT/dotfiles links to the repository except for the MCP configs the tests edit.
-    No machine's local overlay is carried over."""
+    No machine's local overlay or private overlay (.secrets) is carried over."""
     dotfiles = root / "dotfiles"
     (dotfiles / "omp").mkdir(parents=True)
     for entry in DOTFILES.iterdir():
-        if entry.name != "omp":
+        if entry.name not in ("omp", ".secrets"):
             (dotfiles / entry.name).symlink_to(entry)
     for entry in (DOTFILES / "omp").iterdir():
-        if entry.name in ("mcp.personal.json", "mcp.theorem.json"):
+        if entry.name.startswith("mcp.") and entry.name.endswith(".json"):
             _ = (dotfiles / "omp" / entry.name).write_bytes(entry.read_bytes())
         elif not entry.name.endswith("local.yml"):
             (dotfiles / "omp" / entry.name).symlink_to(entry)
     return dotfiles
+
+
+def write_overlay(dotfiles: Path, values: dict[str, str] | None = None, contexts: tuple[str, ...] = ()) -> Path:
+    """DOTFILES/.secrets/dotfiles, the private overlay (scripts/overlay-env.sh): an env.sh holding VALUES
+    (no env.sh when None) and, for each of CONTEXTS, an omp/config.<context>.yml and omp/mcp.<context>.json
+    of its own. The overlay's omp/."""
+    omp = dotfiles / ".secrets" / "dotfiles" / "omp"
+    omp.mkdir(parents=True, exist_ok=True)
+    if values is not None:
+        _ = (omp.parent / "env.sh").write_text("".join(f"{name}={value}\n" for name, value in values.items()),
+                                               encoding="utf-8")
+    for context in contexts:
+        _ = (omp / f"config.{context}.yml").write_text(f"skills:\n  ignoredSkills: [{context}-only]\n", encoding="utf-8")
+        _ = (omp / f"mcp.{context}.json").write_text(json.dumps({"mcpServers": {f"{context}-server": {}}}) + "\n",
+                                                     encoding="utf-8")
+    return omp
 
 
 def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
@@ -143,7 +159,7 @@ def mark(scratch: Scratch, overlay: bool) -> Path:
     if overlay:
         (agent / "models.overlay.yml").write_text("providers: {}\n", encoding="utf-8")
         (agent / "models.yml").write_text("old: models\n", encoding="utf-8")
-    _ = (scratch.dotfiles / "omp" / "mcp.theorem.json").write_text('{"mcpServers": {"new": {}}}\n', encoding="utf-8")
+    _ = (scratch.dotfiles / "omp" / "mcp.personal.json").write_text('{"mcpServers": {"new": {}}}\n', encoding="utf-8")
     return profile
 
 
@@ -217,7 +233,8 @@ class OmpProfileLinks(unittest.TestCase):
 
     def assert_mirrors_canonical(self, profile: Path, scratch: Scratch | None = None) -> None:
         """PROFILE holds the installer's entries as the mirror leaves them, and a copy of
-        omp/mcp.theorem.json from SCRATCH (the test's own by default)."""
+        omp/mcp.personal.json, the context of a machine with no context named, from SCRATCH (the
+        test's own by default)."""
         scratch = scratch or self.scratch
         targets = scratch.targets
         self.assertEqual(link_target(profile / "plugins"), str(targets / "plugins"))
@@ -227,7 +244,7 @@ class OmpProfileLinks(unittest.TestCase):
         self.assertEqual((profile / "agent" / "lsp.json").read_bytes(), (targets / "lsp.json").read_bytes())
         self.assertFalse(os.path.islink(profile / "agent" / "mcp.json"))
         self.assertEqual(read_json(profile / "agent" / "mcp.json"),
-                         read_json(scratch.dotfiles / "omp" / "mcp.theorem.json"))
+                         read_json(scratch.dotfiles / "omp" / "mcp.personal.json"))
         self.assertEqual(link_target(profile / "agent/extensions/viewport.ts"), str(targets / "viewport.ts"))
 
     def logging_home(self, config_dir: str = ".omp") -> tuple[Scratch, Path]:
@@ -292,23 +309,23 @@ class OmpProfileLinks(unittest.TestCase):
         self.assertEqual(tools(log, seen), OVERLAY_TOOLS, "the overlay setup's tools for o")
 
     def test_named_profile_gets_every_installer_link(self) -> None:
-        for args, extra in ((("--profile", "theorem"), {}), ((), {"OMP_PROFILE": "theorem"})):
+        for args, extra in ((("--profile", "work"), {}), ((), {"OMP_PROFILE": "work"})):
             with self.subTest(args=args, env=extra):
                 self.assert_launched(self.omp_run(*args, **extra))
-                profile = self.omp / "profiles" / "theorem"
+                profile = self.omp / "profiles" / "work"
                 self.assert_mirrors_canonical(profile)
                 for name in ("config.yml", "models.yml", "agent.db"):
                     self.assertFalse(os.path.lexists(profile / "agent" / name), name)
 
     def test_profile_follows_the_installer_and_keeps_its_own_files(self) -> None:
-        agent = self.omp / "profiles" / "theorem" / "agent"
+        agent = self.omp / "profiles" / "work" / "agent"
         (agent / "extensions").mkdir(parents=True)
         (agent / "agents").symlink_to(self.targets / "old-agents")
         (agent / "extensions" / "retired.ts").symlink_to(self.targets / "retired.ts")
         (agent / "models.yml").symlink_to(self.omp / "agent" / "models.yml")
         (agent / "mcp.json").write_text("the profile's own", encoding="utf-8")
         (agent / "agent.db").write_text("state", encoding="utf-8")
-        self.assert_launched(self.omp_run("--profile", "theorem"))
+        self.assert_launched(self.omp_run("--profile", "work"))
         self.assertEqual(os.readlink(agent / "agents"), str(self.targets / "agents"))
         self.assertFalse(os.path.lexists(agent / "extensions" / "retired.ts"))
         self.assertFalse(os.path.lexists(agent / "models.yml"))
@@ -318,7 +335,7 @@ class OmpProfileLinks(unittest.TestCase):
     def test_a_write_to_the_profiles_mcp_json_does_not_reach_the_shared_file(self) -> None:
         """2026-11-01: a probe harness wrote `{ "mcpServers": {} }` to its profile's agent/mcp.json,
         a link to the shared file, and every session on the box started with no MCP servers."""
-        shared = self.scratch.dotfiles / "omp" / "mcp.theorem.json"
+        shared = self.scratch.dotfiles / "omp" / "mcp.personal.json"
         shared.write_text('{"mcpServers": {"slack": {}}}', encoding="utf-8")
         agent = self.omp / "profiles" / "probe" / "agent"
         self.assert_launched(self.omp_run("--profile", "probe"))
@@ -330,30 +347,30 @@ class OmpProfileLinks(unittest.TestCase):
 
     def shared_versions(self, name: str) -> tuple[Path, tuple[str, ...], Callable[[str], object]]:
         """The file a profile's NAME comes from, three versions of it, and how to read the profile's
-        copy for comparing with one: mcp.json comes from omp/mcp.theorem.json, so compare as JSON; a mirrored
-        file such as lsp.json is a byte copy of the default's link."""
+        copy for comparing with one: mcp.json comes from omp/mcp.personal.json, so compare as JSON; a
+        mirrored file such as lsp.json is a byte copy of the default's link."""
         if name == "mcp.json":
             versions = tuple(json.dumps({"mcpServers": {v: {}}}) for v in ("v1", "v2", "v3"))
-            return self.scratch.dotfiles / "omp" / "mcp.theorem.json", versions, lambda text: json.loads(text)
+            return self.scratch.dotfiles / "omp" / "mcp.personal.json", versions, lambda text: json.loads(text)
         return self.targets / name, ("v1", "v2", "v3"), lambda text: text
 
     def test_the_copy_follows_the_shared_file_until_the_profile_changes_it(self) -> None:
-        agent = self.omp / "profiles" / "theorem" / "agent"
+        agent = self.omp / "profiles" / "work" / "agent"
         for name in ("mcp.json", "lsp.json"):
             with self.subTest(name=name):
                 shared, (v1, v2, v3), parse = self.shared_versions(name)
                 shared.write_text(v1, encoding="utf-8")
-                self.assert_launched(self.omp_run("--profile", "theorem"))
+                self.assert_launched(self.omp_run("--profile", "work"))
                 shared.write_text(v2, encoding="utf-8")
-                self.assert_launched(self.omp_run("--profile", "theorem"))
+                self.assert_launched(self.omp_run("--profile", "work"))
                 self.assertEqual(parse((agent / name).read_text(encoding="utf-8")), parse(v2))
                 (agent / name).write_text("the profile's own", encoding="utf-8")
                 shared.write_text(v3, encoding="utf-8")
-                self.assert_launched(self.omp_run("--profile", "theorem"))
+                self.assert_launched(self.omp_run("--profile", "work"))
                 self.assertEqual((agent / name).read_text(encoding="utf-8"), "the profile's own")
 
     def test_an_old_link_to_the_shared_file_becomes_a_copy(self) -> None:
-        agent = self.omp / "profiles" / "theorem" / "agent"
+        agent = self.omp / "profiles" / "work" / "agent"
         agent.mkdir(parents=True)
         for name in ("mcp.json", "lsp.json"):
             with self.subTest(name=name):
@@ -361,18 +378,18 @@ class OmpProfileLinks(unittest.TestCase):
                 shared.write_text(v1, encoding="utf-8")
                 (agent / name).unlink(missing_ok=True)
                 (agent / name).symlink_to(shared)
-                self.assert_launched(self.omp_run("--profile", "theorem"))
+                self.assert_launched(self.omp_run("--profile", "work"))
                 self.assertFalse(os.path.islink(agent / name))
                 self.assertEqual(parse((agent / name).read_text(encoding="utf-8")), parse(v1))
                 (agent / name).write_text("written", encoding="utf-8")
                 self.assertEqual(shared.read_text(encoding="utf-8"), v1)
 
     def test_a_copy_whose_shared_file_is_gone_is_removed_unless_changed(self) -> None:
-        agent = self.omp / "profiles" / "theorem" / "agent"
-        self.assert_launched(self.omp_run("--profile", "theorem"))
+        agent = self.omp / "profiles" / "work" / "agent"
+        self.assert_launched(self.omp_run("--profile", "work"))
         self.assertTrue((agent / "lsp.json").is_file())
         (self.omp / "agent" / "lsp.json").unlink()
-        self.assert_launched(self.omp_run("--profile", "theorem"))
+        self.assert_launched(self.omp_run("--profile", "work"))
         self.assertFalse(os.path.lexists(agent / "lsp.json"))
 
     def test_a_profiles_envoy_json_is_its_own(self) -> None:
@@ -388,8 +405,8 @@ class OmpProfileLinks(unittest.TestCase):
         self.assert_launched(self.omp_run("--profile", "legion"))
         self.assertEqual(os.readlink(own), str(neutral))
         (self.omp / "agent" / "envoy.json").symlink_to(neutral)
-        self.assert_launched(self.omp_run("--profile", "theorem"))
-        self.assertFalse(os.path.lexists(self.omp / "profiles" / "theorem" / "agent" / "envoy.json"))
+        self.assert_launched(self.omp_run("--profile", "work"))
+        self.assertFalse(os.path.lexists(self.omp / "profiles" / "work" / "agent" / "envoy.json"))
 
     def test_a_shared_profile_starts_again_while_legions_envoy_json_is_missing(self) -> None:
         """The shared setup links agent/envoy.json to $XDG_CONFIG_HOME/legion/envoy.json, which a
@@ -423,7 +440,7 @@ class OmpProfileLinks(unittest.TestCase):
 
     def test_a_marked_profile_gets_no_shared_setup(self) -> None:
         """The shim's mirror linked the default's agents into the legion profile, and on 2026-11-09
-        the Legion daemon's boot check refused on the dotfiles `oracle` agent (dispatch://HOME-163).
+        the Legion daemon's boot check refused on the dotfiles `oracle` agent.
         A profile that holds .no-shared-setup is its owner's: however a launch names it, with a
         models overlay or without, the shim writes nothing in it and runs none of the overlay's tools.
         The controls are the unmarked profiles beside it, launched the same way in the same tree after
@@ -493,9 +510,9 @@ class OmpProfileLinks(unittest.TestCase):
     def test_a_machine_file_names_the_profile_of_a_bare_launch(self) -> None:
         """A machine's $XDG_CONFIG_HOME/omp/profile names the profile of a bare launch."""
         (self.home / ".config" / "omp").mkdir()
-        (self.home / ".config" / "omp" / "profile").write_text("theorem\n", encoding="utf-8")
-        self.assertEqual(self.launched_env(), ("theorem", "unset"))
-        self.assert_mirrors_canonical(self.omp / "profiles" / "theorem")
+        (self.home / ".config" / "omp" / "profile").write_text("work\n", encoding="utf-8")
+        self.assertEqual(self.launched_env(), ("work", "unset"))
+        self.assert_mirrors_canonical(self.omp / "profiles" / "work")
         self.assertEqual(self.launched_env("--profile", "other"), ("unset", "unset"))
         self.assertEqual(self.launched_env(OMP_PROFILE="other"), ("other", "unset"))
         self.assertEqual(self.launched_env(PI_PROFILE="other"), ("unset", "unset"))
@@ -503,15 +520,15 @@ class OmpProfileLinks(unittest.TestCase):
 
     def test_the_default_profile_stays_reachable_beside_a_machine_file(self) -> None:
         (self.home / ".config" / "omp").mkdir()
-        (self.home / ".config" / "omp" / "profile").write_text("theorem\n", encoding="utf-8")
+        (self.home / ".config" / "omp" / "profile").write_text("work\n", encoding="utf-8")
         for args, extra in ((("--profile", "default"), {}), (("--profile=default",), {}), ((), {"OMP_PROFILE": ""}),
                             ((), {"OMP_PROFILE": "default"}), ((), {"OMP_IN_DEFAULT_PROFILE": "1"})):
             with self.subTest(args=args, env=extra):
                 omp_profile, in_default = self.launched_env(*args, **extra)
                 self.assertEqual(in_default, "1")
-                self.assertNotEqual(omp_profile, "theorem")
+                self.assertNotEqual(omp_profile, "work")
         self.assertFalse((self.omp / "profiles").exists())
-        self.assertEqual(self.launched_env("--profile", "theorem", OMP_IN_DEFAULT_PROFILE="1"), ("unset", "unset"))
+        self.assertEqual(self.launched_env("--profile", "work", OMP_IN_DEFAULT_PROFILE="1"), ("unset", "unset"))
 
     def test_a_machine_without_the_file_exports_nothing_new(self) -> None:
         for args in ((), ("--profile", "default")):

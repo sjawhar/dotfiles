@@ -11,7 +11,7 @@ with `GIT_OPTIONAL_LOCKS=0`; everything else is reading directories and pack ind
 
 ## The case it was written for
 
-On **2026-10-30 at 15:38Z the root filesystem of sami-rocqperf reached 0 GiB free.** At 15:58:33Z
+On **2026-10-30 at 15:38Z the root filesystem of a dev box reached 0 GiB free.** At 15:58:33Z
 `/home/sami/.worktrees` was the largest thing on root at 30,880 MB, and effectively all of it was
 one project's children.
 
@@ -123,7 +123,7 @@ clone  <task repo>/lanes-main
        size    total 0.58 GB, .git 0.23 GB
        head    branch main @ ee13045fa6
        session Omp-Session: 01a16a9e-a9b0-761c-97bf-28d7cf2eaac2
-       reflog  2026-10-24T05:22:55Z  clone: from https://github.com/theorem-labs/<task repo>.git
+       reflog  2026-10-24T05:22:55Z  clone: from https://github.com/<owner>/<task repo>.git
        packs   35, 0.19 GB; 0.19 GB of them objects an earlier store already holds
        holds   5 worktree(s) point INTO this store
 …

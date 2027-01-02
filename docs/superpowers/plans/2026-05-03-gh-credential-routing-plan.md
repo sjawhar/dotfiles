@@ -163,7 +163,7 @@ assert_helper() {
 echo "== gh credential routing assertions =="
 assert_helper "https://github.com/sjawhar/dotfiles.git"          "!gh-app-token legion-personal"
 assert_helper "https://github.com/trajectory-labs-pbc/agent-c.git" "!gh-app-token legion-work"
-assert_helper "https://github.com/theorem-labs/whatever.git"     "!gh auth git-credential"
+assert_helper "https://github.com/example-org/whatever.git"      "!gh auth git-credential"
 
 echo
 echo "summary: $pass passed, $fail failed"
@@ -183,11 +183,11 @@ Notes on the design:
 ~/.dotfiles/scripts/test-gh-routing || true
 ```
 
-Expected: all three URLs report FAIL because `gh-app-routes.gitconfig` doesn't exist yet — the include silently no-ops, so `git config --get-urlmatch` returns just the default `!gh auth git-credential` for the github.com host. The first two assertions expected `!gh-app-token ...`; they fail. The third (theorem-labs) expects `!gh auth git-credential` but ALSO sees only that, so it should PASS — actually it passes here. Let me restate:
+Expected: all three URLs report FAIL because `gh-app-routes.gitconfig` doesn't exist yet — the include silently no-ops, so `git config --get-urlmatch` returns just the default `!gh auth git-credential` for the github.com host. The first two assertions expected `!gh-app-token ...`; they fail. The third (example-org) expects `!gh auth git-credential` but ALSO sees only that, so it should PASS — actually it passes here. Let me restate:
 
 - `sjawhar` URL: expected `!gh-app-token legion-personal`, got `!gh auth git-credential` → FAIL
 - `trajectory-labs-pbc` URL: expected `!gh-app-token legion-work`, got `!gh auth git-credential` → FAIL
-- `theorem-labs` URL: expected `!gh auth git-credential`, got `!gh auth git-credential` → PASS
+- `example-org` URL: expected `!gh auth git-credential`, got `!gh auth git-credential` → PASS
 
 Summary: `1 passed, 2 failed`. The script exits non-zero. This is the expected pre-Task-3 state.
 
@@ -626,14 +626,14 @@ Expected: a list of `trajectory-labs-pbc/...` repos (proves `GH_TOKEN` was set t
 - [ ] **Step 5: Verify SSH-remote repo still routes for gh CLI**
 
 ```bash
-cd ~/Code/personal/theorem/default
+cd ~/Code/personal/example/default
 GIT_CONFIG_COUNT=1 \
 GIT_CONFIG_KEY_0=include.path \
 GIT_CONFIG_VALUE_0="$HOME/.dotfiles/gh-app-routes.gitconfig" \
     gh api user --jq .login
 ```
 
-Expected: your username (not an app slug). The theorem-labs URL doesn't match any route; falls through to user gh auth — but the SSH-to-HTTPS normalization still ran, which is what we wanted to verify doesn't break.
+Expected: your username (not an app slug). The example-org URL doesn't match any route; falls through to user gh auth — but the SSH-to-HTTPS normalization still ran, which is what we wanted to verify doesn't break.
 
 - [ ] **Step 6: Confirm interactive shell behavior unchanged**
 
@@ -808,7 +808,7 @@ In your normal terminal (no `cc`/`oc`):
 ```bash
 cd ~/.dotfiles                      && gh api user --jq .login
 cd ~/Code/agent-c                   && gh api user --jq .login
-cd ~/Code/personal/theorem/default  && gh api user --jq .login
+cd ~/Code/personal/example/default  && gh api user --jq .login
 ```
 
 Expected: all three return your GitHub username.
@@ -826,12 +826,12 @@ Launch a real agent session via `cc` or `oc`, and inside it run:
 ```bash
 cd ~/.dotfiles                      && gh api app --jq .slug
 cd ~/Code/agent-c                   && gh api app --jq .slug
-cd ~/Code/personal/theorem/default  && gh api user --jq .login
+cd ~/Code/personal/example/default  && gh api user --jq .login
 ```
 
 Expected:
 - First two: `legion-implementer` (different installations though — confirm via `gh api /installation/repositories --jq '.repositories[].full_name' | head`).
-- Third (theorem-labs): your username (no route matches).
+- Third (example-org): your username (no route matches).
 
 - [ ] **Step 3: Agent shell, real `git push --dry-run` over HTTPS in each repo**
 
@@ -840,13 +840,13 @@ Inside an agent session (cc/oc):
 ```bash
 cd ~/.dotfiles                      && GIT_TRACE=1 git push --dry-run 2>&1 | grep -E 'credential|gh-app-token'
 cd ~/Code/agent-c                   && GIT_TRACE=1 git push --dry-run 2>&1 | grep -E 'credential|gh-app-token'
-cd ~/Code/personal/theorem/default  && GIT_TRACE=1 git push --dry-run 2>&1 | grep -E 'credential|gh|ssh'
+cd ~/Code/personal/example/default  && GIT_TRACE=1 git push --dry-run 2>&1 | grep -E 'credential|gh|ssh'
 ```
 
 Expected:
 - `~/.dotfiles`: invokes `!gh-app-token legion-personal`.
 - `~/Code/agent-c`: invokes `!gh-app-token legion-work`.
-- `~/Code/personal/theorem/default`: uses SSH (no credential helper output; instead see ssh handshake).
+- `~/Code/personal/example/default`: uses SSH (no credential helper output; instead see ssh handshake).
 
 - [ ] **Step 4: No commit needed (no code changes).** Plan complete.
 

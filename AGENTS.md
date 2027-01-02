@@ -23,6 +23,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 ## Conventions
 
 - Everything committed is portable. No committed file reads, writes or links a path of one machine or one user: use `$HOME`, `$DOTFILES_DIR` or a relative path. A committed symlink has a relative target inside the repository, never in the gitignored `vendor/`. Per-machine links and paths are made by the installers at install time, never committed.
+- This repository is public. The accounts, clusters, hosts, URLs, repositories and rules of Sami's work live in the private overlay at `~/.dotfiles/.secrets/dotfiles` (a clone of a private repository; name it nowhere here), and a program reads them through `scripts/overlay-env.sh`, whose header lists its functions. A value the caller already set wins. Without the overlay, a program that needs the value exits non-zero with `dotfiles_overlay_missing`, and one the value only adds to does its public part and says so in that one line; neither falls back to a committed value. Tests use neutral values (`example.com`, `example-org`, a host called `devbox`).
 - Sami's own software installs from a pinned release (a GitHub tag or SHA, or an exact npm version). A local path or a symlink to a checkout is for a prototype and never lands; the one exception is a `file://` plugin entry for a script in this repository. When a consumer needs something from the source repository (an `omp` manifest, an export, a release asset), change that repository; never commit its build output.
 - `vendor/` holds third-party clones the installers make: never edit them there.
 - Upgrade a pinned tool without asking, also when running sessions must restart for it (bun, node, omp), then say what changed and how to roll it back.
@@ -38,7 +39,6 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 
 - Personal vs. company boundary: company infrastructure repositories must not reference `~/.dotfiles`, and the dotfiles install is not part of company machine provisioning.
 - Envoy tools exist only in Sami's own sessions: do not tell anyone else to use them.
-- On the devbox, `~/.config/legion/envoy.json` holds Sami's personal Dispatch agent token (Dispatch's whoami answers kind `agent`, scope `person`), not the shared agent token, which is being removed (dispatch://INFRA-9191). A session may use it for Dispatch requests. Never print or commit it.
 - systemd user lingering must stay enabled (`loginctl enable-linger <user>`): without it the user's services die with the last login session. Cleanup of "lingering processes" is unrelated; do not disable linger.
 - To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
 - A dev box reaches the laptop's YubiKey through forward's pcsc channel (`forward doctor` shows it). On the laptop, polkit refuses PC/SC to SSH-session processes and permits systemd `--user` ones: test with `systemd-run --user`, never a raw SSH shell.

@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Oh My Pi selects committed per-context settings without writing overrides into its agent dir."""
+"""Oh My Pi selects committed per-context settings without writing overrides into its agent dir.
+
+A context is a word with both its files, config.<word>.yml and mcp.<word>.json, in the checkout's
+omp/ or in the private overlay's (DOTFILES_DIR/.secrets/dotfiles/omp, read through
+scripts/overlay-env.sh), each file read from omp/ first. The profile names the context when it is
+one, else OMP_CONTEXT, else the machine's file, else OMP_DEFAULT_CONTEXT (the caller's, else the
+overlay's), else personal, the one context this checkout carries. A word that lacks a file is passed
+over. Each case builds its own overlay; `work` is a context only the overlay has."""
 
 from __future__ import annotations
 
@@ -15,6 +22,13 @@ from typing import cast
 from scripts.tests import test_omp_profile_links as links
 from shims.tests.bounded_launch import BoundedTestCase
 
+OVERLAY_NOTICE = "comes from the private overlay at"
+
+
+def shim_notices(stderr: str) -> list[str]:
+    """The shim's own overlay lines; agent-session, which the shim execs, says its own."""
+    return [line for line in stderr.splitlines() if line.startswith("omp: ") and OVERLAY_NOTICE in line]
+
 
 def fields_of(stdout: str) -> dict[str, str]:
     return {name: value for name, _, value in (line.partition(" ") for line in stdout.splitlines())}
@@ -28,6 +42,23 @@ class OmpScopes(BoundedTestCase):
     @property
     def dot(self) -> Path:
         return self.scratch.dotfiles / "omp"
+
+    @property
+    def private(self) -> Path:
+        """The overlay's omp/ in the scratch checkout."""
+        return self.scratch.dotfiles / ".secrets" / "dotfiles" / "omp"
+
+    def work_overlay(self, default: str | None = "work", contexts: tuple[str, ...] = ("work",)) -> None:
+        """An overlay with CONTEXTS' files whose env.sh names DEFAULT as OMP_DEFAULT_CONTEXT (no name when None)."""
+        _ = links.write_overlay(self.scratch.dotfiles, {"OMP_DEFAULT_CONTEXT": default} if default else {}, contexts)
+
+    def config_of(self, context: str) -> Path:
+        public = self.dot / f"config.{context}.yml"
+        return public if public.exists() else self.private / f"config.{context}.yml"
+
+    def mcp_of(self, context: str) -> Path:
+        public = self.dot / f"mcp.{context}.json"
+        return public if public.exists() else self.private / f"mcp.{context}.json"
 
     def context_file(self, text: str) -> None:
         path = self.scratch.home / ".config" / "omp" / "context"
@@ -52,20 +83,24 @@ class OmpScopes(BoundedTestCase):
 
     def assert_context(self, fields: dict[str, str], context: str, *later: Path) -> None:
         self.assertEqual(fields["CONFIG"].split(":"), [
-            str(self.dot / "config.yml"), str(self.dot / f"config.{context}.yml"), *map(str, later),
+            str(self.dot / "config.yml"), str(self.config_of(context)), *map(str, later),
         ])
         self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [])
 
-    def test_profile_env_machine_then_theorem(self) -> None:
+    def test_profile_env_machine_then_the_overlays_default(self) -> None:
+        """probe is no context though omp/config.probe.yml exists: a shim that took it would load that
+        file as the context's."""
+        self.work_overlay()
         for profile, variable, machine, context in (
-            (None, "", None, "theorem"),
+            (None, "", None, "work"),
             (None, "", "  personal\n", "personal"),
-            (None, "theorem", "personal\n", "theorem"),
-            ("other", "personal", "theorem\n", "personal"),
-            ("personal", "theorem", "theorem\n", "personal"),
-            ("theorem", "personal", "personal\n", "theorem"),
+            (None, "work", "personal\n", "work"),
+            ("other", "personal", "work\n", "personal"),
+            ("personal", "work", "work\n", "personal"),
+            ("work", "personal", "personal\n", "work"),
             (None, "invalid", "personal\n", "personal"),
-            (None, "invalid", "invalid\n", "theorem"),
+            (None, "invalid", "invalid\n", "work"),
+            (None, "probe", "probe\n", "work"),
         ):
             with self.subTest(profile=profile, variable=variable, machine=machine):
                 if machine is not None:
@@ -74,9 +109,107 @@ class OmpScopes(BoundedTestCase):
                 self.assert_context(self.omp(*args, OMP_CONTEXT=variable), context)
                 mcp = self.agent(profile) / "mcp.json"
                 self.assertFalse(mcp.is_symlink())
-                self.assertEqual(mcp.read_bytes(), (links.DOTFILES / "omp" / f"mcp.{context}.json").read_bytes())
+                self.assertEqual(mcp.read_bytes(), self.mcp_of(context).read_bytes())
+
+    def test_without_the_overlays_default_a_session_starts_personal_and_says_so(self) -> None:
+        """No overlay, or one whose env.sh names no OMP_DEFAULT_CONTEXT: the session starts in personal
+        with personal's files alone, and one line says where the work context comes from. A context
+        asked for that this machine has no files for is passed over, and the line names it."""
+        machine = self.scratch.home / ".config" / "omp" / "context"
+        for overlay, variable, asked in (
+            (False, "", None), (False, "work", None), (False, "", "work\n"), (True, "", None), (True, "work", None),
+        ):
+            with self.subTest(overlay=overlay, variable=variable, machine=asked):
+                machine.unlink(missing_ok=True)
+                if overlay:
+                    self.work_overlay(None, ("other",))
+                if asked is not None:
+                    self.context_file(asked)
+                result = self.run_omp(OMP_CONTEXT=variable)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_context(fields_of(result.stdout), "personal")
+                self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.personal.json").read_bytes())
+                notices = shim_notices(result.stderr)
+                self.assertEqual(len(notices), 1, result.stderr)
+                if variable:
+                    self.assertIn("context work (OMP_CONTEXT)", notices[0])
+                elif asked is not None:
+                    self.assertIn(f"context work ({machine})", notices[0])
+                else:
+                    self.assertIn("OMP_DEFAULT_CONTEXT", notices[0])
+
+    def test_a_session_whose_context_is_named_says_nothing_of_the_overlay(self) -> None:
+        """The control for the line above: a machine that names personal, with no overlay, hears
+        nothing about one."""
+        self.context_file("personal\n")
+        result = self.run_omp()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_context(fields_of(result.stdout), "personal")
+        self.assertEqual(shim_notices(result.stderr), [])
+
+    def test_a_default_the_overlay_has_no_files_for_is_passed_over(self) -> None:
+        """An old copy of the overlay names a work context it holds no files for: the default is passed
+        over like any word asked for, the session starts in personal with personal's mcp.json, and one
+        line names the context it passed over."""
+        _ = links.write_overlay(self.scratch.dotfiles, {"OMP_DEFAULT_CONTEXT": "work"})
+        result = self.run_omp()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_context(fields_of(result.stdout), "personal")
+        self.assertNotIn("missing context configuration", result.stderr)
+        notices = shim_notices(result.stderr)
+        self.assertEqual(len(notices), 1, result.stderr)
+        self.assertIn("context work (the overlay's OMP_DEFAULT_CONTEXT), so this session starts in personal", notices[0])
+        self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.personal.json").read_bytes())
+
+    def test_a_context_without_both_files_is_passed_over_and_the_mcp_copy_follows(self) -> None:
+        """After a work launch, a default that names an unknown context, or one that has its
+        config.<word>.yml and no mcp.<word>.json, is passed over: the session starts in personal, and
+        the work mcp.json the last launch copied becomes personal's. A profile with its config alone is
+        passed over too, and named. A mcp.json someone edited stays."""
+        omp = links.write_overlay(self.scratch.dotfiles, {"OMP_DEFAULT_CONTEXT": "half"}, ("work", "half"))
+        (omp / "mcp.half.json").unlink()
+        mcp = self.agent() / "mcp.json"
+        for variable, default, named in (
+            ("", "", "half (the overlay's OMP_DEFAULT_CONTEXT)"),
+            ("", "nonexistent", "nonexistent (OMP_DEFAULT_CONTEXT)"),
+            ("half", "nonexistent", "half (OMP_CONTEXT), nonexistent (OMP_DEFAULT_CONTEXT)"),
+        ):
+            with self.subTest(OMP_CONTEXT=variable, OMP_DEFAULT_CONTEXT=default):
+                self.assert_context(self.omp(OMP_CONTEXT="work"), "work")
+                self.assertEqual(mcp.read_bytes(), (omp / "mcp.work.json").read_bytes())
+                result = self.run_omp(OMP_CONTEXT=variable, OMP_DEFAULT_CONTEXT=default)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_context(fields_of(result.stdout), "personal")
+                self.assertEqual(mcp.read_bytes(), (self.dot / "mcp.personal.json").read_bytes())
+                self.assertNotIn("missing context configuration", result.stderr)
+                notices = shim_notices(result.stderr)
+                self.assertEqual(len(notices), 1, result.stderr)
+                self.assertIn(f"context {named}, so this session starts in personal", notices[0])
+        result = self.run_omp("--profile", "half", OMP_DEFAULT_CONTEXT="work")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_context(fields_of(result.stdout), "work")
+        self.assertEqual((self.agent("half") / "mcp.json").read_bytes(), (omp / "mcp.work.json").read_bytes())
+        notices = shim_notices(result.stderr)
+        self.assertEqual(len(notices), 1, result.stderr)
+        self.assertIn("context half (profile), so this session starts in work", notices[0])
+        self.assert_context(self.omp(OMP_CONTEXT="work"), "work")
+        edited = b'{"mcpServers": {"mine": {}}}\n'
+        _ = mcp.write_bytes(edited)
+        self.assert_context(self.omp(OMP_DEFAULT_CONTEXT="nonexistent"), "personal")
+        self.assertEqual(mcp.read_bytes(), edited)
+
+    def test_the_checkouts_file_wins_and_so_does_the_callers_default(self) -> None:
+        """A context file in both places is read from the checkout; a caller's OMP_DEFAULT_CONTEXT is
+        used and the overlay's is not."""
+        self.work_overlay("work", ("work", "other", "personal"))
+        self.assert_context(self.omp(OMP_CONTEXT="personal"), "personal")
+        self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.personal.json").read_bytes())
+        self.assert_context(self.omp(), "work")
+        self.assert_context(self.omp(OMP_DEFAULT_CONTEXT="other"), "other")
+        self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.private / "mcp.other.json").read_bytes())
 
     def test_nested_launch_replaces_context_before_local_and_caller_overlays(self) -> None:
+        self.work_overlay(None)
         self.context_file("personal\n")
         caller = self.root / "caller.yml"
         parent_local = self.dot / "config.local.yml"
@@ -85,13 +218,24 @@ class OmpScopes(BoundedTestCase):
             _ = path.write_text("{}\n", encoding="utf-8")
         parent = self.omp(PI_CONFIG_FILES=str(caller))
         self.assert_context(parent, "personal", parent_local, caller)
-        self.assertEqual(parent["CONTEXT"], "theorem")
-        inherited = (f"{parent['CONFIG']}:{self.root}/alternate/omp/config.theorem.yml:"
-                     f"{self.agent()}/config.scopes.theorem.yml:{self.agent()}/config.scopes.yml")
-        child = self.omp("--profile", "other", PI_CONFIG_FILES=inherited, OMP_CONTEXT=parent["CONTEXT"])
-        self.assert_context(child, "theorem", child_local, caller)
+        home = self.scratch.home / ".dotfiles"
+        inherited = (f"{parent['CONFIG']}:{home}/omp/config.work.yml:{self.private}/config.work.yml:"
+                     f"{home}/.secrets/dotfiles/omp/config.other.yml:{self.root}/alternate/omp/config.personal.yml:"
+                     f"{self.agent()}/config.scopes.work.yml:{self.agent()}/config.scopes.yml")
+        child = self.omp("--profile", "other", PI_CONFIG_FILES=inherited, OMP_CONTEXT="work")
+        self.assert_context(child, "work", child_local, caller)
+
+    def test_a_callers_config_file_stays_whatever_its_name(self) -> None:
+        """A nested launch drops only the context files a launch adds, those in the checkout's omp/ or
+        the overlay's under either spelling of the checkout, and any omp/config.personal.yml. A
+        caller's own file elsewhere stays, though its name looks like a context's."""
+        self.work_overlay(None)
+        self.context_file("personal\n")
+        extra = [self.root / "extra" / "omp" / name for name in ("config.custom.yml", "config.work.yml")]
+        self.assert_context(self.omp(PI_CONFIG_FILES=":".join(map(str, extra))), "personal", *extra)
 
     def test_stamped_release_keeps_context_between_base_and_local_overlays(self) -> None:
+        self.work_overlay()
         versions = self.scratch.home / ".mise" / "installs" / "github-sjawhar-oh-my-pi"
         stamped = versions / "18.18.6-sami.20261117-053702"
         _ = (versions / "1.0.0").rename(stamped)
@@ -106,7 +250,7 @@ class OmpScopes(BoundedTestCase):
         probe = str(self.dot / "config.probe.yml")
         self.assertIn(probe, files)
         self.assertEqual([entry for entry in files if entry != probe],
-                         [str(path) for path in (self.dot / "config.yml", self.dot / "config.theorem.yml",
+                         [str(path) for path in (self.dot / "config.yml", self.private / "config.work.yml",
                                                 local, caller)])
         self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [])
 
@@ -147,6 +291,7 @@ class OmpScopes(BoundedTestCase):
                 for name in missing:
                     self.assertIn(str(alternate / "omp" / name), warnings[0])
                 self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [])
+                self.assertEqual(shim_notices(result.stderr), [], "personal was named, so no line of the overlay")
 
     def private_agent(self, stderr: str, profile: str | None) -> Path:
         """The agent dir of the private configuration a launch from a checkout that is not the
@@ -157,22 +302,22 @@ class OmpScopes(BoundedTestCase):
         return root / "agent" if profile is None else root / "profiles" / profile / "agent"
 
     def test_other_checkout_builds_privately_without_writing_machine_state(self) -> None:
-        self.context_file("theorem\n")
-        for args in ((), ("--profile", "theorem")):
+        self.context_file("personal\n")
+        for args in ((), ("--profile", "work")):
             result = self.scratch.run(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
-        for profile in (None, "theorem"):
+        for profile in (None, "work"):
             self.assertTrue((self.agent(profile) / "RULES.md").exists())
         before = links.record(self.scratch.omp)
 
         other = links.dotfiles_tree(self.root / "other")
-        for profile in (None, "theorem"):
+        for profile in (None, "work"):
             args = ("--profile", profile) if profile else ()
             result = self.scratch.run(*args, DOTFILES_DIR=str(other), TMPDIR=str(self.root))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(links.record(self.scratch.omp), before, "machine rules, MCP and mirrors changed")
             self.assertIn("private", result.stderr)
-            self.assertIn(str(other / "omp" / "config.theorem.yml"), fields_of(result.stdout)["CONFIG"].split(":"))
+            self.assertIn(str(other / "omp" / "config.personal.yml"), fields_of(result.stdout)["CONFIG"].split(":"))
             agent = self.private_agent(result.stderr, profile)
             self.assertFalse(agent.is_relative_to(self.scratch.omp))
             self.assertTrue((agent / "mcp.json").is_file())
@@ -188,7 +333,7 @@ class OmpScopes(BoundedTestCase):
         return subprocess.run(command, capture_output=True, text=True, env=env, check=False, timeout=60)
 
     def test_a_box_bound_worktree_cannot_rewrite_shared_state(self) -> None:
-        self.context_file("theorem\n")
+        self.context_file("personal\n")
         result = self.scratch.run()
         self.assertEqual(result.returncode, 0, result.stderr)
         before = links.record(self.scratch.omp)
@@ -206,7 +351,7 @@ class OmpScopes(BoundedTestCase):
             self.assertRegex(result.stderr, r"agentbox-run \S+ agentbox-guard-test: omp ")
 
     def test_non_live_shim_cannot_write_even_with_inherited_live_checkout(self) -> None:
-        self.context_file("theorem\n")
+        self.context_file("personal\n")
         result = self.scratch.run()
         self.assertEqual(result.returncode, 0, result.stderr)
         before = links.record(self.scratch.omp)
@@ -222,22 +367,23 @@ class OmpScopes(BoundedTestCase):
     def test_the_image_checkout_outside_a_box_builds_privately(self) -> None:
         """The image's DOTFILES_DIR selected outside a box is not the installed checkout: its launch
         uses private configuration, names the image's committed files and leaves the machine's alone."""
-        self.context_file("theorem\n")
+        self.context_file("personal\n")
         result = self.scratch.run()
         self.assertEqual(result.returncode, 0, result.stderr)
         before = links.record(self.scratch.omp)
         image = links.dotfiles_tree(self.root / "opt" / "sami")
-        result = self.scratch.run(DOTFILES_DIR=str(image), OMP_CONTEXT="theorem", TMPDIR=str(self.root))
+        result = self.scratch.run(DOTFILES_DIR=str(image), OMP_CONTEXT="personal", TMPDIR=str(self.root))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("private", result.stderr)
         self.assertEqual(links.record(self.scratch.omp), before)
         config = fields_of(result.stdout)["CONFIG"].split(":")
-        self.assertEqual(config[:2], [str(image / "omp" / "config.yml"), str(image / "omp" / "config.theorem.yml")])
+        self.assertEqual(config[:2], [str(image / "omp" / "config.yml"), str(image / "omp" / "config.personal.yml")])
 
     def box_session_env(self) -> dict[str, str]:
         script = shlex.quote(str(links.DOTFILES / "scripts" / "agentbox"))
         env = {
-            **os.environ, **self.scratch.env,
+            **{name: value for name, value in os.environ.items() if name not in ("OMP_CONTEXT", "OMP_DEFAULT_CONTEXT")},
+            **self.scratch.env,
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"), "AGENTBOX_BOX": "",
             "AGENTBOX_HOST": "test-host", "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISKS": str(self.root / "disks"), "AGENTBOX_CACHE_ROOT": str(self.root / "box-cache"),
@@ -250,25 +396,30 @@ class OmpScopes(BoundedTestCase):
         values = [lines[i + 1] for i, line in enumerate(lines[:-1]) if line == "-e"]
         return {name: value for name, sep, value in (entry.partition("=") for entry in values) if sep}
 
-    def test_box_uses_host_checkout_and_theorem_context(self) -> None:
+    def test_box_uses_host_checkout_and_the_overlays_context(self) -> None:
+        """A box session gets the work context from the host checkout's overlay (session_env in
+        scripts/agentbox), and its shim reads that context's files there, not in the image's checkout,
+        which has no overlay."""
         host = self.scratch.dotfiles
         shim = host / "shims" / "omp"
         image = links.dotfiles_tree(self.root / "opt" / "sami")
+        self.work_overlay()
         self.context_file("personal\n")
         box = self.box_session_env()
+        self.assertEqual(box.get("OMP_CONTEXT"), "work")
         fields = self.omp(shim=shim, DOTFILES_DIR=str(image), AGENTBOX_BOX=box["AGENTBOX_BOX"],
                           OMP_CONTEXT=box["OMP_CONTEXT"])
-        self.assertEqual(box["OMP_CONTEXT"], "theorem")
-        self.assert_context(fields, "theorem")
+        self.assert_context(fields, "work")
         self.assertEqual((self.agent() / "RULES.md").readlink(), host / ".claude" / "CLAUDE.md")
-        self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.theorem.json").read_bytes())
+        self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.private / "mcp.work.json").read_bytes())
 
     def test_default_mcp_link_becomes_a_copy_and_local_edits_win(self) -> None:
-        shared = self.dot / "mcp.theorem.json"
+        self.work_overlay()
+        shared = self.private / "mcp.work.json"
         before = shared.read_bytes()
         profile = self.agent() / "mcp.json"
         profile.symlink_to(shared)
-        self.assert_context(self.omp(), "theorem")
+        self.assert_context(self.omp(), "work")
         self.assertFalse(profile.is_symlink())
         self.assertEqual(profile.read_bytes(), before)
         edited = b'{"mcpServers": {}}\n'
@@ -279,17 +430,18 @@ class OmpScopes(BoundedTestCase):
         self.assertEqual(profile.read_bytes(), edited)
 
     def test_shared_state_profile_uses_its_own_mcp_and_leaves_legacy_settings_alone(self) -> None:
+        self.work_overlay(None)
         self.context_file("personal\n")
         self.assert_context(self.omp(), "personal")
         default_mcp = (self.agent() / "mcp.json").read_bytes()
-        profile = links.shared_profile(self.scratch, "theorem")
+        profile = links.shared_profile(self.scratch, "work")
         watching = self.agent() / "config.scopes.yml"
         _ = watching.write_text("skills: {}\n", encoding="utf-8")
         for _ in range(2):
-            fields = self.omp("--profile", "theorem")
-            self.assertEqual(fields["CONFIG"], f"{self.dot}/config.yml:{self.dot}/config.theorem.yml")
+            fields = self.omp("--profile", "work")
+            self.assertEqual(fields["CONFIG"], f"{self.dot}/config.yml:{self.private}/config.work.yml")
             self.assertFalse((profile / "mcp.json").is_symlink())
-            self.assertEqual((profile / "mcp.json").read_bytes(), (self.dot / "mcp.theorem.json").read_bytes())
+            self.assertEqual((profile / "mcp.json").read_bytes(), (self.private / "mcp.work.json").read_bytes())
             self.assertEqual((self.agent() / "mcp.json").read_bytes(), default_mcp)
             self.assertEqual(watching.read_text(encoding="utf-8"), "skills: {}\n")
             self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [watching])
@@ -302,11 +454,11 @@ class OmpScopes(BoundedTestCase):
         claude = str(self.root / "claude")
         link = self.agent() / "RULES.md"
         self.assertFalse(os.path.lexists(link))
-        self.assertEqual(self.omp("--profile", "theorem", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
+        self.assertEqual(self.omp("--profile", "work", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
-        theorem_rules = self.agent("theorem") / "RULES.md"
-        self.assertFalse(theorem_rules.is_symlink())
-        self.assertEqual(theorem_rules.read_bytes(), link.read_bytes())
+        work_rules = self.agent("work") / "RULES.md"
+        self.assertFalse(work_rules.is_symlink())
+        self.assertEqual(work_rules.read_bytes(), link.read_bytes())
         self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         _ = links.shared_profile(self.scratch, "shared")
         self.assertEqual(self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
@@ -315,12 +467,82 @@ class OmpScopes(BoundedTestCase):
     def test_a_launch_without_a_readable_claude_md_says_so_once(self) -> None:
         (self.scratch.dotfiles / ".claude").unlink()
         (self.scratch.dotfiles / ".claude").mkdir()
-        for args in ((), ("--profile", "theorem")):
+        for args in ((), ("--profile", "work")):
             with self.subTest(args=args):
                 result = self.run_omp(*args, CLAUDE_CONFIG_DIR=str(self.root / "claude"))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(fields_of(result.stdout)["CLAUDE"], "unset")
                 self.assertEqual(result.stderr.count("without the global CLAUDE.md"), 1, result.stderr)
+
+    def test_a_copy_moved_aside_stays_in_its_profile(self) -> None:
+        """A copy a launch moved aside, one with the default's bytes, is the profile's own: the next
+        launch neither moves it into the default configuration nor links it into another shared
+        profile. A launch creates no new link to a copy an older launch already moved into the default
+        configuration."""
+        agent = links.shared_profile(self.scratch, "shared")
+        _ = (agent / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        _ = (self.agent() / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        for _ in range(2):
+            _ = self.omp("--profile", "shared")
+        self.assertEqual((agent / "notes.md").readlink(), self.agent() / "notes.md")
+        aside = list(agent.glob("notes.md.replaced-*"))
+        self.assertEqual(len(aside), 1, aside)
+        self.assertFalse(aside[0].is_symlink())
+        self.assertEqual(aside[0].read_text(encoding="utf-8"), "# Notes\n")
+        self.assertEqual(list(self.agent().glob("*.replaced-*")), [])
+        _ = (self.agent() / "notes.md.replaced-20261230T000000Z").write_text("# Old notes\n", encoding="utf-8")
+        other = links.shared_profile(self.scratch, "other")
+        _ = self.omp("--profile", "other")
+        self.assertEqual((other / "notes.md").readlink(), self.agent() / "notes.md")
+        self.assertEqual(list(other.glob("*.replaced-*")), [])
+
+    def test_a_path_moved_aside_twice_in_one_second_keeps_both_copies(self) -> None:
+        """Each copy moved aside has a name of its own, so a second copy of the same profile path, moved
+        aside in the same second, keeps the first."""
+        links.write_stub(self.scratch.stubs, "date",
+                         'if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo 20261231T000000Z; else exec /usr/bin/date "$@"; fi')
+        agent = links.shared_profile(self.scratch, "shared")
+        _ = (self.agent() / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        for _ in range(2):
+            (agent / "notes.md").unlink(missing_ok=True)
+            _ = (agent / "notes.md").write_text("# Notes\n", encoding="utf-8")
+            _ = self.omp("--profile", "shared")
+        self.assertEqual((agent / "notes.md").readlink(), self.agent() / "notes.md")
+        aside = [path.read_text(encoding="utf-8") for path in agent.glob("notes.md.replaced-*")]
+        self.assertEqual(aside, ["# Notes\n", "# Notes\n"])
+
+    def test_a_file_written_in_the_profile_during_a_launch_stays(self) -> None:
+        """A real file that another process writes in the profile after the launch has read the
+        directory stays the profile's own: the launch does not replace it with a link."""
+        agent = links.shared_profile(self.scratch, "shared")
+        _ = (self.agent() / "a-gate.txt").write_text("gate\n", encoding="utf-8")
+        _ = (self.agent() / "z-notes.md").write_text("default bytes\n", encoding="utf-8")
+        # The link for a-gate.txt is made before the one for z-notes.md: the stub writes the
+        # profile's z-notes.md at that moment, as another process could.
+        links.write_stub(self.scratch.stubs, "ln",
+                         'last="${!#}"\n'
+                         'if [[ $last == */a-gate.txt ]]; then printf "profile bytes\\n" > "${last%/*}/z-notes.md"; fi\n'
+                         'exec /bin/ln "$@"')
+        _ = self.omp("--profile", "shared")
+        self.assertEqual((agent / "a-gate.txt").readlink(), self.agent() / "a-gate.txt")
+        self.assertFalse((agent / "z-notes.md").is_symlink())
+        self.assertEqual((agent / "z-notes.md").read_text(encoding="utf-8"), "profile bytes\n")
+
+    def test_the_notice_names_the_checkout_that_is_not_installed(self) -> None:
+        """A shim from another checkout with the installed DOTFILES_DIR inherited names its own checkout;
+        the installed shim with another DOTFILES_DIR names that one."""
+        other = self.root / "other-shim"
+        (other / "shims").mkdir(parents=True)
+        _ = shutil.copy2(links.DOTFILES / "shims/omp", other / "shims/omp")
+        image = links.dotfiles_tree(self.root / "image")
+        for shim, extra, named in (
+            (other / "shims/omp", {}, other.resolve()),
+            (None, {"DOTFILES_DIR": str(image)}, image),
+        ):
+            with self.subTest(named=named):
+                result = self.run_omp(shim=shim, TMPDIR=str(self.root), **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"omp: {named} is not the installed checkout;", result.stderr)
 
     def test_a_rules_file_someone_put_there_stays_and_a_stale_link_moves(self) -> None:
         link = self.agent() / "RULES.md"
@@ -345,21 +567,22 @@ class CommittedScopes(unittest.TestCase):
         return subprocess.run([links.REAL_YQ, "-r", expression, str(links.DOTFILES / "omp" / name)],
                               capture_output=True, text=True, check=True).stdout.splitlines()
 
-    def test_ignored_skills_only_differ_by_context(self) -> None:
-        theorem, personal = [set(self.read_list(f"config.{context}.yml", ".skills.ignoredSkills[]"))
-                             for context in ("theorem", "personal")]
-        self.assertEqual(theorem - personal, {"skiplagged", "story-development", "chat-hub"})
-        self.assertEqual(personal - theorem, {"making-explainer-videos", "outside-message",
-                                              "skill-librarian", "writing-a-standup-recap"})
-        self.assertIn("ctx-memory-ingest", theorem & personal)
+    def test_the_checkout_carries_personal_alone_with_both_its_files(self) -> None:
+        """Each context of this checkout has its settings and its MCP servers. Any other context is
+        in the private overlay; config.local.yml, config.<profile>.local.yml and config.probe.yml are
+        overlays of another kind."""
+        omp = links.DOTFILES / "omp"
+        configs = {path.name.removeprefix("config.").removesuffix(".yml") for path in omp.glob("config.*.yml")}
+        configs = {word for word in configs if "." not in word} - {"local", "probe"}
+        servers = {path.name.removeprefix("mcp.").removesuffix(".json") for path in omp.glob("mcp.*.json")}
+        self.assertEqual(configs, {"personal"})
+        self.assertEqual(servers, {"personal"})
+
+    def test_personal_hides_the_shared_skills(self) -> None:
+        ignored = set(self.read_list("config.personal.yml", ".skills.ignoredSkills[]"))
+        self.assertLessEqual({"ctx-memory-ingest", "making-explainer-videos", "outside-message"}, ignored)
 
     def test_mcp_contexts_enable_and_deny_the_expected_servers(self) -> None:
-        for context, servers, disabled in (
-            ("theorem", {"apify", "slack"}, {"chathub", "retell", "slack:slack"}),
-            ("personal", {"apify", "chathub", "retell"}, {"slack", "slack:slack"}),
-        ):
-            with self.subTest(context=context):
-                name = f"mcp.{context}.json"
-                self.assertEqual(set(self.read_list(name, ".mcpServers | keys | .[]")), servers)
-                self.assertEqual(set(self.read_list(name, ".disabledServers[]")), disabled)
+        self.assertEqual(set(self.read_list("mcp.personal.json", ".mcpServers | keys | .[]")), {"apify", "chathub", "retell"})
+        self.assertEqual(set(self.read_list("mcp.personal.json", ".disabledServers[]")), {"slack", "slack:slack"})
         self.assertFalse(os.path.lexists(links.DOTFILES / ".omp" / "mcp.json"))

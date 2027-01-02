@@ -2,11 +2,11 @@
 """agentbox-gce-metadata-relay BIND_IP PORT SUBNET: the relay to Google's metadata server, for agent
 boxes and for the host's own clients.
 
-scripts/agentbox starts it on a Google VM (dispatch://INFRA-993) in place of the plain TCP relay
+scripts/agentbox starts it on a Google VM in place of the plain TCP relay
 (socat) it uses elsewhere. A byte relay does not work here: a box's client names the relay in its
 Host header (172.25.0.1:8169), and Google's metadata server answers any Host but
 metadata.google.internal, `metadata` or 169.254.169.254 (port 80 only) with 400 Bad Request
-(measured on sami-devbox 2026-11-02). So this relay is HTTP: it sends each request on with
+(measured on a dev box 2026-11-02). So this relay is HTTP: it sends each request on with
 Host: metadata.google.internal and copies the answer back, so a `?wait_for_change=true` long poll
 works. It admits only clients in SUBNET, the box network, as the socat relay does, and loopback.
 installers/agent-identity.sh runs a second one for the host's own clients, on 127.0.0.1:8170

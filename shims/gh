@@ -56,6 +56,18 @@ gh_shim_origin_slug() {
     esac
     [[ "$_slug" =~ ^[^/]+/[^/]+$ ]] || _slug=""
 }
+# gh_shim_overlay CMD...: run a function of scripts/overlay-env.sh, the reader of the private
+# overlay, in a subshell.
+gh_shim_overlay() {
+    local src="${BASH_SOURCE[0]}"
+    [[ ! -L "$src" ]] || src="$(command -p readlink -f -- "$src")"
+    [[ -r "${src%/*}/../scripts/overlay-env.sh" ]] || return 1
+    # shellcheck source=scripts/overlay-env.sh
+    (HOME="${HOME:-}" && . "${src%/*}/../scripts/overlay-env.sh" && "$@")
+}
+# The owner a call targets. A call that names none (no -R, GH_REPO, repos/<owner>/ path or
+# github.com origin) takes GH_DEFAULT_OWNER, from the caller or else from the overlay's env.sh;
+# with neither, _owner stays empty.
 gh_shim_target_owner() {
     local a prev="" repo="" path=""
     for a in "$@"; do
@@ -76,7 +88,8 @@ gh_shim_target_owner() {
         gh_shim_origin_slug
         _owner="${_slug%%/*}"
     fi
-    [[ -n "$_owner" ]] || _owner=theorem-labs
+    [[ -n "$_owner" ]] || _owner="${GH_DEFAULT_OWNER:-}"
+    [[ -n "$_owner" ]] || _owner="$(gh_shim_overlay dotfiles_overlay_value GH_DEFAULT_OWNER)" || _owner=""
 }
 # gh's command words, found as cobra finds them past the options ahead of them (its stripFlags): -- ends the search;
 # --x=v, --help, --version, -h and a cluster such as -abc are one word each; any other --x or -x takes the next word
@@ -401,7 +414,7 @@ if ((_gh_agent)); then
     if [[ "$_leaf" == "run watch" ]]; then
         gh_shim_label 2 "$@"
         gh_shim_refuse "$_label" \
-            "gh run watch reads the run and its jobs from GitHub every few seconds until the run ends (--interval only spaces the reads out). Every agent session spends one shared GitHub App hourly budget, and watches made about half of all agent calls in one hour (INFRA-3663)." \
+            "gh run watch reads the run and its jobs from GitHub every few seconds until the run ends (--interval only spaces the reads out). Every agent session spends one shared GitHub App hourly budget, and watches made about half of all agent calls in one measured hour." \
             "wait on Envoy (skill://envoy) for notifications.github.<owner>.<repo>.job.<run_id>.completed (each job of a default-branch run), notifications.github.<owner>.<repo>.workflow.<file>.completed (a run with no pull request), or notifications.github.<owner>.<repo>.pr.<n>.> (the checks of a pull request). Write each dot in the owner, the repository and the file name as _ (ci.yaml is workflow.ci_yaml.completed). Then read the run once: gh run view <run_id> --json status,conclusion,jobs"
     fi
     # A git that gh runs inherits this variable. A git that inherits a caller's GH_TOKEN or GITHUB_TOKEN gets that token
@@ -437,7 +450,11 @@ if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && "${1:-}" != auth ]] && ! agent_cont
     _host_profile="$(git config --file "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" --get gh-app.host-profile 2> /dev/null)" &&
     [[ -n "$_host_profile" ]]; then
     gh_shim_target_owner "$@"
-    if _host_token="$(GH_APP_TOKEN_MIN_LIFETIME="${GH_APP_TOKEN_MIN_LIFETIME:-1800}" gh-app-token "$_host_profile" --owner "$_owner" 2> /dev/null)" &&
+    if [[ -z "$_owner" ]]; then
+        echo "gh shim: this call names no owner (no -R, GH_REPO, repos/<owner>/ path or github.com origin) and no default owner is set, so no GitHub App installation token is minted (profile $_host_profile); gh runs with no token" >&2
+        gh_shim_overlay dotfiles_overlay_missing "gh shim: GH_DEFAULT_OWNER, the owner such a call takes," ||
+            echo "gh shim: GH_DEFAULT_OWNER comes from the private overlay at ~/.dotfiles/.secrets/dotfiles, which this machine lacks." >&2
+    elif _host_token="$(GH_APP_TOKEN_MIN_LIFETIME="${GH_APP_TOKEN_MIN_LIFETIME:-1800}" gh-app-token "$_host_profile" --owner "$_owner" 2> /dev/null)" &&
         [[ "$_host_token" == ghs_* ]]; then
         export GH_TOKEN="$_host_token"
     else

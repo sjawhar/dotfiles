@@ -11,6 +11,6 @@
 
 ## Where MCP servers and skills load
 
-- `config.<context>.yml` lists the skills to hide, and `mcp.<context>.json` supplies the default servers for that context. Keep the shared ignored skills in both settings files in sync; Oh My Pi replaces lists rather than merging them. A profile that wrote or edited its own `mcp.json` keeps that file; delete it to use the context's defaults again.
+- `config.<context>.yml` lists the skills to hide, and `mcp.<context>.json` supplies the default servers for that context. A context's two files are in this directory, or in the private overlay's `omp/` (`~/.dotfiles/.secrets/dotfiles/omp/`) for a work context; `shims/omp` reads both places. Keep the shared ignored skills in sync in every context's settings file; Oh My Pi replaces lists rather than merging them. A profile that wrote or edited its own `mcp.json` keeps that file; delete it to use the context's defaults again.
 
 Where this file and the code disagree, the code is right: follow the code and correct this file.

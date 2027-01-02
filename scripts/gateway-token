@@ -2,8 +2,9 @@
 set -euo pipefail
 
 export PATH="$HOME/.dotfiles/shims:$HOME/.dotfiles/bin:$PATH"
+# shellcheck source=scripts/overlay-env.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/overlay-env.sh"
 
-audience=model-gateway-gce
 target=${1:-}
 cred=${GOOGLE_APPLICATION_CREDENTIALS:-$HOME/.config/gcloud/application_default_credentials.json}
 metadata=${GCE_METADATA_HOST:-metadata.google.internal}
@@ -13,6 +14,15 @@ fail() {
     echo "gateway-token: $1" >&2
     exit 1
 }
+
+# The audience of the model gateway's identity tokens: GATEWAY_TOKEN_AUDIENCE, from the caller or
+# else from the private overlay's env.sh. With neither, nothing is asked for.
+audience=${GATEWAY_TOKEN_AUDIENCE:-}
+[[ -n $audience ]] || audience=$(dotfiles_overlay_value GATEWAY_TOKEN_AUDIENCE) || audience=""
+if [[ -z $audience ]]; then
+    dotfiles_overlay_missing "gateway-token: GATEWAY_TOKEN_AUDIENCE, the audience of the model gateway's identity tokens,"
+    exit 1
+fi
 
 bearer() { printf 'header = "Authorization: Bearer %s"\n' "$1"; }
 

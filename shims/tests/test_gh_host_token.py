@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """gh outside an agent session on a machine with no person's GitHub login gets the App's token.
 
-On sami-devbox (dispatch://INFRA-993) a host shell's gh had no token. Where the machine's own git
-config names `gh-app.host-profile` (installers/gh-app-host.sh), shims/gh mints an installation
-token for the call's target owner with `gh-app-token <profile> --owner OWNER` and gives it to gh
-as GH_TOKEN. gh-app-token and the real gh are stubs that record how they were called.
+On a dev box a host shell's gh had no token. Where the machine's own git config names
+`gh-app.host-profile` (installers/gh-app-host.sh), shims/gh mints an installation token for the
+call's target owner with `gh-app-token <profile> --owner OWNER` and gives it to gh as GH_TOKEN. A
+call that names no owner takes GH_DEFAULT_OWNER, from the caller or the private overlay's env.sh.
+gh-app-token and the real gh are stubs that record how they were called.
 """
 
 import os
@@ -19,6 +20,7 @@ SHIMS = Path(__file__).parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
 PROFILE = "[gh-app]\n\thost-profile = agent\n"
+DEFAULT_OWNER = "example-org"
 
 
 def executable(path: Path, body: str) -> None:
@@ -44,7 +46,11 @@ class HostToken(unittest.TestCase):
             "PATH": os.pathsep.join([str(stubs), str(SHIMS), str(real), "/usr/bin", "/bin"]),
             "KNIVES_GH_BYPASS": "1",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+            "DOTFILES_DIR": str(self.tmp / "dotfiles"),
         }
+        self.overlay_env = self.tmp / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True)
+        self.overlay_env.write_text(f"GH_DEFAULT_OWNER={DEFAULT_OWNER}\n")
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -63,10 +69,10 @@ class HostToken(unittest.TestCase):
 
     def test_api_repos_path_names_the_owner(self):
         self.machine_config()
-        self.gh("api", "repos/theorem-labs/verification-skills", "--jq", ".full_name")
+        self.gh("api", "repos/acme/tools", "--jq", ".full_name")
         self.assertEqual(self.recorded(), [
-            "gh-app-token agent --owner theorem-labs life=1800",
-            "real gh api repos/theorem-labs/verification-skills --jq .full_name token=ghs_APP_theorem-labs",
+            "gh-app-token agent --owner acme life=1800",
+            "real gh api repos/acme/tools --jq .full_name token=ghs_APP_acme",
         ])
 
     def test_repo_flags_name_the_owner(self):
@@ -91,10 +97,35 @@ class HostToken(unittest.TestCase):
         self.gh("pr", "list", cwd=repo)
         self.assertEqual(self.recorded()[0], "gh-app-token agent --owner METR life=1800")
 
-    def test_no_target_defaults_to_theorem_labs(self):
+    def test_no_target_takes_the_overlays_default_owner(self):
         self.machine_config()
-        self.gh("api", "user")
-        self.assertEqual(self.recorded()[0], "gh-app-token agent --owner theorem-labs life=1800")
+        result = self.gh("api", "user")
+        self.assertEqual(self.recorded(), [f"gh-app-token agent --owner {DEFAULT_OWNER} life=1800",
+                                           f"real gh api user token=ghs_APP_{DEFAULT_OWNER}"])
+        self.assertNotIn("private overlay", result.stderr)
+
+    def test_a_default_owner_the_caller_exports_wins_over_the_overlay(self):
+        self.machine_config()
+        self.gh("api", "user", GH_DEFAULT_OWNER="caller-org")
+        self.assertEqual(self.recorded()[0], "gh-app-token agent --owner caller-org life=1800")
+
+    def test_without_the_overlay_a_call_with_no_owner_mints_nothing_and_says_so(self):
+        """No owner and no default owner: no token is minted for a guessed owner, gh still runs
+        (with no token), and one line says GH_DEFAULT_OWNER comes from the overlay."""
+        self.machine_config()
+        self.overlay_env.unlink()
+        result = self.gh("api", "user")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.recorded(), ["real gh api user token=none"])
+        self.assertIn("names no owner", result.stderr)
+        self.assertIn("no default owner is set", result.stderr)
+        self.assertIn(f"GH_DEFAULT_OWNER, the owner such a call takes, comes from the private overlay at "
+                      f"{self.overlay_env.parent}", result.stderr)
+        with self.subTest("a call that names its owner needs no overlay"):
+            self.calls.unlink()
+            result = self.gh("api", "repos/acme/x")
+            self.assertEqual(self.recorded()[0], "gh-app-token agent --owner acme life=1800")
+            self.assertNotIn("private overlay", result.stderr)
 
     def test_a_personal_fallback_token_is_not_used(self):
         self.machine_config()
@@ -122,7 +153,7 @@ class HostToken(unittest.TestCase):
         """An agent's gh has only a placeholder login, so with KNIVES_GH_BYPASS (this class's knives-free route) the
         agent route refuses the call before gh runs: the refusal is that route's, and no host token is minted."""
         self.machine_config()
-        result = run_without_tty(["gh", "api", "repos/theorem-labs/x"],
+        result = run_without_tty(["gh", "api", "repos/acme/x"],
                                  env={**self.env, "SSH_CONNECTION": SSH_CONNECTION,
                                       "DOTFILES_DIR": str(SHIMS.parent)},
                                  cwd=self.tmp, timeout=60)
@@ -133,11 +164,11 @@ class HostToken(unittest.TestCase):
 
     def test_a_persons_ssh_session_still_gets_the_host_token(self):
         self.machine_config()
-        result = run_without_tty(["gh", "api", "repos/theorem-labs/x"],
+        result = run_without_tty(["gh", "api", "repos/acme/x"],
                                  env={**self.env, "SSH_CONNECTION": SSH_CONNECTION, "SSH_TTY": SSH_TTY},
                                  cwd=self.tmp, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.recorded()[-1], "real gh api repos/theorem-labs/x token=ghs_APP_theorem-labs")
+        self.assertEqual(self.recorded()[-1], "real gh api repos/acme/x token=ghs_APP_acme")
 
     def test_gh_auth_status_in_a_persons_pane_with_no_ssh_tty_is_the_persons(self):
         self.machine_config()
@@ -149,11 +180,11 @@ class HostToken(unittest.TestCase):
 
     def test_a_persons_pane_with_no_ssh_tty_gets_the_host_token(self):
         self.machine_config()
-        result = run_with_tty(["gh", "api", "repos/theorem-labs/x"],
+        result = run_with_tty(["gh", "api", "repos/acme/x"],
                               env={**self.env, "SSH_CONNECTION": SSH_CONNECTION}, cwd=self.tmp, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("non-interactive SSH", result.stderr)
-        self.assertEqual(self.recorded()[-1], "real gh api repos/theorem-labs/x token=ghs_APP_theorem-labs")
+        self.assertEqual(self.recorded()[-1], "real gh api repos/acme/x token=ghs_APP_acme")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import fcntl
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -37,6 +38,19 @@ def real_binary(name: str) -> str:
     if not located:
         raise unittest.SkipTest(f"{name} is not installed")
     return located
+
+
+def kill_session(sid: int) -> None:
+    """SIGKILL every process left in session SID: a stand-in's sleep, and a timeout that made a
+    process group of its own in it."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if os.getsid(int(entry.name)) == sid:
+                os.kill(int(entry.name), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 class DotfilesCheckout(unittest.TestCase):
@@ -106,33 +120,204 @@ class SyncHere(DotfilesCheckout):
     def sync(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(SYNC), "--here", ""], env=self.env, capture_output=True, text=True)
 
-    def test_tools_runs_claude_once_with_the_combined_catalog_step(self) -> None:
+    def tools(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SYNC), "--tools", str(self.checkout)], env=self.env, capture_output=True, text=True,
+        )
+
+    def test_tools_runs_claude_plugins_update_and_last_the_overlay_installer(self) -> None:
         scripts = self.checkout / "scripts"
         scripts.mkdir()
-        follow = scripts / "dotfiles-follow"
         claude = scripts / "claude-plugins-update"
-        claude.write_text('#!/bin/sh\nprintf "claude only\\n" >>"$HOME/catalog-calls"\n')
+        claude.write_text('#!/bin/sh\nprintf "claude %s\\n" "$DOTFILES_DIR" >>"$HOME/tools-calls"\n')
         claude.chmod(0o755)
-        marker = self.home / "catalog-calls"
-        for combined in (False, True):
-            with self.subTest(combined=combined):
-                marker.unlink(missing_ok=True)
-                follow.write_text(
-                    '#!/bin/sh\n'
-                    + ('if [ "$1" = --help ]; then printf "%s\\n" "--catalog-needs-tools"; exit 0; fi\n' if combined else '')
-                    + '[ "$1" = --team-catalog ] || exit 90\n'
-                    + f'printf "%s\\n" "team{" + claude" if combined else ""}" >>"$HOME/catalog-calls"\n'
-                )
-                follow.chmod(0o755)
-                result = subprocess.run(
-                    ["bash", str(SYNC), "--tools", str(self.checkout)],
-                    env=self.env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                expected = ["team + claude"] if combined else ["claude only", "team"]
-                self.assertEqual(marker.read_text().splitlines(), expected)
+        marker = self.home / "tools-calls"
+        installer = self.checkout / ".secrets/dotfiles/install.sh"
+        with self.subTest(overlay="none"):
+            result = self.tools()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text().splitlines(), [f"claude {self.checkout}"])
+            self.assertIn(
+                f"tools: {self.checkout} has no .secrets/dotfiles/install.sh; nothing of the private overlay to install\n",
+                result.stdout,
+            )
+        installer.parent.mkdir(parents=True)
+        installer.write_text('printf "overlay %s\\n" "$DOTFILES_DIR" >>"$HOME/tools-calls"\nexit "${OVERLAY_RC:-0}"\n')
+        with self.subTest(overlay="an installer that passes"):
+            marker.unlink()
+            result = self.tools()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text().splitlines(), [f"claude {self.checkout}", f"overlay {self.checkout}"])
+            self.assertIn(f"tools: `bash .secrets/dotfiles/install.sh` passed in {self.checkout}\n", result.stdout)
+        with self.subTest(overlay="an installer that fails"):
+            self.env["OVERLAY_RC"] = "5"
+            result = self.tools()
+            self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+            self.assertIn("`bash .secrets/dotfiles/install.sh`", result.stderr)
+
+    def overlay_fixture(self) -> tuple[Path, Path]:
+        """~/.dotfiles/.secrets as a clone of an overlay origin, which main's .gitignore covers:
+        (the overlay, a clone of its origin that pushes to it)."""
+        (self.upstream / ".gitignore").write_text(".secrets/\n")
+        self.commit_upstream("ignore the overlay")
+        self.assertEqual(self.sync().returncode, 0)
+        root = Path(self.temp_dir.name)
+        origin, writer = root / "overlay.git", root / "overlay-upstream"
+        self.run_ok("git", "init", "-q", "--bare", "-b", "main", str(origin))
+        self.run_ok("git", "clone", "-q", str(origin), str(writer))
+        self.overlay_commit(writer, "EXAMPLE_HOST=devbox\n")
+        overlay = self.checkout / ".secrets"
+        self.run_ok("git", "clone", "-q", str(origin), str(overlay))
+        return overlay, writer
+
+    def overlay_commit(self, writer: Path, env_sh: str) -> str:
+        (writer / "dotfiles").mkdir(exist_ok=True)
+        (writer / "dotfiles/env.sh").write_text(env_sh)
+        self.run_ok("git", "add", "-A", cwd=writer)
+        self.run_ok("git", "commit", "-q", "-m", "overlay", cwd=writer)
+        self.run_ok("git", "push", "-q", "origin", "HEAD:main", cwd=writer)
+        return self.run_ok("git", "rev-parse", "HEAD", cwd=writer).strip()
+
+    def test_the_overlay_fast_forwards_before_the_checkout_moves(self) -> None:
+        overlay, writer = self.overlay_fixture()
+        tip = self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), tip)
+        self.assertIn(f"private overlay {overlay} on {tip[:7]}", result.stdout)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+
+    def test_an_edit_git_will_not_carry_is_one_line_and_the_checkout_still_moves(self) -> None:
+        """An edit here to a file the overlay's upstream changes: git refuses the fast-forward, which
+        is one OVERLAY line with git's refusal, and the checkout's sync goes on."""
+        overlay, writer = self.overlay_fixture()
+        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
+        tip = self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        main = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
+        with self.subTest(skip="none"):
+            result = self.sync()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr.count(f"OVERLAY: git -C {overlay} merge --ff-only {tip} failed"), 1, result.stderr)
+            self.assertIn("would be overwritten by merge", result.stderr)
+            self.assertIn("so the overlay is not moved; the checkout's sync goes on.", result.stderr)
+            self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
+            self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+            self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+            self.assertEqual((overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")
+        with self.subTest(skip="DOTFILES_SYNC_SKIP_OVERLAY, as dotfiles-follow calls it"):
+            result = subprocess.run(
+                ["bash", str(SYNC), "--here", ""], env={**self.env, "DOTFILES_SYNC_SKIP_OVERLAY": "1"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("OVERLAY", result.stderr, "the step that says it is skipped")
+            self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+            self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+
+    def test_an_overlay_fetch_that_never_returns_is_one_line_and_the_checkout_still_moves(self) -> None:
+        """A fetch of the overlay whose remote never answers (a stand-in that sleeps longer than the
+        test's limit) stops at its deadline (DOTFILES_SYNC_OVERLAY_TIMEOUT, 20 s here): the overlay is
+        not moved, one OVERLAY line says so, and the checkout's sync goes on within the limit. Before
+        each overlay git call had a deadline, such a fetch held the sync lock and the checkout stayed
+        on its old main. The deadline covers every overlay git call, so it must outlast a local one:
+        at a load average near 70, 2 s did not. The limit is generous for the same reason: one run of
+        this sync took more than 60 s."""
+        overlay, writer = self.overlay_fixture()
+        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
+        self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        main = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
+        stand_in = Path(self.temp_dir.name) / "bin/git"
+        real = os.readlink(stand_in)
+        stand_in.unlink()
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = -C ] && [ "$2" = "{overlay}" ] && [ "$3" = fetch ]; then\n'
+            "  exec sleep 600\n"
+            "fi\n"
+            f'exec "{real}" "$@"\n'
+        )
+        stand_in.chmod(0o755)
+        control = subprocess.run(["timeout", "1", "git", "-C", str(overlay), "fetch", "--quiet"], env=self.env)
+        self.assertEqual(control.returncode, 124, "control: the stand-in stalls the overlay's fetch")
+        limit = 180
+        deadline = 20
+        sync = subprocess.Popen(
+            ["bash", str(SYNC), "--here", ""], env={**self.env, "DOTFILES_SYNC_OVERLAY_TIMEOUT": str(deadline)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            stdout, stderr = sync.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            kill_session(sync.pid)
+            stdout, stderr = sync.communicate()
+            self.fail(f"the sync did not finish in {limit} s; shared.txt holds "
+                      + f"{(self.checkout / 'shared.txt').read_text()!r}; it said:\n{stdout}{stderr}")
+        finally:
+            kill_session(sync.pid)
+        self.assertEqual(sync.returncode, 0, stdout + stderr)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+        output = stdout + stderr
+        self.assertEqual(output.count("OVERLAY: "), 1, output)
+        self.assertIn(
+            f"OVERLAY: git -C {overlay} fetch did not finish in {deadline} s, so the overlay is not moved; the checkout's sync goes on.",
+            stderr,
+        )
+
+    # The three cases below, run on main 5da7740d (which had no overlay step): the unrelated change
+    # exits 0 with the checkout on the new main, with or without a .secrets clone; the change to
+    # secrets.env exits 1 with "CONFLICT: the working-copy change ... conflicts with main; not
+    # moved", the checkout and secrets.env as they were. The overlay adds its one line and nothing else.
+
+    def test_an_overlay_with_no_upstream_is_one_line_and_an_unrelated_change_moves_as_on_main(self) -> None:
+        overlay, _ = self.overlay_fixture()
+        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
+        self.run_ok("git", "branch", "--unset-upstream", cwd=overlay)
+        (self.upstream / "other.txt").write_text("an unrelated change\n")
+        self.commit_upstream("an unrelated change")
+        main = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
+        self.assertEqual((self.checkout / "other.txt").read_text(), "an unrelated change\n")
+        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+        output = result.stdout + result.stderr
+        self.assertEqual(output.count("OVERLAY: "), 1, output)
+        self.assertIn(f"OVERLAY: {overlay} has no upstream branch, so the overlay is not moved; the checkout's sync goes on.", result.stderr)
+
+    def test_no_overlay_is_one_line_and_the_checkout_moves(self) -> None:
+        (self.upstream / "other.txt").write_text("an unrelated change\n")
+        self.commit_upstream("an unrelated change")
+        main = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((result.stdout + result.stderr).count("no private overlay: "), 1, result.stdout + result.stderr)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
+        self.assertEqual((self.checkout / "other.txt").read_text(), "an unrelated change\n")
+
+    def test_a_change_to_a_kept_file_is_refused_as_on_main_beside_an_overlay_with_no_upstream(self) -> None:
+        (self.upstream / "secrets.env").write_text("COMMITTED=1\n")
+        overlay, _ = self.overlay_fixture()
+        self.run_ok("git", "branch", "--unset-upstream", cwd=overlay)
+        kept = self.checkout / "secrets.env"
+        kept.write_text("COMMITTED=1\nWORKING_COPY=1\n")
+        (self.upstream / "secrets.env").write_text("COMMITTED=2\n")
+        self.commit_upstream("rotate a key")
+        parent = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
+        result = self.sync()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("conflicts with main; not moved, nothing on disk changed", result.stderr)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
+        self.assertEqual(kept.read_text(), "COMMITTED=1\nWORKING_COPY=1\n")
+        self.assertEqual(result.stderr.count(f"OVERLAY: {overlay} has no upstream branch"), 1, result.stderr)
 
     def test_a_conflicting_change_is_refused_and_no_file_moves(self) -> None:
         local = self.checkout / "shared.txt"
@@ -414,7 +599,7 @@ class Publish(DotfilesCheckout):
     def publish(self, rev: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(PUBLISH), rev], env=self.env, capture_output=True, text=True)
 
-    def test_an_already_published_change_checks_catalog_freshness(self) -> None:
+    def test_an_already_published_change_runs_no_tools_step(self) -> None:
         scripts = self.checkout / "scripts"
         scripts.mkdir()
         publish = scripts / PUBLISH.name
@@ -422,36 +607,13 @@ class Publish(DotfilesCheckout):
         tools = scripts / SYNC.name
         tools.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$HOME/tools-ran"\n')
         tools.chmod(0o755)
-        follow = scripts / "dotfiles-follow"
-        follow.write_text(
-            '#!/bin/sh\n'
-            'case "$1" in\n'
-            '  --help) printf "%s\\n" "--catalog-needs-tools";;\n'
-            '  --catalog-needs-tools)\n'
-            '    [ "$2" = --repo ] && [ "$3" = "$PWD" ] || exit 90\n'
-            '    exit "$CATALOG_STATUS";;\n'
-            '  *) exit 90;;\n'
-            'esac\n'
-        )
-        follow.chmod(0o755)
         head = self.origin_main()
-        marker = self.home / "tools-ran"
-        for freshness, expected_status, runs_tools in ((0, 0, True), (1, 0, False), (2, 1, False)):
-            with self.subTest(freshness=freshness):
-                marker.unlink(missing_ok=True)
-                result = subprocess.run(
-                    ["bash", str(publish), "main@origin"],
-                    env={**self.env, "CATALOG_STATUS": str(freshness)},
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertIn("nothing to publish", result.stdout, result.stdout + result.stderr)
-                self.assertEqual(result.returncode, expected_status, result.stderr)
-                self.assertEqual(marker.exists(), runs_tools)
-                if runs_tools:
-                    self.assertEqual(marker.read_text().splitlines(), ["--tools", str(self.checkout)])
-                self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), head)
-                self.assertFalse(self.gh()["calls"])
+        result = subprocess.run(["bash", str(publish), "main@origin"], env=self.env, capture_output=True, text=True)
+        self.assertIn("nothing to publish", result.stdout, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / "tools-ran").exists())
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), head)
+        self.assertFalse(self.gh()["calls"])
 
     def gh(self) -> dict:
         """The fake GitHub's pull requests and the calls it took (fake_gh.py)."""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""An agent box gets no CodeGraph base (dispatch://INFRA-6812, spec R31: AgentBoxes are not consumers).
+"""An agent box gets no CodeGraph base (spec R31: AgentBoxes are not consumers).
 
 The box image is FROM the session image, which is FROM the Legion worker image. Once that image carries
 codegraph-base, its codegraph launcher starts a listed checkout's first index from a base in the buckets, and a box

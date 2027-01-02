@@ -41,7 +41,15 @@ unset _path _parts _p
 
 [ ! -f "${HOME}/.cargo/env" ] || . "${HOME}/.cargo/env"
 
+. "${DOTFILES_DIR}/scripts/overlay-env.sh"
+
 export JJ_CONFIG="${HOME}/.config/jj/config.toml:${DOTFILES_DIR}/.jjconfig.toml"
+if _jj_overlay="$(dotfiles_overlay_file jj/config.toml)"; then
+    JJ_CONFIG="${JJ_CONFIG}:${_jj_overlay}"
+elif [[ $- == *i* ]]; then
+    dotfiles_overlay_missing "jj's config for the work identity"
+fi
+unset _jj_overlay
 
 export DD_TOKEN_STORAGE=file
 
@@ -86,12 +94,13 @@ if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -e "${HOME}/.config/systemd/user/forward-s
     export PULSE_SERVER="unix:${XDG_RUNTIME_DIR}/forward/pulse.sock"
 fi
 
-. "${DOTFILES_DIR}/agent-secrets/broker-url.sh"
+. "${DOTFILES_DIR}/agent-secrets/broker-url.sh" || true
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -e "${HOME}/.config/systemd/user/agent-secrets-helper.service" ]; then
     export AGENT_SECRETS_HELPER_SOCK="${AGENT_SECRETS_HELPER_SOCK:-${XDG_RUNTIME_DIR}/agent-secrets/helper.sock}"
 fi
 
-export CTX_SERVER="${CTX_SERVER:-http://ctx-memory.tail12ec1c.ts.net}"
+[ -n "${CTX_SERVER:-}" ] || CTX_SERVER="$(dotfiles_overlay_value CTX_SERVER)" || unset CTX_SERVER
+[ -z "${CTX_SERVER:-}" ] || export CTX_SERVER
 
 if [ -r "${HOME}/.config/environment.d/50-gce-metadata.conf" ]; then
     while IFS='=' read -r _gce_name _gce_value; do

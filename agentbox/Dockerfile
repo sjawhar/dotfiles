@@ -1,4 +1,5 @@
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:13cb2cd7bc73093407bdf4cae29191b0761a9036006a925805c5cf8d8c1ae083
+# The pod image a box builds on: scripts/agentbox passes AGENTBOX_POD_IMAGE as --build-arg POD_IMAGE.
+ARG POD_IMAGE
 FROM ${POD_IMAGE}
 
 USER root
@@ -7,7 +8,7 @@ RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \
     && echo agentbox > /etc/agentbox-identity \
     && install -D -m 0644 /home/legion/.bashrc /opt/agentbox/bashrc
 
-# AgentBoxes are not consumers of CodeGraph bases (dispatch://INFRA-6812, spec R31). Without codegraph-base, the image's
+# AgentBoxes are not consumers of CodeGraph bases (spec R31). Without codegraph-base, the image's
 # codegraph launcher runs every command as before: a per-checkout index, built under the build lock.
 RUN rm -rf /opt/codegraph/libexec/codegraph-base /opt/codegraph/bin/codegraph-base
 

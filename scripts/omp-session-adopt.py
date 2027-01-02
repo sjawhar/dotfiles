@@ -173,7 +173,7 @@ def sql(dsn: str, query: str, *, prefix_bytes: int = 0, output: TextIO | None = 
             return [line for line in result.stdout.splitlines() if line]
         if not transient_read_failure(result.stderr):
             break
-    raise Refusal("cannot read omp_sessions; run systemctl --user status cloud-sql-proxy-agents-postgres.service on the host")
+    raise Refusal("cannot read omp_sessions; on the host, run systemctl --user status on the session database's proxy unit, the one OMP_SESSION_SQL_PROXY_UNIT names")
 
 
 def indexed_paths(dsn: str, sid: str, *, prefix: bool = False) -> list[Path]:
@@ -210,11 +210,11 @@ def store_rows(dsn: str, paths: list[Path], root: Path | None = None, *,
 def load_importer() -> Importer:
     path = Path.home() / ".local/libexec/omp-session-sql/sweep"
     if not path.is_file():
-        raise Refusal(f"importer missing at {path}; run agent-infra's omp-session-sql/install.sh on the host without enabling its sweep")
+        raise Refusal(f"importer missing at {path}; install the session store's importer on the host without enabling its sweep")
     loader = importlib.machinery.SourceFileLoader("omp_session_sweep", str(path))
     spec = importlib.util.spec_from_file_location(loader.name, str(path), loader=loader)
     if spec is None:
-        raise Refusal(f"cannot load {path}; reinstall it with agent-infra's omp-session-sql/install.sh")
+        raise Refusal(f"cannot load {path}; reinstall the session store's importer on the host")
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return cast(Importer, cast(object, module))
@@ -1016,7 +1016,7 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 stored: dict[Path, tuple[int, int]], prefixes: PrefixParts, importer: Importer, *,
                 refresh_snapshot: bool = False) -> bool:
     if not hasattr(importer, "write_import_script_with_parts"):
-        raise Refusal("the session importer is too old; reinstall the sweep from agent-infra's omp-session-sql/install.sh")
+        raise Refusal("the session importer is too old; reinstall the session store's importer and its sweep on the host")
     sid = importer.header_session_id(str(root))
     if sid is None or not re.fullmatch(UUID, sid):
         raise Refusal(f"{root} has no valid session ID in its header; check the transcript and run omp --resume with the original file")

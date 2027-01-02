@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -81,11 +82,11 @@ envoy:
   from: dispatch
   id: dispatch-125836
   dispatch:
-    owner: BET-466
+    owner: ACME-466
     type: comment.created
     actor:
       kind: user
-      id: sami@theorem.dev
+      id: sami@example.com
     body: "Don't cap the builders.\\nMeasure the load first, and say what you measured."
 
 ## After: the agent's work up to its next yield or Sami's next message
@@ -102,7 +103,7 @@ DISPATCH_ONLY = """# M9001: Sami's Dispatch comment that reached no agent sessio
 
 Do we want to add a condition or just fix it?
 
-## The issue thread (dispatch read --issue OSSV-257, read 2026-10-31T19:35:52Z)
+## The issue thread (dispatch read --issue ACME-257, read 2026-10-31T19:35:52Z)
 
 ```
 Comment by the agent: I propose we add a condition to the budget mark.
@@ -218,13 +219,14 @@ class EnumerateMessages(unittest.TestCase):
         self.assertEqual(enumerate_messages.window("2026-11-06 15:00"), "2026-11-06 15:00:00")
 
     def test_legion_and_other_people_hosts_are_excluded(self) -> None:
-        """A Legion pod's typed rows are the daemon's prompts; machcsl-gcp-* is another person's."""
+        """A Legion pod's typed rows are the daemon's prompts; a host --other-people-hosts names is another
+        person's."""
         rows = [
             {"session_id": "s-legion", "host": "legion-infra", "ts": "2026-11-06 15:01:00", "raw_file": "f",
-             "raw_line": 851, "text": "Continue INFRA-1240. Phase: reviewing.", "cwd": None, "title": None},
-            {"session_id": "s-mach", "host": "machcsl-gcp-1", "ts": "2026-11-06 15:02:00", "raw_file": "f",
+             "raw_line": 851, "text": "Continue ACME-1240. Phase: reviewing.", "cwd": None, "title": None},
+            {"session_id": "s-other", "host": "other-person-1", "ts": "2026-11-06 15:02:00", "raw_file": "f",
              "raw_line": 7, "text": "Tool loaded.", "cwd": None, "title": None},
-            {"session_id": "s-sami", "host": "sami-devbox", "ts": "2026-11-06 15:03:00", "raw_file": "f",
+            {"session_id": "s-sami", "host": "devbox", "ts": "2026-11-06 15:03:00", "raw_file": "f",
              "raw_line": 9, "text": "why is the lander taking so long?", "cwd": None, "title": None},
         ]
         life = {r["session_id"]: (2, 1) for r in rows}
@@ -232,8 +234,11 @@ class EnumerateMessages(unittest.TestCase):
                 unittest.mock.patch.object(enumerate_messages, "first_typed_line", lambda *a: life), \
                 unittest.mock.patch.object(enumerate_messages, "agent_sent", lambda *a: set()), \
                 unittest.mock.patch.object(enumerate_messages, "dispatch_rows", lambda *a: []):
-            out, _ = enumerate_messages.build("2026-11-06 15:00:00", "2026-11-07 15:00:00", "^sami@")
+            out, _ = enumerate_messages.build("2026-11-06 15:00:00", "2026-11-07 15:00:00", "^sami@",
+                                              re.compile(r"^other-person-"))
+            without, _ = enumerate_messages.build("2026-11-06 15:00:00", "2026-11-07 15:00:00", "^sami@")
         self.assertEqual([r["excluded"] for r in out], ["legion-daemon-prompt", "not-his-machine", None])
+        self.assertEqual([r["excluded"] for r in without], ["legion-daemon-prompt", None, None])
 
     def test_scheduler_items_are_excluded_and_his_own_attachment_is_not(self) -> None:
         """A proof scheduler's item file, standing brief and resume notice are its text, not his."""
@@ -247,7 +252,7 @@ class EnumerateMessages(unittest.TestCase):
             '<file name="/mnt/nvme/sami/tmp/brief.md">\n# Goal\nRead-only review of the final head.\n',
         ]
         rows = [
-            {"session_id": f"s{i}", "host": "sami-devbox", "ts": f"2026-11-06 15:0{i}:00", "raw_file": "f",
+            {"session_id": f"s{i}", "host": "devbox", "ts": f"2026-11-06 15:0{i}:00", "raw_file": "f",
              "raw_line": 5 + i, "text": t, "cwd": None, "title": None}
             for i, t in enumerate(texts)
         ]

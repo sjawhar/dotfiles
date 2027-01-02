@@ -32,8 +32,24 @@ timeout 5 gh completion -s bash > "${COMPLETIONS_DIR}/gh.bash" 2>/dev/null || tr
 
 source "${DOTFILES_DIR}/installers/knives.sh"
 
+# The private overlay's own install steps, last: they may build on every public step above.
+overlay_status=0
+if [[ -f "${DOTFILES_DIR}/.secrets/dotfiles/install.sh" ]]; then
+    bash "${DOTFILES_DIR}/.secrets/dotfiles/install.sh" || overlay_status=$?
+elif [[ -f "${DOTFILES_DIR}/scripts/overlay-env.sh" ]]; then
+    # shellcheck source=scripts/overlay-env.sh
+    . "${DOTFILES_DIR}/scripts/overlay-env.sh"
+    dotfiles_overlay_missing "The private overlay's install steps (.secrets/dotfiles/install.sh)"
+fi
+
 if (( gwscli_status != 0 )); then
     echo "=== installers/gwscli.sh failed (exit $gwscli_status); every other step ran ===" >&2
+fi
+if (( overlay_status != 0 )); then
+    echo "=== .secrets/dotfiles/install.sh failed (exit $overlay_status); every other step ran ===" >&2
+    exit "$overlay_status"
+fi
+if (( gwscli_status != 0 )); then
     exit "$gwscli_status"
 fi
 

@@ -235,10 +235,10 @@ tell() {
     local key="$1" message="$2"
     message="${message:0:$MESSAGE_LIMIT}"
     if alerted "$message" --program "$ALERT_PROGRAM" --key "$key" --message-file -; then
-        say "told #fleet-alerts: $message"
+        say "told the fleet alert channel: $message"
         return 0
     fi
-    say "COULD NOT POST to #fleet-alerts: $alert_failure: $message" >&2
+    say "COULD NOT POST to the fleet alert channel: $alert_failure: $message" >&2
     return 1
 }
 

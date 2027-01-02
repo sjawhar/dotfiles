@@ -3,7 +3,7 @@
 
 A tmux server started under the systemd user manager has the manager's 0002 (pam_umask with
 USERGROUPS_ENAB), one started another way 0022. After sami-devbox's reset on 2026-11-25
-(dispatch://INFRA-5874) every host session had 0002, and tests that refuse a group-writable file
+every host session had 0002, and tests that refuse a group-writable file
 failed on their own fixtures. scripts/agent-session adds 022 to the caller's mask and keeps a
 stricter one.
 
@@ -43,8 +43,6 @@ class AgentSessionUmask(unittest.TestCase):
         (dotfiles / "scripts").mkdir(parents=True)
         (dotfiles / "shims").mkdir()
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
-        if (DOTFILES / "scripts" / "agent-spend-env.sh").exists():
-            shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         nvme = self.root / "nvme" / USER
         nvme.mkdir(parents=True)
         self.agent = self.root / "omp"

@@ -66,12 +66,6 @@ name = "Sami Jawhar"
 email = "sami@thecybermonk.com"
 
 [[--scope]]
---when.environments = ["DOTFILES_GIT_EMAIL=sami@theorem.dev"]
-[--scope.user]
-name = "Sami Jawhar"
-email = "sami@theorem.dev"
-
-[[--scope]]
 --when.environments = ["DOTFILES_GIT_EMAIL=sjawhar@users.noreply.github.com"]
 [--scope.user]
 name = "Sami Jawhar"

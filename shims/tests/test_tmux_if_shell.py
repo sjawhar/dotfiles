@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""shims/tmux and an agent's `if-shell` (INFRA-1538): the one form that starts no shell and makes no
+"""shims/tmux and an agent's `if-shell`: the one form that starts no shell and makes no
 pane reaches tmux unchanged, and every other form stays refused.
 
 What a form does is tmux's own grammar (tmux 3.8's cmd-if-shell.c, arguments.c, cmd-parse.y and

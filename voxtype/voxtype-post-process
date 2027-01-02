@@ -47,13 +47,20 @@ Can you check whether config.toml has the new key? Then run cargo test.
 PROMPT
 )
 
-PRIVATE_VOCABULARY="$(dirname "$(readlink -f "$0")")/../.secrets/dotfiles/voxtype/vocabulary.json"
-if [ -r "$PRIVATE_VOCABULARY" ]; then
+# The private overlay's spellings only add to voxtype's own (VOXTYPE_VOCABULARY): without them the
+# prompt has the public ones, and one line on stderr says the private ones are left out. The
+# overlay is the one beside this script's own checkout.
+checkout="$(dirname "$(dirname "$(readlink -f "$0")")")"
+# shellcheck source=scripts/overlay-env.sh
+. "$checkout/scripts/overlay-env.sh"
+if PRIVATE_VOCABULARY="$(DOTFILES_DIR="$checkout" dotfiles_overlay_file voxtype/vocabulary.json)"; then
     private_terms=$("$JQ" -r '.[]' "$PRIVATE_VOCABULARY" 2>/dev/null || true)
     if [ -n "$private_terms" ]; then
         VOXTYPE_VOCABULARY="${VOXTYPE_VOCABULARY:+${VOXTYPE_VOCABULARY}
 }${private_terms}"
     fi
+else
+    DOTFILES_DIR="$checkout" dotfiles_overlay_missing "voxtype-post-process: the cleanup prompt leaves out the private spellings. Their list (voxtype/vocabulary.json)"
 fi
 
 if [ -n "${VOXTYPE_VOCABULARY:-}" ]; then
@@ -69,6 +76,7 @@ raw=$(cat)
 
 refined=""
 if [ -n "${VOXTYPE_WHISPER_API_KEY:-}" ] && [ -n "$raw" ]; then
+    # shellcheck disable=SC2016 # a jq program: jq, not the shell, reads its $names
     payload=$("$JQ" -n \
         --arg model "$GROQ_MODEL" \
         --arg effort "$GROQ_REASONING_EFFORT" \
@@ -110,6 +118,7 @@ fi
 output="${refined:-$raw}"
 
 timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# shellcheck disable=SC2016 # a jq program: jq, not the shell, reads its $names
 "$JQ" -cn \
     --arg ts "$timestamp" \
     --arg text "$output" \

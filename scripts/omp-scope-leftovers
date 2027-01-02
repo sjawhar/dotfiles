@@ -7,7 +7,7 @@ shims/omp runs each session in a scope of its own and, when omp ends by a signal
 one per user), serves every session and is meant to outlive the omp that started it, yet it runs in that
 omp's scope, and so do the services it starts. At 09:24Z on 2026-12-24 one broker ran in session 01a280fc's scope with
 35 services of about 15 other sessions; at 09:02:10Z that day a planned restart of session 01a29a1d stopped its
-scope's broker and the detached service sb77-restored-resume-quota with it (dispatch://INFRA-9191). omp 18's broker
+scope's broker and the detached service sb77-restored-resume-quota with it. omp 18's broker
 (`omp __omp_worker_daemon_broker`) is a broker too: an omp 18 session still running when its checkout moves to omp 19
 ends by a signal when it is relaunched, and its scope can hold the broker that serves the other omp 18 sessions.
 

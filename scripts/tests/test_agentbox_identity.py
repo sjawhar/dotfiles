@@ -15,7 +15,7 @@ class AgentboxIdentity(unittest.TestCase):
         self.addCleanup(self.fixture.tearDown)
 
     def test_explicit_host_identity_is_short_and_connection_settings_stay_profile_owned(self) -> None:
-        for host in ("sami-devbox", "sami-rocqperf.tail12ec1c.ts.net"):
+        for host in ("devbox", "build-a.example.ts.net"):
             with self.subTest(host):
                 self.fixture.env["AGENTBOX_HOST"] = host
                 self.fixture.env["ENVOY_MACHINE_ID"] = "agentbox-stale-id"
@@ -25,8 +25,8 @@ class AgentboxIdentity(unittest.TestCase):
                 self.assertFalse(names & set(envoy_tests.ENVOY_VARS), values)
 
     def test_identity_defaults_to_the_launching_hostname(self) -> None:
-        envoy_tests.write_stub(self.fixture.root / "bin", "hostname", "echo sami-devbox.tail12ec1c.ts.net")
-        self.assertIn("ENVOY_MACHINE_ID=sami-devbox", self.fixture.box_env("omp"))
+        envoy_tests.write_stub(self.fixture.root / "bin", "hostname", "echo devbox.example.ts.net")
+        self.assertIn("ENVOY_MACHINE_ID=devbox", self.fixture.box_env("omp"))
 
 
 if __name__ == "__main__":

@@ -3,8 +3,10 @@
 old query keys of a prefix-only edit are refused, a read at one cut sends `as_of` only where
 the table declares it, each read at one cut uses the members its reader keeps a row by, `missing` names each call that
 an OpenAPI document does not serve and what it declares of the reads at one cut, a parameter by `$ref` is resolved or
-refused, and `capture` reads the document it is given. No test reads a network: each document is built in the test,
-and `capture` reads a fake production on 127.0.0.1."""
+refused, a split document is assembled as its repository assembles it, and `capture` refuses to run without a full
+commit SHA, reads the document at that commit or the one it is given, and reads no Dispatch server. No test reads a
+network: each document is built in the test, `capture` fetches from a git repository built in the test, and
+DISPATCH_URL names a server on 127.0.0.1 that records each request."""
 
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -22,6 +25,7 @@ import threading
 import unittest
 import urllib.parse
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,26 +72,53 @@ def document(table: list[dict]) -> dict:
     return {"openapi": "3.1.0", "info": {"title": "routes.json", "version": "0"}, "paths": paths}
 
 
-class FakeProduction(http.server.BaseHTTPRequestHandler):
-    """The two reads of production that `capture` makes with no credential: GET /api/v2, an index of two routes, and
-    GET /healthz, a commit."""
-    INDEX = [{"method": "POST", "path": "/api/v2/issues/{key}/comments"}, {"method": "GET", "path": "/api/v2/issues"}]
-    COMMIT = "f6e96953" + "0" * 32
+class Recorder(http.server.BaseHTTPRequestHandler):
+    """A Dispatch server that `capture` must not read: it records each request in HITS and answers 404."""
+    hits: list[str] = []
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        answers = {"/api/v2": {"items": self.INDEX, "total": len(self.INDEX)}, "/healthz": {"commit": self.COMMIT}}
-        if self.path not in answers:
-            self.send_error(404)
-            return
-        data = json.dumps(answers[self.path]).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.hits.append(f"GET {self.path}")
+        self.send_error(404)
+
+
+GIVEN_PATHS: dict[str, Any] = {
+    "/api/v2/issues": {"get": {"parameters": [{"name": "project", "in": "query"}, {"name": "limit", "in": "query"}]}},
+    "/api/v2/issues/{key}/comments": {"parameters": [{"name": "key", "in": "path", "required": True}],
+                                      "post": {"parameters": [{"$ref": "#/components/parameters/Session"}]}},
+    "/api/v2/_test/reset": {"post": {"parameters": [{"name": "all", "in": "query"}]}}}
+GIVEN: dict[str, Any] = {"openapi": "3.1.0", "info": {"title": "given", "version": "0"}, "paths": GIVEN_PATHS,
+                         "components": {"parameters": {"Session": {"name": "session", "in": "query"}},
+                                        "schemas": {"Note": {"description": "a <b> & c"}}}}
+GIVEN_ROUTES = [{"method": "GET", "path": "/api/v2/issues", "query": ["limit", "project"]},
+                {"method": "POST", "path": "/api/v2/issues/{key}/comments", "query": ["session"]}]
+LATER: dict[str, Any] = {**GIVEN, "paths": {
+    **GIVEN_PATHS, "/api/v2/projects": {"get": {"parameters": [{"name": "offset", "in": "query"}]}}}}
+LATER_ROUTES = [*GIVEN_ROUTES, {"method": "GET", "path": "/api/v2/projects", "query": ["offset"]}]
+COMMIT = "f6e96953" + "0" * 32
+
+
+def split(document: dict[str, Any], directory: Path) -> Path:
+    """DOCUMENT written into DIRECTORY as cybermonklabs/legion splits it: metadata.json, paths/<path>.json and
+    components/<section>/<name>.json, each name percent-encoded."""
+    sections: dict[str, dict[str, object]] = document.get("components", {})
+    paths: dict[str, object] = document["paths"]
+    directory.mkdir(parents=True)
+    meta = {"openapi": document["openapi"], "info": document["info"], "paths": {},
+            "components": dict.fromkeys(sections, {})}
+    _ = (directory / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    for place, members in [(Path("paths"), paths), *((Path("components", s), m) for s, m in sections.items())]:
+        (directory / place).mkdir(parents=True)
+        for name, value in members.items():
+            entry = directory / place / f"{urllib.parse.quote(name, safe='')}.json"
+            _ = entry.write_text(json.dumps(value, indent=2) + "\n")
+    return directory
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
 class RouteTable(unittest.TestCase):
@@ -236,37 +267,175 @@ class RouteTable(unittest.TestCase):
             self.assertIn(named, str(e.exception))
 
 
+PROXIES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+
+
 class Capture(unittest.TestCase):
-    def test_capture_reads_the_document_it_is_given(self) -> None:
-        """With --document, capture reads the loopback server's index and /healthz and the document in that file,
-        records its routes, query keys, commit and file sha256, and runs no command."""
-        given = {"openapi": "3.1.0", "info": {"title": "given", "version": "0"}, "paths": {
-            "/api/v2/issues": {"get": {"parameters": [{"name": "project", "in": "query"},
-                                                      {"name": "limit", "in": "query"}]}},
-            "/api/v2/issues/{key}/comments": {"parameters": [{"name": "key", "in": "path", "required": True}],
-                                              "post": {"parameters": [{"name": "session", "in": "query"}]}},
-            "/api/v2/projects": {"get": {"parameters": [{"name": "offset", "in": "query"}]}}}}
-        want = [{"method": "GET", "path": "/api/v2/issues", "query": ["limit", "project"]},
-                {"method": "POST", "path": "/api/v2/issues/{key}/comments", "query": ["session"]}]
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProduction)
+    """`capture` with DISPATCH_URL naming a Recorder on 127.0.0.1, a `gh` first on PATH that records each run and
+    fails, git kept from the caller's configuration and from every transport but the file one, and routes.json in a
+    scratch directory."""
+
+    tmp: Path = Path()
+    gh_log: Path = Path()
+    routes: Path = Path()
+
+    def setUp(self) -> None:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = {"DISPATCH_URL": f"http://127.0.0.1:{server.server_port}/", "no_proxy": "127.0.0.1"}
-        try:
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env), \
-                    mock.patch.object(dispatch_v2_routes, "ROUTES", Path(tmp, "routes.json")) as routes:
-                path = Path(tmp, "dispatch-openapi-v2.json")
-                path.write_text(json.dumps(given, indent=2))
-                sha = hashlib.sha256(path.read_bytes()).hexdigest()
-                with contextlib.redirect_stdout(io.StringIO()), \
-                        mock.patch("subprocess.run", side_effect=AssertionError("capture ran a command")) as run:
-                    self.assertEqual(dispatch_v2_routes.main(["capture", "--document", str(path)]), 0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name)
+        (self.tmp / "bin").mkdir()
+        self.gh_log = self.tmp / "gh.log"
+        gh = self.tmp / "bin" / "gh"
+        _ = gh.write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(self.gh_log))}\nexit 1\n')
+        gh.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k.lower() not in PROXIES}
+        env |= {"PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+                "DISPATCH_URL": f"http://127.0.0.1:{server.server_port}/", "no_proxy": "127.0.0.1",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file",
+                "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com"}
+        self.routes = self.tmp / "routes.json"
+        for patch in (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(dispatch_v2_routes, "ROUTES", self.routes)):
+            _ = patch.start()
+            self.addCleanup(patch.stop)
+
+    def capture(self, *args: str) -> tuple[object, str]:
+        """main(["capture", *ARGS]): its exit status or what it raised, and what it wrote to stderr. Recorder.hits
+        then holds the requests of this call alone."""
+        Recorder.hits.clear()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            try:
+                outcome = dispatch_v2_routes.main(["capture", *args])
+            except (SystemExit, Exception) as e:
+                outcome = e
+        return outcome, err.getvalue()
+
+    def assert_read_neither_dispatch_nor_gh(self) -> None:
+        self.assertEqual(Recorder.hits, [], "capture read DISPATCH_URL")
+        self.assertEqual(self.gh_log.read_text() if self.gh_log.exists() else "", "", "capture ran gh")
+
+    def test_capture_refuses_to_run_without_a_full_commit_sha(self) -> None:
+        """capture without --commit, with --document alone, or with a ref name or a short SHA for --commit exits 2
+        before it reads anything."""
+        document = self.tmp / "dispatch-openapi-v2.json"
+        _ = document.write_text(json.dumps(GIVEN))
+        required = "the following arguments are required: --commit"
+        for args, reason in (((), required), (("--document", str(document)), required),
+                             (("--commit", "main"), "'main' is not a full commit SHA"),
+                             (("--commit", COMMIT[:8]), f"'{COMMIT[:8]}' is not a full commit SHA"),
+                             (("--commit", COMMIT.upper()), "is not a full commit SHA")):
+            with self.subTest(args=args):
+                outcome, err = self.capture(*args)
+                self.assert_read_neither_dispatch_nor_gh()
+                self.assertEqual((type(outcome), getattr(outcome, "code", None)), (SystemExit, 2), err)
+                self.assertIn(reason, err)
+        self.assertFalse(self.routes.exists())
+
+    def test_capture_reads_the_document_at_the_commit(self) -> None:
+        """Without --document, capture fetches the commit it names from REPOSITORY and reads its document: assembled
+        from the split directory at one commit, the committed file at a later one. It records that commit and the
+        document's sha256 and leaves out /api/v2/_test/*."""
+        repo = self.tmp / "legion"
+        file = repo / dispatch_v2_routes.DOCUMENT
+        directory = split(GIVEN, file.with_suffix(""))
+        _ = git(repo, "init", "-q")
+        _ = git(repo, "config", "uploadpack.allowFilter", "true")
+        _ = git(repo, "add", "-A")
+        _ = git(repo, "commit", "-q", "-m", "the document, split")
+        first = git(repo, "rev-parse", "HEAD"), dispatch_v2_routes.assemble(directory), GIVEN_ROUTES
+        _ = git(repo, "rm", "-q", "-r", str(directory))
+        file.parent.mkdir(parents=True, exist_ok=True)
+        _ = file.write_text(json.dumps(LATER, indent=2) + "\n")
+        _ = git(repo, "add", "-A")
+        _ = git(repo, "commit", "-q", "-m", "the document, one file")
+        later = git(repo, "rev-parse", "HEAD"), file.read_bytes(), LATER_ROUTES
+        with mock.patch.object(dispatch_v2_routes, "REPOSITORY", str(repo)):
+            for commit, data, want in (first, later):
+                with self.subTest(commit=commit):
+                    outcome, err = self.capture("--commit", commit)
+                    self.assert_read_neither_dispatch_nor_gh()
+                    self.assertEqual(outcome, 0, err)
+                    self.assertEqual(json.loads(self.routes.read_text()),
+                                     {"commit": commit, "document_sha256": hashlib.sha256(data).hexdigest(),
+                                      "routes": want})
+
+    def test_capture_reads_the_document_it_is_given(self) -> None:
+        """With --document, capture reads the document at that path, a file or a split directory, records the commit
+        it names and the document's sha256, and runs no command."""
+        file = self.tmp / "dispatch-openapi-v2.json"
+        _ = file.write_text(json.dumps(GIVEN, indent=2))
+        directory = split(GIVEN, self.tmp / "split")
+        for name, path in (("file", file), ("split directory", directory)):
+            with self.subTest(name), \
+                    mock.patch("subprocess.run", side_effect=AssertionError("capture ran a command")) as run:
+                outcome, err = self.capture("--commit", COMMIT, "--document", str(path))
+                self.assert_read_neither_dispatch_nor_gh()
+                self.assertEqual(outcome, 0, err)
                 run.assert_not_called()
-                written = json.loads(routes.read_text())
-                self.assertEqual(written, {"commit": FakeProduction.COMMIT, "read_at": written["read_at"],
-                                           "document_sha256": sha, "routes": want})
-        finally:
-            server.shutdown()
-            server.server_close()
+                data = file.read_bytes() if path == file else dispatch_v2_routes.assemble(directory)
+                self.assertEqual(json.loads(self.routes.read_text()),
+                                 {"commit": COMMIT, "document_sha256": hashlib.sha256(data).hexdigest(),
+                                  "routes": GIVEN_ROUTES})
+
+
+ASSEMBLED = "\n".join([
+    '{',
+    '  "openapi": "3.1.0",',
+    '  "info": {',
+    '    "title": "Dispatch é",',
+    '    "version": "0"',
+    '  },',
+    '  "paths": {',
+    '    "/api/v2/a": {',
+    '      "get": {}',
+    '    },',
+    '    "/api/v2/b": {"post": {"description": "x \\u003c y \\u0026 z \\u003e w"}}',
+    '  },',
+    '  "components": {',
+    '    "schemas": {',
+    '      "Note": {"description": "line\\u2028sep"}',
+    '    },',
+    '    "x-refusal-codes": {}',
+    '  }',
+    '}',
+    '',
+])
+
+
+class Assemble(unittest.TestCase):
+    def test_a_split_document_is_assembled_as_its_repository_assembles_it(self) -> None:
+        """assemble keeps each entry's text without its trailing white space, sorts paths and components by name,
+        indents each level two spaces deeper, writes a section with no entry as {}, and escapes <, > and & and the
+        JavaScript line separators. It refuses a file that is not .json and a section that metadata.json does not
+        name."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "paths").mkdir()
+            (root / "components" / "schemas").mkdir(parents=True)
+            _ = (root / "metadata.json").write_text(json.dumps({
+                "openapi": "3.1.0", "info": {"title": "Dispatch é", "version": "0"}, "paths": {},
+                "components": {"schemas": {}, "x-refusal-codes": {}}}))
+            _ = (root / "paths" / "%2Fapi%2Fv2%2Fb.json").write_text('{"post": {"description": "x < y & z > w"}}\n\n')
+            _ = (root / "paths" / "%2Fapi%2Fv2%2Fa.json").write_text('{\n  "get": {}\n}\n')
+            _ = (root / "components" / "schemas" / "Note.json").write_text('{"description": "line\u2028sep"}',
+                                                                           encoding="utf-8")
+            self.assertEqual(dispatch_v2_routes.assemble(root).decode(), ASSEMBLED)
+            for stray, reason in (("paths/notes.txt", "not a .json file"),
+                                  ("components/other/X.json", "of a section that")):
+                with self.subTest(stray):
+                    (root / stray).parent.mkdir(exist_ok=True)
+                    _ = (root / stray).write_text("{}")
+                    with self.assertRaises(SystemExit) as e:
+                        _ = dispatch_v2_routes.assemble(root)
+                    self.assertIn(f"{root / stray}: ", str(e.exception))
+                    self.assertIn(reason, str(e.exception))
+                    (root / stray).unlink()
 
 
 if __name__ == "__main__":

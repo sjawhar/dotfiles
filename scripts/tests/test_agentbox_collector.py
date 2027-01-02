@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The end of a box deletes everything in it, and the collector deletes what a box left
-(scripts/agentbox, dispatch://INFRA-1720 R8).
+(scripts/agentbox, review round 8).
 
-Sami, dispatch://INFRA-1720/ask/16322992: the end of a box deletes everything in it. Before this
+Sami's decision: the end of a box deletes everything in it. Before this
 change close_box copied the files a session wrote in the box's home to
 ~/.local/state/agentbox/box-homes/ and put them into the session's next box, kept the whole box
 directory when a clone held work no remote had or the copy failed, and removed the container
@@ -470,6 +470,8 @@ exit "$rc"''')
         write_stub(dot / "scripts", "on-google-vm", "exit 1")
         write_stub(dot / "scripts", "omp-session-live", "exit 1")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (dot / "scripts").mkdir(parents=True, exist_ok=True)
+        (dot / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         secretsd = self.root / "secretsd.sock"
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -696,7 +698,7 @@ exit "$rc"''')
         box left too, with its inner Docker store in its anonymous volume: a box whose files went
         while its container stayed (any box closed between 72f17697, 2026-11-07, and this change
         whose `docker rm` failed), or one whose files a person removed. The end of a box deletes
-        everything in it (Sami, dispatch://INFRA-1720/ask/16322992), so the collector removes such
+        everything in it (Sami's decision), so the collector removes such
         a container, with its volume and after its exit row, once it ended more than an hour ago;
         it judges the hour by the container's end, since it has no file to judge it by."""
         box = "agentbox-0000000000f6"
@@ -1102,8 +1104,8 @@ exit "$rc"''')
         namespace is a container's, and the manager is known by its own cgroup: those two are not
         counted, and the pass names them. Any other hidden process of this user can stand in a box's
         directory (a `newgrp docker` shell has other gids, a program with file capabilities holds
-        capabilities the user lacks), so it keeps every box that pass (review of 2d9f544f,
-        dispatch://INFRA-1720/comment/19550300)."""
+        capabilities the user lacks), so it keeps every box that pass (review of
+        2d9f544f)."""
         def field(name, edit):
             return lambda lines: [edit(line) if line.startswith(name + ":") else line for line in lines]
 

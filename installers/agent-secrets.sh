@@ -16,7 +16,25 @@ if [ ! -x "$HELPER_BIN" ]; then
     exit 0
 fi
 version="$(basename "$HELPER_MISE_DIR")"
-installed="${version} $(cat "$UNIT_SRC" "${DOTFILES_DIR}/agent-secrets/agent-secrets-helper" "${DOTFILES_DIR}/agent-secrets/broker.env" | sha256sum | cut -d' ' -f1)"
+# shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
+. "${DOTFILES_DIR}/scripts/overlay-env.sh"
+# The broker URL the helper's unit reads: env.local's, else the overlay's env.sh. The unit never
+# reads this shell's AGENT_SECRETS_URL, so a caller's value does not count here, as a caller's
+# value never installed the helper before (installers/agent-secrets-local.sh skips it too).
+# shellcheck disable=SC2016
+broker_url="$(env -u AGENT_SECRETS_URL bash -c '. "$1" >/dev/null 2>&1; printf "%s" "${AGENT_SECRETS_URL-}"' agent-secrets-url "${CONF_DIR}/env.local" 2>/dev/null)" || broker_url=""
+if [ -z "$broker_url" ]; then
+    broker_url="$(dotfiles_overlay_value AGENT_SECRETS_URL)" || broker_url=""
+fi
+if [ -z "$broker_url" ]; then
+    dotfiles_overlay_missing "agent-secrets: the helper is not installed or changed. AGENT_SECRETS_URL, the broker it signs for, is set by neither ~/.config/agent-secrets/env.local nor the overlay's env.sh. The address"
+    exit 1
+fi
+# The marker hashes the overlay's URL, as it hashed the committed broker.env it replaces: a new
+# overlay URL restarts the helper under the same rules as a new unit, and an env.local edit does
+# not (a restart revokes grants; scripts/tests/test_agent_secrets_local.py, test_i).
+overlay_url="$(dotfiles_overlay_value AGENT_SECRETS_URL)" || overlay_url=""
+installed="${version} $({ cat "$UNIT_SRC" "${DOTFILES_DIR}/agent-secrets/agent-secrets-helper"; printf '%s\n' "$overlay_url"; } | sha256sum | cut -d' ' -f1)"
 mkdir -p "${HOME}/.config/systemd/user" "$CONF_DIR"
 chmod 700 "$CONF_DIR"
 ensure_link "$UNIT_SRC" "$UNIT_DST"

@@ -60,7 +60,7 @@ case "$1 ${2:-}" in
         fi
         if [[ -n "${STUB_ENROLL_REFUSED:-}" ]]; then
             echo "mise agent-secrets@legion-envoy-v9.9.9 [1/3] download agent-secrets-amd64.tar.gz" >&2
-            echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod's owner is not a member of its namespace's roster group now: the roster group engineering@theorem.dev of the namespace \"engineering\" does not list nobody-x@theorem.dev (the owner of the pod engineering/agent-session-x); asked https://broker.example" >&2
+            echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod's owner is not a member of its namespace's roster group now: the roster group engineering@example.com of the namespace \"engineering\" does not list nobody-x@example.com (the owner of the pod engineering/agent-session-x); asked https://broker.example" >&2
             exit 1
         fi
         if [[ -n "${STUB_ENROLL_RATE_LIMITED:-}" ]] && (( $(wc -l <"$STUB_ROOT/enrolls") <= STUB_ENROLL_RATE_LIMITED )); then
@@ -100,7 +100,7 @@ def pod_token(subject: str, pod: str = "agent-session-x") -> str:
     - and _, the two letters it does not share with base64, so the claims carry both."""
     claims = {
         "aud": ["agent-secrets"],
-        "iss": "https://container.googleapis.com/v1/projects/theorem-agent-infra/locations/us-central1/clusters/theorem-us-central1",
+        "iss": "https://container.googleapis.com/v1/projects/example-project/locations/us-central1/clusters/example-cluster-1",
         "sub": subject,
         "kubernetes.io": {"namespace": subject.split(":")[2], "pod": {"name": pod, "uid": "5a1d"}},
         "jti": "~~~~~~~~~?????????",
@@ -342,8 +342,8 @@ class PodHelper(unittest.TestCase):
         )
 
     def test_a_role_pod_enrolls_itself_and_starts_no_machine_login(self) -> None:
-        """The token names the account agent-session of a role namespace, engineering or research
-        (INFRA-9191 S30): the session enrolls the pod into its key dir with no --service (the broker
+        """The token names the account agent-session of a role namespace, engineering or research:
+        the session enrolls the pod into its key dir with no --service (the broker
         reads the person from the pod's owner label) and with AGENT_SECRETS_PROJECTS as --projects
         where it is set, and the agent keeps that key dir. No helper starts, login-status is never
         asked, and no machine login waits for Sami."""
@@ -393,7 +393,7 @@ class PodHelper(unittest.TestCase):
 
     def test_another_account_keeps_the_helper_and_says_why(self) -> None:
         """A box account's pod, which mounts its token where a role pod does, and a person's own
-        account of the previous design (person-<name>, which INFRA-4518's design version 8 removed):
+        account of the previous design (person-<name>, which a later design removed):
         no enrollment, and the helper, with no machine login filed, after one line naming the
         account."""
         self.helper_answers("issued")
@@ -487,7 +487,7 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(
             result.stderr.splitlines()[0],
             self.not_enrolled(
-                f'agent-secrets enroll --pod as {subject} exited 1: agent-secrets enroll --pod: this pod (account {subject}, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod\'s owner is not a member of its namespace\'s roster group now: the roster group engineering@theorem.dev of the namespace "engineering" does not list nobody-x@theorem.dev (the owner of the pod engineering/agent-session-x); asked https://broker.example'
+                f'agent-secrets enroll --pod as {subject} exited 1: agent-secrets enroll --pod: this pod (account {subject}, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod\'s owner is not a member of its namespace\'s roster group now: the roster group engineering@example.com of the namespace "engineering" does not list nobody-x@example.com (the owner of the pod engineering/agent-session-x); asked https://broker.example'
             ),
         )
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
@@ -499,8 +499,8 @@ class PodHelper(unittest.TestCase):
     )
 
     def test_a_rate_limited_enroll_keeps_the_enrollment_the_pod_start_wrote(self) -> None:
-        """The pod's start enrolls its key dir before omp starts (agent-infra sessions/workload's
-        roleBrokerStep) and renews it. When this second enroll gets the broker's 429, the agent keeps
+        """The pod's start enrolls its key dir before omp starts (the session
+        workload's broker step) and renews it. When this second enroll gets the broker's 429, the agent keeps
         that enrollment: no retry, no helper, no registration, and one line says so. Before, the
         agent fell to the pod's helper, which holds no machine login, and every broker call of the
         session failed."""
@@ -863,7 +863,7 @@ exec /usr/bin/stat "$@"
     def test_both_wrappers_a_box_runs_refuse_envoy_without_its_enrollment(self) -> None:
         """A box's omp runs through two copies of this wrapper: the host checkout's, which
         scripts/agent-session execs, then the box image's /opt/sami/dotfiles copy, which the image's
-        omp-real execs with DOTFILES_DIR=/opt/sami/dotfiles (theorem-labs/sami devpods/omp-real).
+        omp-real execs with DOTFILES_DIR=/opt/sami/dotfiles (that omp-real comes from the private overlay).
         agentbox/Dockerfile installs this tree's file as that copy (test_agentbox_image_wrapper.py),
         so the second wrapper here is this file too. A missing key and a missing enrollment: the
         first copy refuses, the second passes the refusal on, and no helper starts. The enrolled

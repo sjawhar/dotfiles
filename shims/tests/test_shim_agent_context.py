@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The agent test the identity shims share (INFRA-1538, INFRA-4089).
+"""The agent test the identity shims share.
 
 `shims/az`, `gcloud`, `gh`, `git`, `jj` and `tmux` each hold a copy of `agent_context`. The copies
 are kept identical by hand (there is no sourced library in `shims/`), so the first test here
@@ -12,14 +12,14 @@ and the marker lists other shim tests strip from their environment: a grep for a
 the list finds them all. This file checks each marker in `MARKERS` against the copies only.
 
 A command that arrives over SSH in a session with no controlling terminal is an agent's: on
-2026-11-07 an agent's `ssh sami-devbox az account show` ran as Sami@Theorem.dev, because the shim
+2026-11-07 an agent's `ssh devbox az account show` ran as Sami's own login, because the shim
 saw no session marker and took the call for a person's. The session decides, not the command's own
 stdin and not `SSH_TTY` alone: a person's session has a terminal — sshd's for an interactive login,
 tmux's for every pane — and every process of it has that terminal, so `echo x | gh …` in a
 person's shell, and git handing a credential helper its request down a pipe, stay the person's. On
 2026-11-17 a pane of a tmux server started before `.tmux.conf` carried `SSH_TTY` held
-`SSH_CONNECTION` and no `SSH_TTY`, and Sami's own `gh auth status` there was routed as an agent's
-(dispatch://INFRA-4089). `AGENT_SHIM_PERSON=1` is the person's escape; it does not turn off the
+`SSH_CONNECTION` and no `SSH_TTY`, and Sami's own `gh auth status` there was routed as an agent's.
+`AGENT_SHIM_PERSON=1` is the person's escape; it does not turn off the
 session markers, which still mean an agent, terminal or not.
 """
 
@@ -172,7 +172,7 @@ UPDATE_ENVIRONMENT = "set -ga update-environment \" SSH_TTY\""
 
 @unittest.skipUnless(TMUX, "tmux is not installed")
 class TmuxPanes(unittest.TestCase):
-    """What a pane of a real tmux server is taken for (round 3 of INFRA-1538).
+    """What a pane of a real tmux server is taken for (third review round).
 
     A pane takes the SERVER's environment, never the environment of whoever asked for the pane,
     so nothing a tmux client holds reaches it by itself. Every case here drives a real server
@@ -335,7 +335,7 @@ class TmuxPanes(unittest.TestCase):
         """tmux expands `#{…}` and `#S`, `#T` and the rest in a run-shell argument AFTER this
         shim has quoted it, so a format value holding a quote — a server option, a window title
         any program can set — ended the sh -c word and the rest ran in tmux's own unmarked
-        shell (round 6 of INFRA-1538). Every `#` is doubled before quoting; tmux turns `##`
+        shell (sixth review round). Every `#` is doubled before quoting; tmux turns `##`
         back into `#`, and nothing is expanded."""
         self.start_server(self.person_env)
         sentinel = self.dir / "escaped.txt"

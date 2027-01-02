@@ -138,10 +138,10 @@ class GhAliasExpansion(BoundedTestCase):
         git.mkdir()
         _ = (git / "config").write_text("[gh-app]\n\thost-profile = agent\n")
         for configured, owner, argv in ((True, "cybermonklabs", ["pr", "list", "-R", "cybermonklabs/legion"]),
-                                        (False, "theorem-labs", ["legion-prs"])):
+                                        (False, "example-org", ["legion-prs"])):
             with self.subTest(configured=configured):
                 self.aliases("gh", configured)
-                result, calls = self.gh(self.base, "legion-prs")
+                result, calls = self.gh({**self.base, "GH_DEFAULT_OWNER": "example-org"}, "legion-prs")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls, [(f"ghs_{owner}", argv)])
 

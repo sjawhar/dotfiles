@@ -2,20 +2,27 @@
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=scripts/overlay-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/overlay-env.sh"
 
 GCLOUD_SDK_VERSION=589.0.0
 GCLOUD_SDK_SHA256=f865da648f6fdae2015abb5b32eaa0eb10520e88f0ca735cfb33795868c8d26f
 GCLOUD_SDK_ROOT="$HOME/.gcloud"
 GCLOUD_SDK_BIN="$GCLOUD_SDK_ROOT/google-cloud-sdk/bin/gcloud"
-KUBE_PROJECT=theorem-agent-infra
-KUBE_CLUSTERS=(
-    "dispatch us-west1"
-    "grade-us-west1 us-west1-b grade-us-west1.config"
-    "theorem-us-central1 us-central1"
-    "theorem-multikueue us-central1"
-)
-KUBE_DEFAULT_CONTEXT="gke_${KUBE_PROJECT}_us-west1_dispatch"
-KUBE_DNS_CLUSTERS=(theorem-us-central1 theorem-multikueue)
+
+# The work clusters come from the private overlay's env.sh, and a value the caller exports wins:
+#   KUBE_PROJECT          the project of every cluster
+#   KUBE_CLUSTERS         ";"-joined entries "<cluster> <location> [<file under ~/.kube>]"
+#   KUBE_DEFAULT_CONTEXT  the current context of a kubeconfig that has none
+#   KUBE_DNS_CLUSTERS     space-joined clusters whose context names the DNS endpoint (may be empty)
+# work_value NAME: print NAME's value; status 1 when neither the caller nor env.sh sets it.
+work_value() {
+    if [[ -n "${!1:-}" ]]; then
+        printf '%s' "${!1}"
+    else
+        dotfiles_overlay_value "$1"
+    fi
+}
 
 DOCKER_REGISTRIES=(
     us-central1-docker.pkg.dev
@@ -75,9 +82,26 @@ if "$(dirname "${BASH_SOURCE[0]}")/../scripts/on-google-vm"; then
     fi
 fi
 
+unset_names=()
+kube_project="$(work_value KUBE_PROJECT)" || kube_project=""
+[[ -n "$kube_project" ]] || unset_names+=(KUBE_PROJECT)
+kube_clusters_value="$(work_value KUBE_CLUSTERS)" || kube_clusters_value=""
+[[ -n "$kube_clusters_value" ]] || unset_names+=(KUBE_CLUSTERS)
+kube_default_context="$(work_value KUBE_DEFAULT_CONTEXT)" || kube_default_context=""
+[[ -n "$kube_default_context" ]] || unset_names+=(KUBE_DEFAULT_CONTEXT)
+kube_dns_value="$(work_value KUBE_DNS_CLUSTERS)" || unset_names+=(KUBE_DNS_CLUSTERS)
+# The work kube contexts only add to the public install above (the SDK and Docker's credential
+# helpers): without them, say so once and exit 0, so devbox/install.sh (set -e) runs its later steps.
+if ((${#unset_names[@]})); then
+    dotfiles_overlay_missing "gcloud-sdk: the SDK is installed, and no kube context was written. The work cluster list ($(IFS=,; echo "${unset_names[*]}"))"
+    exit 0
+fi
+IFS=';' read -ra kube_clusters <<<"$kube_clusters_value"
+read -ra kube_dns_clusters <<<"${kube_dns_value:-}"
+
 dns_cluster() {
     local named
-    for named in "${KUBE_DNS_CLUSTERS[@]}"; do
+    for named in ${kube_dns_clusters[@]+"${kube_dns_clusters[@]}"}; do
         [[ "$named" != "$1" ]] || return 0
     done
     return 1
@@ -103,7 +127,7 @@ write_kubeconfig() {
     ! dns_cluster "$cluster" || endpoint=(--dns-endpoint)
     one="$(mktemp -d)"
     KUBECONFIG="$one/config" PATH="$GCLOUD_SDK_ROOT/google-cloud-sdk/bin:$PATH" \
-        "$GCLOUD_SDK_BIN" container clusters get-credentials "$cluster" --location "$location" --project "$KUBE_PROJECT" "${endpoint[@]}"
+        "$GCLOUD_SDK_BIN" container clusters get-credentials "$cluster" --location "$location" --project "$kube_project" "${endpoint[@]}"
     mkdir -p "$(dirname "$file")"
     install -m 600 "$one/config" "$file"
     rm -rf "$one"
@@ -113,9 +137,14 @@ write_kubeconfig() {
 kubeconfig="${KUBECONFIG:-$HOME/.kube/config}"
 mkdir -p "$HOME/.kube"
 [[ -d "$HOME/.kube/config.d" ]] || mkdir -m 700 "$HOME/.kube/config.d"
-for entry in "${KUBE_CLUSTERS[@]}"; do
+for entry in "${kube_clusters[@]}"; do
     read -r cluster location named <<<"$entry"
-    context="gke_${KUBE_PROJECT}_${location}_${cluster}"
+    [[ -n "$cluster" ]] || continue
+    if [[ -z "$location" ]]; then
+        echo "gcloud-sdk: KUBE_CLUSTERS entry '$entry' names no location; skipped" >&2
+        continue
+    fi
+    context="gke_${kube_project}_${location}_${cluster}"
     own="$HOME/.kube/config.d/$cluster"
     write_kubeconfig "$own" "$cluster" "$location" "$context"
     if [[ -n "$named" ]]; then
@@ -143,6 +172,6 @@ for entry in "${KUBE_CLUSTERS[@]}"; do
     echo "gcloud-sdk: kubectl context $context added to $kubeconfig"
 done
 if [[ -z "$(KUBECONFIG="$kubeconfig" kubectl config current-context 2>/dev/null || true)" ]]; then
-    KUBECONFIG="$kubeconfig" kubectl config use-context "$KUBE_DEFAULT_CONTEXT" >/dev/null
-    echo "gcloud-sdk: kubectl current context $KUBE_DEFAULT_CONTEXT"
+    KUBECONFIG="$kubeconfig" kubectl config use-context "$kube_default_context" >/dev/null
+    echo "gcloud-sdk: kubectl current context $kube_default_context"
 fi

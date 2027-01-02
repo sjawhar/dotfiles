@@ -5,7 +5,7 @@
 
 **Goal:** the dotfiles Envoy stack deploys every listener through Legion's
 `envoy-infra:host:Listener` component, with no diff to the running listeners. This laptop's
-Theorem-profile sessions use Theorem's hub directly, so the stack runs no Theorem listener.
+work-profile sessions use the company's hub directly, so the stack runs no work listener.
 
 **Architecture:** one Pulumi project and stack, `envoy/` `prod`. It keeps its machines, and it
 replaces `services.ts`, `images.ts` and `watchdog.ts` with one `host.Listener` per machine. Each
@@ -18,8 +18,8 @@ generated Node SDK, Pulumi CLI 3.268.0 (pinned in `mise.toml`), bash, Python `un
 
 **Specs:** Legion's `docs/plans/2026-10-14-envoy-infra-design.md` and its plan
 `docs/plans/2026-10-14-envoy-infra-plan.md` (sjawhar/legion#1946), which define the component's
-inputs. Theorem's `theorem-labs/agent-infra` `docs/specs/envoy.md` and its plan
-`docs/plans/2026-10-14-envoy-plan.md`, which run the hub that Theorem-profile sessions use.
+inputs. The company's own Envoy spec and plan, in its infrastructure repository, which run the hub that
+work-profile sessions use.
 
 ## Global constraints
 
@@ -35,9 +35,9 @@ inputs. Theorem's `theorem-labs/agent-infra` `docs/specs/envoy.md` and its plan
   applied from the devbox, and `laptop`, applied from the laptop, which Sami ruled on 2026-10-18
   should apply its own listener. A machine with no `sshHost` uses the Docker socket of whoever runs
   Pulumi, so each stack holds only the machines its own runner can reach.
-- This repository is public: Theorem's tailnet name and its hub's addresses never appear in it.
-- Per-machine files (`~/.omp/profiles/theorem/agent/envoy.json`,
-  `~/.dotfiles/.claude-profiles/theorem/envoy.json`) are written on the machine and never
+- This repository is public: the company's tailnet name and its hub's addresses never appear in it.
+- Per-machine files (`~/.omp/profiles/<work profile>/agent/envoy.json`,
+  `~/.dotfiles/.claude-profiles/<work profile>/envoy.json`) are written on the machine and never
   committed.
 - No credential goes in an argv or a persistent environment. Secret values travel by stdin or by
   file.
@@ -48,9 +48,9 @@ inputs. Theorem's `theorem-labs/agent-infra` `docs/specs/envoy.md` and its plan
 
 - **D1. The state stays where the project keeps it today: the S3 backend `envoy/Pulumi.yaml`
   names**, for both stacks.
-- **D2. Theorem-profile sessions on this laptop talk to Theorem's hub directly** (decided
-  2026-10-17, once Sami had put the laptop on Theorem's tailnet). The hub runs Envoy's listener and
-  admits sessions that hold no credential (sjawhar/legion#1974), so this stack runs no Theorem
+- **D2. Work-profile sessions on this laptop talk to the company's hub directly** (decided
+  2026-10-17, once Sami had put the laptop on the company's tailnet). The hub runs Envoy's listener and
+  admits sessions that hold no credential (sjawhar/legion#1974), so this stack runs no work
   listener and `envoy-nats-seed` keeps one source.
 - **D3. The per-machine `envoy.json` files are written by one documented command**, the way
   `~/.config/legion/envoy.json` was written, not by an installer.
@@ -58,7 +58,7 @@ inputs. Theorem's `theorem-labs/agent-infra` `docs/specs/envoy.md` and its plan
   (`:14-26`), webhook ingress runs elsewhere (the stack's own comment), and Legion's component
   offers none in this version.
 - **D5. The Pulumi CLI is pinned at 3.268.0 in `mise.toml`**, the version Legion's CI uses, with
-  natscli beside it. Both are pushed on their own (Task 2.0), because agent-infra needs them before
+  natscli beside it. Both are pushed on their own (Task 2.0), because the company's infrastructure repository needs them before
   slice 2 is done.
 - **D6. The watchdog branch is not exercised by this migration.** pulumi-command dials
   `<host>:22` as `root` (v1.2.1 `remote/connection.go:57,196`), so a watchdog for `sami@sami` or
@@ -78,7 +78,7 @@ Slice 2 runs from the devbox, which reaches the laptop's Docker over Trajectory'
 | Slice | Outcome someone can try | Blocked on |
 | --- | --- | --- |
 | 2 | `pulumi preview --stack prod` shows only the three listener components as creates; after `pulumi up`, all three listeners are unchanged and delivering | Legion slice 1 built (Task 2.2) and released (Task 2.3) |
-| 4b | Theorem-profile omp and `cld` sessions on this laptop message through Theorem's hub, with nothing deployed for them here | done 2026-10-17 |
+| 4b | Work-profile omp and `cld` sessions on this laptop message through the company's hub, with nothing deployed for them here | done 2026-10-17 |
 
 ---
 
@@ -195,25 +195,25 @@ Slice 2 runs from the devbox, which reaches the laptop's Docker over Trajectory'
 Applied 2026-10-15 18:57Z with `envoy-infra` v0.3.1: the preview planned `create: 3` (the three
 `host:Listener` components) and `same: 10`, and the update matched it. All three listeners kept
 their container ids and Task 2.1's creation times and answer `healthy`; the laptop's separate
-Theorem listener was untouched. A laptop session's message reached the Legion PO's session on the
+work listener was untouched. A laptop session's message reached the Legion PO's session on the
 devbox, and its reply came back.
 
 ---
 
-## Slice 4b: this laptop's Theorem-profile sessions
+## Slice 4b: this laptop's work-profile sessions
 
-Done 2026-10-17. The laptop is on Theorem's tailnet, and Theorem's hub serves Envoy's listener to
-sessions that hold no credential, so this laptop runs no Theorem listener and holds no Theorem
+Done 2026-10-17. The laptop is on the company's tailnet, and the company's hub serves Envoy's listener to
+sessions that hold no credential, so this laptop runs no work listener and holds no work
 seed.
 
-- [x] Both Theorem profiles' `envoy.json` files are written on the laptop with mode 0600 and never
-  committed: `~/.omp/profiles/theorem/agent/envoy.json` and
-  `~/.dotfiles/.claude-profiles/theorem/envoy.json`. Each has `dispatch` disabled, and an `envoy`
+- [x] Both work profiles' `envoy.json` files are written on the laptop with mode 0600 and never
+  committed: `~/.omp/profiles/<work profile>/agent/envoy.json` and
+  `~/.dotfiles/.claude-profiles/<work profile>/envoy.json`. Each has `dispatch` disabled, and an `envoy`
   section whose `url` is the hub listener's tailnet address on port 9020 and whose `natsUrls` is its
   NATS address on port 4222, with no `natsSeed` and no `token`.
-- [x] A Theorem-profile omp session started on the laptop with these files lists the sessions on
-  Theorem's hub, and a message it sent reached a session on another machine.
-- [x] The temporary Theorem listener the laptop ran on port 9021 (`envoy-listener-theorem-stopgap`)
+- [x] A work-profile omp session started on the laptop with these files lists the sessions on
+  the company's hub, and a message it sent reached a session on another machine.
+- [x] The temporary work listener the laptop ran on port 9021 (a stopgap container)
   is removed. A running session picks up the new file when it restarts.
 
 ---
@@ -230,7 +230,7 @@ seed.
 | --- | --- | --- | --- | --- | --- |
 | C1. `prod` preview creates only the three `host:Listener` components | 2 | infrastructure | the real `prod` stack on its S3 backend, run from the devbox with the branch plugin and then the released plugin | devbox instance role; the agent-tier passphrase | Tasks 2.2, 2.3 |
 | C2. All three listeners unchanged and delivering after `pulumi up` | 2 | infrastructure | the three hosts over Tailscale SSH; an Envoy message from the laptop to the devbox | same | Task 2.3, against Task 2.1's baseline |
-| C3. Theorem-profile sessions on the laptop message through Theorem's hub, invisible to the other organization's Envoy | 4b | infrastructure | a real Theorem-profile omp session on the laptop, on Theorem's tailnet | the hub's credential-free session user | Slice 4b |
+| C3. Work-profile sessions on the laptop message through the company's hub, invisible to the other organization's Envoy | 4b | infrastructure | a real work-profile omp session on the laptop, on the company's tailnet | the hub's credential-free session user | Slice 4b |
 
 ## Skill catalog
 
@@ -262,4 +262,4 @@ seed.
 | Read and write `prod` state | the devbox's instance role | its IAM policy on the state bucket | AWS S3 | C1, C2 |
 | Decrypt `prod` secrets | any process that reads the agent-tier secrets on the devbox or the laptop | secretsd agent tier (`PULUMI_CONFIG_PASSPHRASE`) | the passphrase | C1, C2 |
 | Docker over SSH on `sami` (user `sami`) and `oryx` (user `agent`) | the devbox's SSH identity | Tailscale SSH policy | Tailscale | C1, C2 |
-| NATS access as a Theorem-profile session | any client on Theorem's tailnet that reaches the hub | agent-infra's hub, `gcp:NatsHub` `sessionUser` | nats-server authorization, as `no_auth_user` | C3 |
+| NATS access as a work-profile session | any client on the company's tailnet that reaches the hub | the company's hub, `gcp:NatsHub` `sessionUser` | nats-server authorization, as `no_auth_user` | C3 |

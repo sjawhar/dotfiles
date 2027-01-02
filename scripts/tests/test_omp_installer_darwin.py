@@ -4,8 +4,8 @@
 omp_config_copy turns a linked ~/.omp/agent/config.yml into a copy with the cp both GNU and BSD have (BSD cp has no
 --remove-destination).
 
-As test_omp_dev_box_context.py does, the test extracts the installers/omp.sh function and runs it with
-installers/lib.sh, under `set -euo pipefail`, with a stand-in cp first on PATH.
+The test extracts the installers/omp.sh function and runs it with installers/lib.sh, under `set -euo pipefail`, with
+a stand-in cp first on PATH.
 """
 
 from __future__ import annotations

@@ -10,8 +10,11 @@ box, so a run with nothing to do starts none.
 
 Technique: a fake `claude` that keeps Claude Code's two records, plugins/known_marketplaces.json and
 plugins/installed_plugins.json, under $CLAUDE_CONFIG_DIR as Claude Code does, reads the declarations
-from $CLAUDE_CONFIG_DIR/settings.json, refuses an update or an add as Claude Code does, and logs
-each call; a ~/.dotfiles that is a git repository holding this repository's marketplace.
+from $CLAUDE_CONFIG_DIR/settings.json, refuses an update or an add as Claude Code does, registers an
+added catalog under the name the catalog gives itself and declares it in settings.json, and logs
+each call; a ~/.dotfiles that is a git repository holding this repository's marketplace and its
+scripts/overlay-env.sh. A test that needs a catalog's files writes them where the fake registers its
+checkout (catalog_checkout); one that needs the private overlay writes its env.sh (with_overlay).
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -31,9 +35,15 @@ from typing import cast, final, override
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "claude-plugins-update"
 SYNC = DOTFILES / "scripts" / "dotfiles-sync"
+OVERLAY_ENV = DOTFILES / "scripts" / "overlay-env.sh"
+# What the updater says of a marketplace the overlay owns, and what dotfiles_overlay_missing says.
+OWNED = "left to the overlay's installer, which owns it"
+MISSING = "comes from the private overlay at"
+# What the updater says when it cannot read the overlay's value.
+UNREAD = "could not be read"
 
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -61,6 +71,8 @@ def save():
 def key(source):
     if source["source"] == "settings":
         return source["name"]
+    if source["source"] == "git":
+        return source["url"]
     return source["repo"] + ("#" + source["ref"] if source.get("ref") else "")
 
 
@@ -70,26 +82,7 @@ def refuse(text):
 
 
 def fetch_catalog(name, source):
-    catalog = state["catalogs"][key(source)]
     location = config / "plugins" / "marketplaces" / name
-    if "revision" in catalog:
-        subprocess.run(["git", "-C", str(location), "reset", "--hard", catalog["revision"]],
-                       check=True, capture_output=True)
-    elif "packages" in catalog:
-        entries = []
-        for plugin, skills in catalog["packages"].items():
-            package = location / "plugins" / plugin
-            (package / ".claude-plugin").mkdir(parents=True, exist_ok=True)
-            (package / ".claude-plugin/plugin.json").write_text(json.dumps({
-                "name": plugin, "version": catalog["plugins"][plugin],
-            }))
-            for skill in skills:
-                folder = package / "skills" / skill
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / "SKILL.md").write_text("synthetic skill\n")
-            entries.append({"name": plugin, "source": "./plugins/" + plugin, "version": catalog["plugins"][plugin]})
-        (location / ".claude-plugin").mkdir(exist_ok=True)
-        (location / ".claude-plugin/marketplace.json").write_text(json.dumps({"name": name, "plugins": entries}))
     known[name] = {"source": source, "installLocation": str(location), "lastUpdated": now}
     state.setdefault("fetched", {})[name] = key(source)
     save()
@@ -111,17 +104,28 @@ if args[:1] == ["--setting-sources"]:
 elif args[:3] == ["plugin", "marketplace", "add"]:
     repo, _, ref = args[3].partition("#")
     source = {"source": "github", "repo": repo, **({"ref": ref} if ref else {})}
+    held = next((other for other, record in known.items() if record["source"] == source), None)
+    if held is not None:
+        print(f"Marketplace '{held}' already on disk")
+        sys.exit(0)
+    # A source no registration holds is registered under the name its catalog gives now, beside a
+    # registration of its old name from another source.
     name = state["catalogs"][key(source)]["name"]
     if name in declared and declared[name] != source:
         refuse(f'Cannot add marketplace "{name}": its source doesn\'t match its extraKnownMarketplaces entry')
-    if name in known and known[name]["source"] == source:
-        print(f"Marketplace '{name}' already on disk")
-        sys.exit(0)
     fetch_catalog(name, source)
-    # Claude Code writes the marketplace it adds into the user settings, the whole file in its own
-    # key order and indentation; FAKE_CLAUDE_SETTINGS_EDIT stands for a change of what it holds.
+    # Claude Code declares the marketplace it adds in the user settings, and writes the whole file
+    # in its own key order and indentation. FAKE_CLAUDE_SETTINGS_EDIT stands for a change of what
+    # the file holds beside that: "true-to-1" writes each enabledPlugins `true` as `1`,
+    # "another-source" also declares a marketplace from another source, anything else adds a key.
     rewritten = json.loads((config / "settings.json").read_text())
-    if os.environ.get("FAKE_CLAUDE_SETTINGS_EDIT"):
+    rewritten.setdefault("extraKnownMarketplaces", {})[name] = {"source": source}
+    edit = os.environ.get("FAKE_CLAUDE_SETTINGS_EDIT")
+    if edit == "true-to-1":
+        rewritten["enabledPlugins"] = {k: 1 if v is True else v for k, v in rewritten["enabledPlugins"].items()}
+    elif edit == "another-source":
+        rewritten["extraKnownMarketplaces"]["stray"] = {"source": {"source": "github", "repo": "someone/stray"}}
+    elif edit:
         rewritten["editedDuringTheRun"] = True
     (config / "settings.json").write_text(json.dumps(rewritten, indent=4, sort_keys=True))
 elif args[:3] == ["plugin", "marketplace", "update"]:
@@ -129,10 +133,6 @@ elif args[:3] == ["plugin", "marketplace", "update"]:
     if name not in known or (name in declared and declared[name] != known[name]["source"]):
         refuse(f"Marketplace '{name}' not found")
     fetch_catalog(name, known[name]["source"])
-elif args[:2] == ["plugin", "list"] and args[2:] == ["--json"]:
-    print(json.dumps([{"id": plugin, **record, "enabled": settings.get("enabledPlugins", {}).get(plugin, False)
-                       and plugin not in state.get("inactive", [])}
-                      for plugin, entries in installed["plugins"].items() for record in entries]))
 elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
     plugin, _, market = args[2].rpartition("@")
     fetched = state.get("fetched", {}).get(market)
@@ -140,12 +140,6 @@ elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
         refuse(f'Plugin "{plugin}" not found')
     catalog = state["catalogs"][fetched]
     record = {"scope": "user", "version": catalog["plugins"][plugin], "gitCommitSha": catalog["sha"]}
-    if "packages" in catalog:
-        import shutil
-        package = Path(known[market]["installLocation"]) / "plugins" / plugin
-        target = config / "plugins" / "cache" / market / plugin / record["version"]
-        shutil.copytree(package, target, dirs_exist_ok=True)
-        record["installPath"] = str(target)
     other_scopes = [r for r in installed["plugins"].get(args[2], []) if r["scope"] != "user"]
     if args[3:] == ["--scope", "user"] or not other_scopes:
         installed["plugins"][args[2]] = [record, *other_scopes]
@@ -185,6 +179,19 @@ REGISTERED = {
     "ctx-memory": {"source": "github", "repo": "sjawhar/ctx-memory", "ref": "v0.4.14"},
 }
 
+# A catalog the overlay's installer registers, and two the user registered; settings.json declares
+# none of them.
+TEAM = {"source": "github", "repo": "example-org/team-skills"}
+FOREIGN = {"source": "github", "repo": "someone/other-skills"}
+GARDEN = {"source": "github", "repo": "gardener/catalog"}
+# The overlay's value names the repositories whose catalogs its installer owns.
+SOURCES = "CLAUDE_OVERLAY_MARKETPLACE_SOURCES"
+CATALOG = "example-org/team-catalog"
+
+# .claude/settings.json's enabledPlugins names claude-plugins-official, which Claude Code registers
+# by itself and extraKnownMarketplaces does not declare.
+ENABLED = {"superpowers@claude-plugins-official": True}
+
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -202,6 +209,17 @@ def write_executable(path: Path, text: str) -> None:
 
 def now_text() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def write_package(path: Path, name: str, skills: list[str]) -> Path:
+    """A plugin's files at PATH: .claude-plugin/plugin.json naming NAME, and skills/<skill>/SKILL.md
+    for each of SKILLS."""
+    (path / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    _ = (path / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
+    for skill in skills:
+        (path / "skills" / skill).mkdir(parents=True, exist_ok=True)
+        _ = (path / "skills" / skill / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+    return path
 
 
 class FakeClaudeMachine(unittest.TestCase):
@@ -238,6 +256,7 @@ class FakeClaudeMachine(unittest.TestCase):
         }
         (self.checkout / "scripts").mkdir(parents=True)
         _ = shutil.copy2(SCRIPT, self.checkout / "scripts" / SCRIPT.name)
+        _ = shutil.copy2(OVERLAY_ENV, self.checkout / "scripts" / OVERLAY_ENV.name)
         (self.checkout / ".claude-plugin").mkdir()
         _ = (self.checkout / ".claude-plugin" / "marketplace.json").write_text(json.dumps(
             {"name": "sjawhar", "plugins": [{"name": "sjawhar", "source": "./plugins/sjawhar"}]}), encoding="utf-8")
@@ -270,21 +289,27 @@ class FakeClaudeMachine(unittest.TestCase):
         _ = self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def declare(self, marketplaces: Mapping[str, object]) -> None:
-        text = json.dumps({"extraKnownMarketplaces": marketplaces}, indent=2)
-        _ = (self.checkout / ".claude" / "settings.json").write_text(text, encoding="utf-8")
+    def declare(self, marketplaces: Mapping[str, object], enabled: Mapping[str, bool] | None = None) -> None:
+        settings = {"extraKnownMarketplaces": marketplaces, "enabledPlugins": dict(ENABLED if enabled is None else enabled)}
+        _ = (self.checkout / ".claude" / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
 
     def register(self, registrations: Mapping[str, tuple[Mapping[str, str], str | None]]) -> None:
         known: dict[str, object] = {}
         for name, (source, when) in registrations.items():
-            record: dict[str, object] = {"source": dict(source), "installLocation": f"/x/{name}"}
+            record: dict[str, object] = {"source": dict(source), "installLocation": str(self.catalog_checkout(name))}
             if when is not None:
                 record["lastUpdated"] = now_text() if when == FRESH else when
             known[name] = record
         _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known), encoding="utf-8")
 
-    def install(self, plugins: Mapping[str, tuple[str, str]]) -> None:
-        records = {plugin: [{"scope": "user", "version": version, "gitCommitSha": sha}]
+    def catalog_checkout(self, name: str) -> Path:
+        """Where the fake, as Claude Code, keeps the checkout of the catalog it registers as NAME."""
+        return self.plugins_dir / "marketplaces" / name
+
+    def install(self, plugins: Mapping[str, tuple[str, str]], paths: Mapping[str, Path] | None = None) -> None:
+        """Install PLUGINS, each at its (version, sha), with its copy at PATHS[plugin] when given."""
+        records = {plugin: [{"scope": "user", "version": version, "gitCommitSha": sha,
+                             **({"installPath": str(paths[plugin])} if paths and plugin in paths else {})}]
                    for plugin, (version, sha) in plugins.items()}
         text = json.dumps({"version": 2, "plugins": records})
         _ = (self.plugins_dir / "installed_plugins.json").write_text(text, encoding="utf-8")
@@ -302,9 +327,19 @@ class FakeClaudeMachine(unittest.TestCase):
         records = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(text))["plugins"]
         return {plugin: entries[0] for plugin, entries in records.items()}
 
+    def current(self) -> dict[str, tuple[str, str]]:
+        """The installed plugins as install() takes them."""
+        return {plugin: (record["version"], record["gitCommitSha"]) for plugin, record in self.installed().items()}
+
     def known(self) -> dict[str, dict[str, object]]:
         text = (self.plugins_dir / "known_marketplaces.json").read_text(encoding="utf-8")
         return cast(dict[str, dict[str, object]], json.loads(text))
+
+    def with_overlay(self, *lines: str) -> None:
+        """Give the checkout a private overlay whose env.sh holds LINES."""
+        overlay = self.checkout / ".secrets" / "dotfiles"
+        overlay.mkdir(parents=True, exist_ok=True)
+        _ = (overlay / "env.sh").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
 
     def calls(self) -> list[str]:
         if not self.log.exists():
@@ -497,199 +532,337 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("no claude on PATH; Claude Code plugins not updated", r.stdout)
         self.assertEqual(self.calls(), [])
 
-
-@final
-class ClaudeLegacyMigration(FakeClaudeMachine):
-    def prepare(self, *legacy: str, publish_shims: bool = True, producer_enabled: bool | None = None) -> None:
-        team = {"source": "github", "repo": "theorem-labs/verification-skills"}
-        producer = {"source": "github", "repo": "theorem-labs/agent-infra"}
-        self.register({"theorem-skills": (team, LONG_AGO),
-                       **({"agent-infra": (producer, FRESH)} if producer_enabled is not None else {})})
-        self.declare({"theorem-skills": {"source": team}})
-        settings = self.checkout / ".claude/settings.json"
-        data = cast(dict[str, object], json.loads(settings.read_bytes()))
-        _ = settings.write_text(json.dumps({
-            **data, "enabledPlugins": {**{name+"@theorem-skills": True for name in legacy},
-                                       "tasks@theorem-skills": True, "agent-infra@agent-infra": producer_enabled is True},
-            "permissions": {"deny": ["Read(./private.txt)"]},
-        }))
-        rows: dict[str, list[dict[str, str]]] = {
-            "tasks@theorem-skills": [{"scope": "user", "version": "1.0.0", "gitCommitSha": "a"*40}],
-        }
-        for name, skill in (("engineering", "example-one"), ("dev-infra", "example-two")):
-            if name in legacy:
-                rows[name+"@theorem-skills"] = [self.seed_cache(name, skill)]
-        if producer_enabled is not None:
-            rows["agent-infra@agent-infra"] = [self.seed_cache("agent-infra", "example-one", "example-two")]
-        _ = (self.plugins_dir / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": rows}))
-        self.set_state(catalogs={
-            team["repo"]: {"name": "theorem-skills", "sha": "c"*40,
-                           "plugins": {"engineering": "2.0.0", "dev-infra": "2.0.0", "tasks": "1.0.0"},
-                           "packages": {"engineering": [] if publish_shims else ["example-one"],
-                                        "dev-infra": [] if publish_shims else ["example-two"], "tasks": ["keep"]}},
-        })
-
-    def seed_cache(self, plugin: str, *skills: str) -> dict[str, str]:
-        root = self.plugins_dir / "synthetic-cache" / plugin
-        (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
-        _ = (root / ".claude-plugin/plugin.json").write_text(json.dumps({"name": plugin, "version": "1.0.0"}))
-        for skill in skills:
-            folder = root / "skills" / skill
-            folder.mkdir(parents=True, exist_ok=True)
-            _ = (folder / "SKILL.md").write_text("synthetic archived skill\n")
-        return {"scope": "user", "version": "1.0.0", "gitCommitSha": "a"*40, "installPath": str(root)}
-
-    def test_updates_legacy_in_user_scope_when_replacement_is_already_active(self) -> None:
-        self.prepare("engineering", "dev-infra", producer_enabled=True)
-        registry = self.plugins_dir / "installed_plugins.json"
-        records = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
-        override = {"scope": "project", "version": "7.0.0", "projectPath": "/synthetic/project"}
-        records["plugins"]["engineering@theorem-skills"].append(override)
-        _ = registry.write_text(json.dumps(records))
-        settings = self.checkout / ".claude/settings.json"
-        before = settings.read_bytes()
+    def test_a_catalog_revision_in_the_environment_changes_nothing(self) -> None:
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       "team-skills": ({"source": "github", "repo": "example-org/team-skills"}, FRESH)})
+        self.install({**{p: (r["version"], r["gitCommitSha"]) for p, r in self.installed().items()},
+                      "engineering@team-skills": ("1.0.0", "a" * 40),
+                      "dev-infra@team-skills": ("1.0.0", "a" * 40)})
+        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = "e" * 40
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        calls = self.calls()
-        self.assertFalse([call for call in calls if "agent-infra" in call], calls)
-        verified = calls.index("plugin list --json")
-        for name in ("engineering", "dev-infra"):
-            self.assertLess(verified, calls.index(f"plugin update {name}@theorem-skills --scope user"))
-            self.assertEqual(self.installed()[name+"@theorem-skills"]["version"], "2.0.0")
-        self.assertEqual(self.installed()["agent-infra@agent-infra"], records["plugins"]["agent-infra@agent-infra"][0])
-        updated = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
-        self.assertEqual(updated["plugins"]["engineering@theorem-skills"][1], override)
-        self.assertEqual(settings.read_bytes(), before)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("0 of 6 marketplaces fetched; the others needed nothing", r.stdout)
 
-    def test_refuses_manifest_only_update_without_an_active_replacement(self) -> None:
-        for case, producer in (("missing", None), ("disabled", False), ("inactive", True), ("missing skill", True)):
-            with self.subTest(case=case):
-                self.prepare("dev-infra", producer_enabled=producer)
-                if case == "inactive":
-                    state = cast(dict[str, object], json.loads(self.state.read_bytes()))
-                    state["inactive"] = ["agent-infra@agent-infra"]
-                    _ = self.state.write_text(json.dumps(state))
-                if case == "missing skill":
-                    (self.plugins_dir / "synthetic-cache/agent-infra/skills/example-two/SKILL.md").unlink()
-                before = self.installed()["dev-infra@theorem-skills"]
-                skill = Path(before["installPath"]) / "skills/example-two/SKILL.md"
-                payload = skill.read_bytes()
-                settings = self.checkout / ".claude/settings.json"
-                prior_settings = settings.read_bytes()
+    def test_a_stale_registration_settings_do_not_name_is_fetched(self) -> None:
+        """A catalog the user or another installer registered is kept current as a declared one is."""
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       "other-skills": (FOREIGN, LONG_AGO)})
+        self.install({**self.current(), "helper@other-skills": ("0.1.0", "c" * 40)})
+        self.set_state(catalogs={**CATALOGS, "someone/other-skills": {
+            "name": "other-skills", "sha": "d" * 40, "plugins": {"helper": "0.2.0"}}})
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update other-skills", "plugin update helper@other-skills"])
+        self.assertEqual(self.installed()["helper@other-skills"]["version"], "0.2.0")
+        self.assertIn("1 of 6 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_a_settings_rewrite_of_the_same_json_is_put_back_and_another_source_fails(self) -> None:
+        """An add that writes settings.json again as the same JSON (`true` written as `1` compares
+        equal) gets its bytes put back, and the run passes; one that also declares another source is
+        left as it is, and the run fails."""
+        for edit, code in (("true-to-1", 0), ("another-source", 1)):
+            with self.subTest(edit):
+                self.declare(DECLARED)
+                settings = (self.checkout / ".claude" / "settings.json").read_bytes()
+                self.register({name: ({"source": "github", "repo": "sjawhar/knives"} if name == "knives" else source, FRESH)
+                               for name, source in REGISTERED.items()})
+                self.env["FAKE_CLAUDE_SETTINGS_EDIT"] = edit
                 r = self.update()
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertIn("agent-infra@agent-infra", r.stdout)
-                self.assertIn("legacy theorem-skills installs were not changed", r.stdout)
-                self.assertEqual(self.installed()["dev-infra@theorem-skills"], before)
-                self.assertEqual(skill.read_bytes(), payload)
-                self.assertEqual(settings.read_bytes(), prior_settings)
-                self.assertFalse([call for call in self.calls() if "agent-infra" in call or "dev-infra@" in call],
-                                 self.calls())
-                self.log.unlink()
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                held = cast(dict[str, dict[str, object]],
+                            json.loads((self.checkout / ".claude" / "settings.json").read_text(encoding="utf-8")))
+                if edit == "true-to-1":
+                    self.assertIn("Claude Code wrote the same settings in its own form", r.stdout)
+                    self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+                else:
+                    self.assertIn("settings.json changed during the run; left as it is", r.stdout)
+                    self.assertIn("stray", held["extraKnownMarketplaces"])
 
-    def test_refusal_survives_a_fresh_catalog_and_recovers_after_manual_enable(self) -> None:
-        self.prepare("dev-infra", producer_enabled=False)
-        first = self.update()
-        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
-        self.log.unlink()
-        retry = self.update()
-        self.assertEqual(retry.returncode, 1, retry.stdout + retry.stderr)
-        self.assertEqual(self.calls(), [])
-        settings = self.checkout / ".claude/settings.json"
-        data = cast(dict[str, dict[str, object]], json.loads(settings.read_bytes()))
-        data["enabledPlugins"]["agent-infra@agent-infra"] = True
-        _ = settings.write_text(json.dumps(data))
-        recovered = self.update()
-        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-        self.assertEqual(self.calls(), ["plugin list --json", "plugin update dev-infra@theorem-skills --scope user"])
-        self.assertEqual(self.installed()["dev-infra@theorem-skills"]["version"], "2.0.0")
+    def prepare_manifest_only_release(self, market: str, source: Mapping[str, str], plugin: str,
+                                      versions: tuple[str, str]) -> None:
+        """Beside the usual registrations, register MARKET from SOURCE, fetched long ago and declared
+        nowhere; install PLUGIN@MARKET at VERSIONS[0] with a copy that holds a skill; and make the
+        catalog's checkout give PLUGIN at VERSIONS[1] as only .claude-plugin/plugin.json. No overlay."""
+        checkout = self.catalog_checkout(market)
+        shutil.rmtree(checkout, ignore_errors=True)
+        shutil.rmtree(self.root / "copies", ignore_errors=True)
+        shutil.rmtree(self.checkout / ".secrets", ignore_errors=True)
+        _ = write_package(checkout / "plugins" / plugin, plugin, [])
+        (checkout / ".claude-plugin").mkdir()
+        _ = (checkout / ".claude-plugin" / "marketplace.json").write_text(json.dumps(
+            {"name": market, "plugins": [{"name": plugin, "source": f"./plugins/{plugin}"}]}), encoding="utf-8")
+        copy = write_package(self.root / "copies" / plugin, plugin, ["review"])
+        plugins = {p: v for p, v in self.current().items() if p.rpartition("@")[2] in REGISTERED}
+        self.declare(DECLARED)
+        self.register({**{name: (s, FRESH) for name, s in REGISTERED.items()}, market: (source, LONG_AGO)})
+        self.install({**plugins, f"{plugin}@{market}": (versions[0], "a" * 40)}, {f"{plugin}@{market}": copy})
+        self.set_state(catalogs={**CATALOGS, source["repo"]: {
+            "name": market, "sha": "b" * 40, "plugins": {plugin: versions[1]}}})
+        self.log.unlink(missing_ok=True)
 
-    def seed_revision_checkout(self) -> tuple[str, str]:
-        self.prepare("dev-infra", producer_enabled=True)
-        checkout = self.plugins_dir / "marketplaces/theorem-skills"
-        catalog = checkout / ".claude-plugin"
-        catalog.mkdir(parents=True)
-        _ = (catalog / "marketplace.json").write_text(json.dumps({
-            "name": "theorem-skills", "plugins": [{"name": "dev-infra", "source": "./plugins/dev-infra"}],
-        }))
-        plugin = checkout / "plugins/dev-infra"
-        (plugin / ".claude-plugin").mkdir(parents=True)
-        _ = (plugin / ".claude-plugin/plugin.json").write_text('{"name":"dev-infra"}')
-        skill = plugin / "skills/example-two/SKILL.md"
-        skill.parent.mkdir(parents=True)
-        _ = skill.write_text("synthetic older skill\n")
-        (checkout / "plugins/tasks").mkdir()
-        _ = (checkout / "plugins/tasks/keep.txt").write_text("synthetic retained payload\n")
-        _ = self.git("-C", str(checkout), "init", "-q")
-        _ = self.git("-C", str(checkout), "add", ".")
-        _ = self.git("-C", str(checkout), "commit", "-qm", "old catalog")
-        old = self.git("-C", str(checkout), "rev-parse", "HEAD")
-        _ = self.git("-C", str(checkout), "rm", str(skill))
-        _ = self.git("-C", str(checkout), "commit", "-qm", "manifest-only catalog")
-        new = self.git("-C", str(checkout), "rev-parse", "HEAD")
-        _ = self.git("-C", str(checkout), "reset", "--hard", old)
-        known = self.known()
-        known["theorem-skills"].update(installLocation=str(checkout), lastUpdated=now_text())
-        _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known))
-        state = cast(dict[str, dict[str, dict[str, object]]], json.loads(self.state.read_bytes()))
-        state["catalogs"]["theorem-labs/verification-skills"]["revision"] = new
-        _ = self.state.write_text(json.dumps(state))
-        return old, new
-
-    def test_expected_revision_refreshes_recent_native_checkout_before_updating(self) -> None:
-        _, new = self.seed_revision_checkout()
-        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = new
-        r = self.update()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        calls = self.calls()
-        self.assertLess(calls.index("plugin marketplace update theorem-skills"),
-                        calls.index("plugin update dev-infra@theorem-skills --scope user"))
-        self.assertEqual(self.installed()["dev-infra@theorem-skills"]["version"], "2.0.0")
-
-    def test_wrong_fetched_revision_leaves_user_installs_unchanged(self) -> None:
-        _, new = self.seed_revision_checkout()
-        expected = "e"*40
-        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = expected
-        before = self.installed()
-        r = self.update()
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(expected, r.stdout)
-        self.assertIn(new, r.stdout)
-        self.assertEqual(self.calls(), ["plugin marketplace update theorem-skills"])
-        self.assertEqual(self.installed(), before)
-
-    def test_already_matching_revision_does_not_refresh_recent_catalog(self) -> None:
-        old, _ = self.seed_revision_checkout()
-        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = old
-        r = self.update()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.calls(), [])
-
-    def test_invalid_expected_revision_is_refused_before_any_native_call(self) -> None:
-        self.prepare("dev-infra", producer_enabled=True)
-        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = "main"
-        r = self.update()
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("DOTFILES_TEAM_CATALOG_REVISION", r.stdout)
-        self.assertEqual(self.calls(), [])
-
-    def test_a_machine_with_a_legacy_install_reports_missing_claude(self) -> None:
-        self.prepare("engineering")
-        (self.root / "bin" / "claude").unlink()
-        before = self.installed()
-        r = self.update()
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("no claude on PATH", r.stdout)
-        self.assertEqual(self.installed(), before)
-
-    def test_does_not_migrate_without_a_legacy_install_or_before_release(self) -> None:
-        for legacy, publish in (((), True), (("engineering",), False)):
-            with self.subTest(legacy=legacy, publish=publish):
-                self.prepare(*legacy, publish_shims=publish)
+    def test_an_undeclared_catalogs_manifest_only_release_updates_as_on_main(self) -> None:
+        """The review's case: garden-tools, registered from gardener/catalog and declared nowhere, now
+        gives planting 0.5.0 as only .claude-plugin/plugin.json, and planting 0.4.0 is installed with a
+        skill. With no overlay, and with an overlay that owns another marketplace, the run fetches the
+        catalog and updates planting with no scope, as main does."""
+        for case, lines in {"no overlay": (), "an overlay that owns another": (f"{SOURCES}={TEAM['repo']}",)}.items():
+            with self.subTest(case):
+                self.prepare_manifest_only_release("garden-tools", GARDEN, "planting", ("0.4.0", "0.5.0"))
+                if lines:
+                    self.with_overlay(*lines)
                 r = self.update()
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertFalse([call for call in self.calls() if "agent-infra" in call], self.calls())
-                self.log.unlink()
+                self.assertEqual(self.calls(), ["plugin marketplace update garden-tools", "plugin update planting@garden-tools"])
+                self.assertEqual(self.installed()["planting@garden-tools"]["version"], "0.5.0")
+                self.assertIn("planting@garden-tools: 0.4.0 -> 0.5.0", r.stdout)
+
+    def test_a_marketplace_the_overlay_owns_is_left_to_its_installer(self) -> None:
+        """The overlay's env.sh names team-skills and team-mirror. team-skills is stale with a plugin
+        installed, and team-mirror's pin moved, so main would fetch, add and update both; the run makes
+        no call for either, and says so in one line each. claude-plugins-official, stale too, is
+        fetched and its plugin updated as before."""
+        mirror = {"source": "github", "repo": "example-org/team-mirror"}
+        self.declare({**DECLARED, "team-mirror": {"source": {**mirror, "ref": "v2"}}})
+        self.register({**{name: (source, LONG_AGO if name == "claude-plugins-official" else FRESH)
+                          for name, source in REGISTERED.items()},
+                       "team-skills": (TEAM, LONG_AGO), "team-mirror": (mirror, FRESH)})
+        self.install({**self.current(), "engineering@team-skills": ("0.1.0", "a" * 40),
+                      "verification@team-mirror": ("0.0.8", "f" * 40)})
+        self.set_state(catalogs={
+            **CATALOGS,
+            TEAM["repo"]: {"name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}},
+            "example-org/team-mirror#v2": {"name": "team-mirror", "sha": "e" * 40, "plugins": {"verification": "0.2.0"}},
+        })
+        self.with_overlay(f'{SOURCES}="{TEAM["repo"]} {mirror["repo"]}"')
+        settings = (self.checkout / ".claude" / "settings.json").read_bytes()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update claude-plugins-official",
+                                        "plugin update superpowers@claude-plugins-official"])
+        self.assertEqual((self.installed()["engineering@team-skills"]["version"],
+                          self.installed()["verification@team-mirror"]["version"]), ("0.1.0", "0.0.8"))
+        self.assertEqual((self.known()["team-skills"]["source"], self.known()["team-mirror"]["source"]), (TEAM, mirror))
+        for name in ("team-skills", "team-mirror"):
+            said = [line for line in r.stdout.splitlines() if name in line]
+            self.assertEqual(len(said), 1, r.stdout)
+            self.assertIn(OWNED, said[0])
+        self.assertNotIn(MISSING, r.stderr)
+        self.assertIn("1 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+        self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+
+    def test_without_the_overlays_value_the_run_owns_every_marketplace(self) -> None:
+        """With no overlay, or an env.sh without CLAUDE_OVERLAY_MARKETPLACE_SOURCES, team-skills is the run's,
+        as on main: its catalog is fetched and engineering is updated to its manifest-only release with
+        no scope. dotfiles_overlay_missing says in one line that the value is missing."""
+        for case, lines in {"no overlay": (), "an env.sh without the name": ("OTHER_VALUE=example.com",)}.items():
+            with self.subTest(case):
+                self.prepare_manifest_only_release("team-skills", TEAM, "engineering", ("0.1.0", "9.9.9"))
+                if lines:
+                    self.with_overlay(*lines)
+                r = self.update()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update engineering@team-skills"])
+                self.assertEqual(self.installed()["engineering@team-skills"]["version"], "9.9.9")
+                said = [line for line in r.stderr.splitlines() if MISSING in line]
+                self.assertEqual(len(said), 1, r.stderr)
+                self.assertIn(SOURCES, said[0])
+                self.assertNotIn(OWNED, r.stdout)
+
+    def test_the_callers_value_wins_over_the_overlays(self) -> None:
+        """env.sh names team-skills's source and the caller names garden-tools's: garden-tools is left
+        to the overlay's installer, and team-skills, stale, is fetched and its plugin updated."""
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       "team-skills": (TEAM, LONG_AGO), "garden-tools": (GARDEN, LONG_AGO)})
+        self.install({**self.current(), "helper@team-skills": ("0.1.0", "c" * 40),
+                      "planting@garden-tools": ("0.4.0", "d" * 40)})
+        self.set_state(catalogs={
+            **CATALOGS,
+            TEAM["repo"]: {"name": "team-skills", "sha": "b" * 40, "plugins": {"helper": "0.2.0"}},
+            GARDEN["repo"]: {"name": "garden-tools", "sha": "e" * 40, "plugins": {"planting": "0.5.0"}},
+        })
+        self.with_overlay(f"{SOURCES}={TEAM['repo']}")
+        self.env[SOURCES] = GARDEN["repo"]
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update helper@team-skills"])
+        self.assertEqual((self.installed()["helper@team-skills"]["version"],
+                          self.installed()["planting@garden-tools"]["version"]), ("0.2.0", "0.4.0"))
+        said = [line for line in r.stdout.splitlines() if OWNED in line]
+        self.assertEqual(len(said), 1, r.stdout)
+        self.assertIn("garden-tools", said[0])
+        self.assertNotIn(MISSING, r.stderr)
+
+    def owned_lines(self, r: subprocess.CompletedProcess[str], name: str) -> list[str]:
+        """The lines of R's stdout that say the overlay owns NAME."""
+        return [line for line in r.stdout.splitlines() if line.startswith(f"claude-plugins-update: {name}: {OWNED}")]
+
+    def test_the_overlays_source_under_another_name_is_left_to_its_installer(self) -> None:
+        """The red team's case: the overlay's catalog is registered as team-verification, a name no
+        list holds, stale, with engineering 0.1.0 installed and 9.9.9 in the catalog. The value names
+        its source, so the run makes no call for it and says so in one line; claude-plugins-official,
+        stale too, is fetched and its plugin updated."""
+        team = {"source": "github", "repo": CATALOG}
+        self.register({**{name: (source, LONG_AGO if name == "claude-plugins-official" else FRESH)
+                          for name, source in REGISTERED.items()}, "team-verification": (team, LONG_AGO)})
+        self.install({**self.current(), "engineering@team-verification": ("0.1.0", "a" * 40)})
+        self.declare(DECLARED, {**ENABLED, "engineering@team-verification": True})
+        self.set_state(catalogs={**CATALOGS, CATALOG: {
+            "name": "team-verification", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
+        self.with_overlay(f"{SOURCES}={CATALOG}")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update claude-plugins-official",
+                                        "plugin update superpowers@claude-plugins-official"])
+        self.assertEqual(self.installed()["engineering@team-verification"]["version"], "0.1.0")
+        said = self.owned_lines(r, "team-verification")
+        self.assertEqual(len(said), 1, r.stdout)
+        self.assertIn(CATALOG, said[0])
+        self.assertIn("1 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_each_github_url_of_an_owned_source_is_owned_and_a_longer_name_is_not(self) -> None:
+        """A git registration of the overlay's repository is the overlay's under each of the three
+        URL forms, with and without ".git" and a trailing "/". A repository whose name only starts
+        with the owned one (example-org/team-catalog-other), as a git URL or a github source, is not:
+        the run fetches it and updates its plugin."""
+        owned = {f"team-{i}": {"source": "git", "url": prefix + CATALOG + suffix}
+                 for i, (prefix, suffix) in enumerate((prefix, suffix)
+                                                      for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
+                                                      for suffix in ("", ".git", "/", ".git/"))}
+        other = {"other-url": {"source": "git", "url": f"https://github.com/{CATALOG}-other.git"},
+                 "other-repo": {"source": "github", "repo": f"{CATALOG}-other"}}
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       **{name: (source, LONG_AGO) for name, source in {**owned, **other}.items()}})
+        self.install({**self.current(), **{f"helper@{name}": ("0.1.0", "a" * 40) for name in {**owned, **other}}})
+        self.set_state(catalogs={
+            **CATALOGS,
+            **{source["url"]: {"name": name, "sha": "b" * 40, "plugins": {"helper": "0.2.0"}} for name, source in owned.items()},
+            other["other-url"]["url"]: {"name": "other-url", "sha": "c" * 40, "plugins": {"helper": "0.3.0"}},
+            other["other-repo"]["repo"]: {"name": "other-repo", "sha": "d" * 40, "plugins": {"helper": "0.4.0"}},
+        })
+        self.with_overlay(f"{SOURCES}={CATALOG}")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.calls()), sorted([
+            "plugin marketplace update other-url", "plugin update helper@other-url",
+            "plugin marketplace update other-repo", "plugin update helper@other-repo"]))
+        for name, source in owned.items():
+            with self.subTest(url=source["url"]):
+                self.assertEqual(len(self.owned_lines(r, name)), 1, r.stdout)
+                self.assertEqual(self.installed()[f"helper@{name}"]["version"], "0.1.0")
+        self.assertEqual((self.installed()["helper@other-url"]["version"],
+                          self.installed()["helper@other-repo"]["version"]), ("0.3.0", "0.4.0"))
+        self.assertEqual(self.owned_lines(r, "other-url") + self.owned_lines(r, "other-repo"), [])
+
+    def test_a_declaration_of_an_owned_source_is_not_added(self) -> None:
+        """settings.json declares team-declared from the overlay's repository at a tag. With no
+        registration of that name, and with a registration of it from another source (a moved pin
+        that main would add), the run adds nothing, says so in one line, and leaves settings.json."""
+        for case, registered in {"declared only": None, "declared over another source": FOREIGN}.items():
+            with self.subTest(case):
+                self.declare({**DECLARED, "team-declared": {"source": {"source": "github", "repo": CATALOG, "ref": "v3"}}})
+                self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                               **({"team-declared": (registered, FRESH)} if registered else {})})
+                self.set_state(catalogs={**CATALOGS, f"{CATALOG}#v3": {
+                    "name": "team-declared", "sha": "b" * 40, "plugins": {"helper": "0.2.0"}}})
+                self.with_overlay(f"{SOURCES}={CATALOG}")
+                self.log.unlink(missing_ok=True)
+                settings = (self.checkout / ".claude" / "settings.json").read_bytes()
+                r = self.update()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.calls(), [])
+                said = self.owned_lines(r, "team-declared")
+                self.assertEqual(len(said), 1, r.stdout)
+                self.assertIn(CATALOG, said[0])
+                self.assertEqual(self.known().get("team-declared", {}).get("source"), registered)
+                self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+                self.assertIn("0 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_an_enabled_plugin_of_an_owned_name_is_not_installed(self) -> None:
+        """legion-plugins is registered from the overlay's repository, and settings.json declares it
+        inline with claude-envoy pinned and enabled but not installed, which main would install. The
+        run makes no call and installs nothing."""
+        name = "legion-plugins"
+        self.declare({name: {"source": {"source": "settings", "name": name, "plugins": [{
+            "name": "claude-envoy", "source": {"source": "npm", "package": "@sjawhar/claude-envoy", "version": "14.0.0"},
+        }]}}}, {f"claude-envoy@{name}": True})
+        self.register({name: ({"source": "github", "repo": CATALOG}, FRESH)})
+        self.install({})
+        self.set_state(catalogs={name: {"name": name, "sha": "7" * 40, "plugins": {"claude-envoy": "14.0.0"}}})
+        self.with_overlay(f"{SOURCES}={CATALOG}")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn(f"claude-envoy@{name}", self.installed())
+        self.assertEqual(len(self.owned_lines(r, name)), 1, r.stdout)
+
+    def prepare_owned_by_a_broken_overlay(self) -> Path:
+        """team-skills is stale with helper 0.1.0 installed, and the overlay's env.sh names its source.
+        Returns the checkout's copy of scripts/overlay-env.sh."""
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()}, "team-skills": (TEAM, LONG_AGO)})
+        self.install({**self.current(), "helper@team-skills": ("0.1.0", "c" * 40)})
+        self.set_state(catalogs={**CATALOGS, TEAM["repo"]: {
+            "name": "team-skills", "sha": "b" * 40, "plugins": {"helper": "0.2.0"}}})
+        self.with_overlay(f"{SOURCES}={TEAM['repo']}")
+        self.log.unlink(missing_ok=True)
+        helper = self.checkout / "scripts" / OVERLAY_ENV.name
+        _ = shutil.copy2(OVERLAY_ENV, helper)
+        return helper
+
+    def assert_the_run_owns_every_marketplace(self, r: subprocess.CompletedProcess[str], reason: str) -> None:
+        """As without the value, the run fetched team-skills and updated helper, and its only stderr is
+        one line of its own, not dotfiles_overlay_missing's, that says the value could not be read and
+        REASON."""
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update helper@team-skills"])
+        self.assertEqual(self.installed()["helper@team-skills"]["version"], "0.2.0")
+        self.assertNotIn(OWNED, r.stdout)
+        said = r.stderr.splitlines()
+        self.assertEqual(len(said), 1, r.stderr)
+        self.assertNotIn(MISSING, said[0])
+        self.assertIn(f"{SOURCES} {UNREAD}", said[0])
+        self.assertIn(reason, said[0])
+
+    def test_without_sh_the_run_owns_every_marketplace_and_says_why(self) -> None:
+        _ = self.prepare_owned_by_a_broken_overlay()
+        tools = self.root / "tools"
+        tools.mkdir()
+        for tool in ("python3", "git"):
+            (tools / tool).symlink_to(cast(str, shutil.which(tool, path="/usr/bin:/bin")))
+        self.env["PATH"] = f"{self.root / 'bin'}:{tools}"
+        self.assertIsNone(shutil.which("sh", path=self.env["PATH"]))
+        r = self.update()
+        self.assert_the_run_owns_every_marketplace(r, "sh could not start")
+
+    def test_a_helper_that_exits_with_another_status_leaves_the_run_every_marketplace(self) -> None:
+        """overlay-env.sh exits 7 while it is sourced, or dotfiles_overlay_value prints team-skills's
+        source and returns 7: neither is a value nor a missing one."""
+        for case, tail in {"exit while sourced": "exit 7\n",
+                           "print and return 7": "dotfiles_overlay_value() { printf '%s\\n' example-org/team-skills; return 7; }\n"}.items():
+            with self.subTest(case):
+                helper = self.prepare_owned_by_a_broken_overlay()
+                _ = helper.write_text(OVERLAY_ENV.read_text(encoding="utf-8") + tail, encoding="utf-8")
+                r = self.update()
+                self.assert_the_run_owns_every_marketplace(r, "dotfiles_overlay_value exited 7")
+
+    def test_a_helper_that_hangs_gets_one_deadline_for_the_whole_read(self) -> None:
+        """overlay-env.sh hangs while it is sourced, so dotfiles_overlay_value and then
+        dotfiles_overlay_missing would each hang: the whole read stops at one 30 s deadline, not two,
+        and the run owns every marketplace."""
+        helper = self.prepare_owned_by_a_broken_overlay()
+        _ = helper.write_text(OVERLAY_ENV.read_text(encoding="utf-8") + "exec sleep 120\n", encoding="utf-8")
+        started = time.monotonic()
+        r = self.update()
+        took = time.monotonic() - started
+        self.assertLess(took, 55, f"the run took {took:.1f} s; two 30 s deadlines take 60 s or more")
+        self.assert_the_run_owns_every_marketplace(r, "still ran when the read's 30 s were up")
+
+    def test_a_value_that_is_not_utf8_leaves_the_run_every_marketplace(self) -> None:
+        _ = self.prepare_owned_by_a_broken_overlay()
+        _ = (self.checkout / ".secrets" / "dotfiles" / "env.sh").write_bytes(
+            f"{SOURCES}={TEAM['repo']}".encode() + b"\xff\n")
+        r = self.update()
+        self.assert_the_run_owns_every_marketplace(r, "dotfiles_overlay_value printed bytes that are not UTF-8")
 
 
 @final

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Tests for dotfiles-follow: it fast-forwards a clean checkout and installs its tools, keeps the
-SECRET_FILES copies, and refuses, changing nothing, on every other change.
+KEPT_FILES copies, follows the private overlay, and refuses, changing nothing, on every other
+change.
 
-Each case builds a throwaway origin and a clone of it at $HOME/.dotfiles in a temp dir, with the
-real devbox/sami-devbox-provision (so the kept files are read from its SECRET_FILES) and the real
-devbox/sami-devbox-check (so the pin lines that run are the check's own), and stand-in `mise` and
-`knives` on PATH. A run's reports are what run_once returns (it writes them to its log too). A
-refusal case prints the report and asserts that HEAD, the index and every file of the checkout are
-as they were.
+Each case builds a throwaway origin and a clone of it at $HOME/.dotfiles in a temp dir, with a
+private overlay at $HOME/.dotfiles/.secrets that is a clone of a throwaway overlay origin, and
+stand-in `mise`, `knives`, `bun` and `systemctl` on PATH (the pin check is the follower's own,
+check_pins). A run's reports are what run_once returns (it writes them to its log too). A refusal
+case prints the report and asserts that HEAD, the index and every file of the checkout are as
+they were.
 """
 
 import argparse
@@ -57,7 +58,7 @@ case "$1" in
         [ "${FAKE_MISE_RC:-0}" = 0 ] || echo "mise ERROR Failed to install github:sjawhar/knives@3.2.2: HTTP 403" >&2
         exit "${FAKE_MISE_RC:-0}"
         ;;
-    ls) exit 0 ;;
+    ls) [ -z "${FAKE_MISE_MISSING:-}" ] || echo "$FAKE_MISE_MISSING"; exit 0 ;;
 esac
 exit 0
 """
@@ -69,6 +70,12 @@ FAKE_BUN = """#!/bin/sh
 echo "bun $* in ${PWD##*/.dotfiles/} data=${MISE_DATA_DIR-unset}" >> "$FAKE_LOG"
 [ "${FAKE_BUN_RC:-0}" = 0 ] || echo "error: lockfile had changes, but lockfile is frozen" >&2
 exit "${FAKE_BUN_RC:-0}"
+"""
+FAKE_SYSTEMCTL = """#!/bin/sh
+# systemctl: logs its arguments to FAKE_SYSTEMCTL_LOG, prints FAKE_SYSTEMCTL_OUT and exits FAKE_SYSTEMCTL_RC.
+echo "systemctl $*" >> "$FAKE_SYSTEMCTL_LOG"
+[ -z "${FAKE_SYSTEMCTL_OUT:-}" ] || echo "$FAKE_SYSTEMCTL_OUT" >&2
+exit "${FAKE_SYSTEMCTL_RC:-0}"
 """
 PLUGINS_V1 = '{\n  "dependencies": {\n    "@sjawhar/pi-envoy": "15.1.2"\n  }\n}\n'
 PLUGINS_V2 = '{\n  "dependencies": {\n    "@sjawhar/pi-envoy": "15.5.0"\n  }\n}\n'
@@ -89,7 +96,9 @@ class Harness(unittest.TestCase):
         self.fake_log = root / "fake.log"
         fakebin = root / "bin"
         fakebin.mkdir()
-        for name, body in (("mise", FAKE_MISE), ("knives", FAKE_KNIVES), ("bun", FAKE_BUN)):
+        self.fakebin = fakebin
+        self.systemctl_log = root / "systemctl.log"
+        for name, body in (("mise", FAKE_MISE), ("knives", FAKE_KNIVES), ("bun", FAKE_BUN), ("systemctl", FAKE_SYSTEMCTL)):
             (fakebin / name).write_text(body)
             (fakebin / name).chmod(0o755)
         env = {
@@ -102,6 +111,7 @@ class Harness(unittest.TestCase):
             PATH=f"{fakebin}:{os.environ['PATH']}",
             XDG_CONFIG_HOME=str(root / "config"),
             FAKE_LOG=str(self.fake_log),
+            FAKE_SYSTEMCTL_LOG=str(self.systemctl_log),
             FAKE_MISE_RC="0",
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=str(root / "gitconfig"),
@@ -116,9 +126,6 @@ class Harness(unittest.TestCase):
 
         self.sh("git", "init", "-q", "--bare", str(self.origin))
         self.sh("git", "clone", "-q", str(self.origin), str(self.upstream))
-        (self.upstream / "devbox").mkdir()
-        for name in ("sami-devbox-provision", "sami-devbox-check"):
-            shutil.copy2(DOTFILES / "devbox" / name, self.upstream / "devbox" / name)
         (self.upstream / "mise.toml").write_text(f'[tools]\n"github:sjawhar/knives" = "{PIN}"\n')
         (self.upstream / "secrets.env").write_text("COMMITTED=1\n")
         (self.upstream / "scripts").mkdir()
@@ -135,8 +142,16 @@ class Harness(unittest.TestCase):
         (self.repo / "secrets.env").write_text("COMMITTED=1\nWORKING_COPY=1\n")
         (self.repo / "omp").mkdir(exist_ok=True)
         (self.repo / "omp" / "models.local.yml").write_text("providers: {}\n")
-        (self.repo / ".secrets").mkdir()
-        (self.repo / ".secrets" / "secrets.local.env").write_text("X=1\n")
+        self.overlay_origin = root / "overlay.git"
+        self.overlay_upstream = root / "overlay-upstream"
+        self.overlay = self.repo / ".secrets"
+        self.sh("git", "init", "-q", "--bare", str(self.overlay_origin))
+        self.sh("git", "clone", "-q", str(self.overlay_origin), str(self.overlay_upstream))
+        self.overlay_tip = self.commit_overlay(
+            "the overlay", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox\n", ".gitignore": "secrets.local.env\n"}
+        )
+        self.sh("git", "clone", "-q", str(self.overlay_origin), str(self.overlay))
+        (self.overlay / "secrets.local.env").write_text("X=1\n")
         self.default_state_patch = unittest.mock.patch.object(FOLLOW, "DEFAULT_STATE", self.state)
         self.default_state_patch.start()
 
@@ -160,6 +175,20 @@ class Harness(unittest.TestCase):
         self.sh("git", "push", "-q", "origin", "HEAD:main", cwd=self.upstream)
         return self.sh("git", "rev-parse", "HEAD", cwd=self.upstream)
 
+    def commit_overlay(self, message: str, **files: str) -> str:
+        """Commit FILES (named as commit_upstream names them) to the overlay's origin: its new tip."""
+        for name, body in files.items():
+            path = self.overlay_upstream / name.replace("__", "/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        self.sh("git", "add", "-A", cwd=self.overlay_upstream)
+        self.sh("git", "commit", "-q", "-m", message, cwd=self.overlay_upstream)
+        self.sh("git", "push", "-q", "origin", "HEAD:main", cwd=self.overlay_upstream)
+        return self.sh("git", "rev-parse", "HEAD", cwd=self.overlay_upstream)
+
+    def overlay_head(self) -> str:
+        return self.sh("git", "rev-parse", "HEAD", cwd=self.overlay)
+
     def head(self) -> str:
         return self.sh("git", "rev-parse", "HEAD", cwd=self.repo)
 
@@ -182,7 +211,6 @@ class Harness(unittest.TestCase):
             "repo": self.repo,
             "remote": "origin",
             "branch": "main",
-            "provision": self.repo / "devbox/sami-devbox-provision",
             "state": self.state,
             "fetch_grace": 3,
             "fetch_timeout": 60.0,
@@ -226,8 +254,9 @@ class Harness(unittest.TestCase):
         return json.loads(self.state.read_text())
 
     def tools_passed(self) -> None:
-        """A state whose tools step already passed at HEAD, so a run skips that step."""
-        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
+        """A state whose tools step already passed at HEAD, with the overlay at its HEAD, so a run
+        skips that step."""
+        self.state.write_text(json.dumps({"tools_ok_head": self.head(), "tools_ok_overlay": self.overlay_head()}))
 
     def show(self, case: str, messages: list[str], before: dict, after: dict) -> None:
         print(f"\n===== {case}: {len(messages)} report(s) in the run's log", file=sys.stderr)
@@ -297,9 +326,10 @@ class InstallTools(Harness):
         self.assertEqual(records, [f"install data={self.home / '.mise'}"])
 
     def write_recording_pin_check(self) -> None:
-        check = self.repo / "devbox/sami-devbox-check"
-        check.write_text('#!/bin/sh\necho "check data=${MISE_DATA_DIR-unset}" >> "$FAKE_LOG"\n')
-        check.chmod(0o755)
+        """A `knives` that records the MISE_DATA_DIR the pin check (check_pins) gives it."""
+        knives = self.fakebin / "knives"
+        knives.write_text(f'#!/bin/sh\necho "check data=${{MISE_DATA_DIR-unset}}" >> "$FAKE_LOG"\necho "knives {PIN}"\n')
+        knives.chmod(0o755)
 
     def assert_tools_use_data_directory(self, expected: Path) -> None:
         records = self.fake_log.read_text().splitlines()
@@ -397,15 +427,20 @@ echo "link $DOTFILES_DIR" >> "$FAKE_LOG"
 [ "${FAKE_LINK_RC:-0}" = 0 ] || echo "omp-link-rules: ~/.omp/agent/rules/new-rule.md is a file that differs" >&2
 exit "${FAKE_LINK_RC:-0}"
 """
-TOOLS_PASSED = "tools: mise install, frozen Bun install, marketplace pins and sami-devbox-check --pins passed"
+TOOLS_PASSED = (
+    "tools: daemon-reload, mise install, frozen Bun install, marketplace pins, Claude Code plugins,"
+    " the pin check and the overlay's installer passed"
+)
+RULES_LINKED = "rules: omp/rules/*.md, and the overlay's, linked into ~/.omp/agent/rules/"
 
 
 def tools_passed_in(other: Path) -> str:
     """What install_tools logs in OTHER, a checkout that is not ~/.dotfiles, once mise, Bun and the
     pin check passed: it names only what ran, and the steps it skipped there."""
     return (
-        "tools: mise install, frozen Bun install and sami-devbox-check --pins passed;"
-        f" rules and marketplace plugins skipped: {other} is not ~/.dotfiles"
+        "tools: mise install, frozen Bun install and the pin check passed; daemon-reload, rules,"
+        " marketplace plugins, Claude Code plugins and the overlay's installer skipped:"
+        f" {other} is not ~/.dotfiles"
     )
 
 
@@ -428,10 +463,10 @@ class RuleLinks(Harness):
     def test_only_home_dotfiles_links_the_omp_rules(self) -> None:
         other = self.other_checkout()
         with self.subTest(checkout="another clone"):
-            lines = self.logged_run(1_000_000.0, repo=other, provision=other / "devbox/sami-devbox-provision")
+            lines = self.logged_run(1_000_000.0, repo=other)
             self.assertEqual(self.links(), [])
             self.assertIn(f"rules: {other} is not ~/.dotfiles; omp rules not linked", lines)
-            self.assertNotIn("rules: omp/rules/*.md linked into ~/.omp/agent/rules/", lines)
+            self.assertNotIn(RULES_LINKED, lines)
             self.assertIn(tools_passed_in(other), lines)
             self.assertNotIn(TOOLS_PASSED, lines)
         with self.subTest(checkout="~/.dotfiles"):
@@ -439,7 +474,7 @@ class RuleLinks(Harness):
             lines = self.logged_run(1_000_600.0)
             self.assertEqual(self.head(), self.new)
             self.assertEqual(self.links()[before:], [str(self.repo)])
-            self.assertIn("rules: omp/rules/*.md linked into ~/.omp/agent/rules/", lines)
+            self.assertIn(RULES_LINKED, lines)
             self.assertFalse([line for line in lines if "omp rules not linked" in line], lines)
             self.assertIn(TOOLS_PASSED, lines)
 
@@ -462,7 +497,7 @@ class RuleLinks(Harness):
                 incident = self.state_data()["incidents"]["tools"]
                 other = make()
                 self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=other) == self.new, same_head)
-                lines = self.logged_run(now + 600, repo=other, provision=other / "devbox/sami-devbox-provision")
+                lines = self.logged_run(now + 600, repo=other)
                 self.assertIn(f"rules: {other} is not ~/.dotfiles; omp rules not linked", lines)
                 self.assertIn(tools_passed_in(other), lines)
                 self.assertEqual(self.state_data()["incidents"].get("tools"), incident)
@@ -476,13 +511,23 @@ class RuleLinks(Harness):
 
 
 class Follows(Harness):
-    def test_secret_files_come_from_the_provision_script(self) -> None:
-        kept, note = FOLLOW.kept_paths(self.repo, self.repo / "devbox/sami-devbox-provision")
-        self.assertEqual(note, "")
-        self.assertEqual(kept, {"secrets.env"})
-        entries = FOLLOW.secret_files(self.repo / "devbox/sami-devbox-provision")
-        self.assertIn(".dotfiles/secrets.env", entries)
-        self.assertIn(".dotfiles/.secrets/", entries)
+    def test_the_kept_files_are_kept_files_git_tracks_in_home_dotfiles_only(self) -> None:
+        kept, note = FOLLOW.kept_paths(self.repo)
+        self.assertEqual((kept, note), ({"secrets.env"}, ""))
+        self.assertEqual(FOLLOW.KEPT_FILES, ("secrets.env",))
+        other = self.other_checkout()
+        self.assertEqual(FOLLOW.kept_paths(other), (set(), ""))
+        self.sh("git", "rm", "-q", "-f", "secrets.env", cwd=self.repo)
+        self.sh("git", "commit", "-q", "-m", "no secrets.env", cwd=self.repo)
+        self.assertEqual(FOLLOW.kept_paths(self.repo)[0], set())
+
+    def test_a_modified_kept_file_fast_forwards_past_a_change_that_leaves_it_alone(self) -> None:
+        self.assertEqual(self.sh("git", "status", "--porcelain", "--", "secrets.env", cwd=self.repo), "M secrets.env")
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        self.assertEqual(self.run_follow(), [])
+        self.assertEqual(self.head(), new)
+        self.assertEqual((self.repo / "secrets.env").read_text(), "COMMITTED=1\nWORKING_COPY=1\n")
+        self.assertEqual(self.state_data()["incidents"], {})
 
     def test_fast_forwards_keeps_the_secrets_copy_and_installs_tools(self) -> None:
         new = self.commit_upstream("change a tool", scripts__tool="v2\n")
@@ -621,6 +666,469 @@ class Refuses(Harness):
         self.assertIn("CANNOT FETCH origin/main", messages[0])
 
 
+class PinCheck(Harness):
+    """The pin check (check_pins) in place of the old box check's pin mode: the installed knives is
+    the mise.toml pin, and `mise ls --missing` lists nothing."""
+
+    def test_passes_with_the_pinned_knives_and_nothing_missing(self) -> None:
+        self.assertEqual(
+            FOLLOW.check_pins(self.repo, 30, {}),
+            (True, [f"ok   knives: knives {PIN} (the mise.toml pin)", "ok   mise: every pin in mise.toml is installed"]),
+        )
+        with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
+            self.assertEqual(FOLLOW.install_tools(self.repo, self.options()), "")
+        lines = [call.args[0] for call in logged.call_args_list]
+        self.assertIn(f"  ok   knives: knives {PIN} (the mise.toml pin)", lines)
+        self.assertIn("  ok   mise: every pin in mise.toml is installed", lines)
+
+    def test_a_missing_mise_pin_fails_the_tools_step(self) -> None:
+        os.environ["FAKE_MISE_MISSING"] = "node 22.0.0 (missing)\npython 3.13.1 (missing)"
+        why = FOLLOW.install_tools(self.repo, self.options())
+        self.assertTrue(why.startswith("`mise install` and the plugin installs passed, but the pin check failed:"), why)
+        self.assertIn("FAIL mise ls --missing: node 22.0.0 (missing);python 3.13.1 (missing)", why)
+        self.assertIn(f"ok   knives: knives {PIN} (the mise.toml pin)", why)
+
+    def test_a_knives_that_cannot_start_fails_the_check(self) -> None:
+        (self.fakebin / "knives").unlink()
+        with unittest.mock.patch.dict(os.environ, {"PATH": f"{self.fakebin}:/usr/bin:/bin"}):
+            passed, lines = FOLLOW.check_pins(self.repo, 30, {})
+        self.assertFalse(passed)
+        self.assertTrue(lines[0].startswith(f"FAIL knives: want 'knives {PIN}', got: "), lines)
+
+    def test_a_mise_that_fails_silently_fails_the_check(self) -> None:
+        """`mise ls --missing` that exits 1 and prints nothing is a failure, not "nothing missing"."""
+        mise = self.fakebin / "mise"
+        mise.write_text('#!/bin/sh\n[ "$1" = ls ] && exit 1\nexit 0\n')
+        mise.chmod(0o755)
+        passed, lines = FOLLOW.check_pins(self.repo, 30, {})
+        self.assertFalse(passed)
+        self.assertEqual(lines[1], "FAIL mise ls --missing exited 1: ")
+
+
+class OverlayFollow(Harness):
+    """Step 0: the private overlay, ~/.dotfiles/.secrets, follows its upstream by fast-forward
+    before the checkout does. One behind its upstream that cannot reach the tip is a condition and
+    holds nothing: the checkout follows main as with no overlay. A missing one is one log line."""
+
+    def test_a_clean_overlay_behind_its_upstream_fast_forwards_then_the_checkout(self) -> None:
+        tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual((self.overlay_head(), self.head()), (tip, new))
+        self.assertEqual((self.overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=devbox2\n")
+        self.assertEqual((self.overlay / "secrets.local.env").read_text(), "X=1\n", "an ignored file is no change")
+        self.assertTrue([line for line in lines if line.startswith("fast-forwarded the private overlay ")], lines)
+        self.assertTrue([line for line in lines if "; overlay: fast-forwarded;" in line], lines)
+        self.assertEqual(self.state_data()["incidents"], {})
+
+    def test_an_edit_git_will_not_carry_holds_the_overlay_and_the_checkout_still_moves(self) -> None:
+        """An edit here to a file the overlay's upstream changes: git refuses the fast-forward, so the
+        overlay stays where it is, its condition names git's refusal, and the checkout moves."""
+        old_overlay = self.overlay_head()
+        tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        (self.overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
+        messages = self.run_follow()
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: `git -C ~/.dotfiles/.secrets merge --ff-only ", messages[0])
+        self.assertIn("would be overwritten by merge", messages[0])
+        self.assertIn("The overlay stays at its HEAD; ~/.dotfiles still follows main.", messages[0])
+        self.assertEqual((self.head(), self.overlay_head()), (new, old_overlay))
+        self.assertEqual((self.overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")
+        self.assertEqual((self.repo / "scripts/tool").read_text(), "v2\n")
+        self.assertEqual(self.run_follow(now=1_000_600.0), [])
+        self.sh("git", "checkout", "--", "dotfiles/env.sh", cwd=self.overlay)
+        cleared = self.run_follow(now=1_001_200.0)
+        self.assertEqual(len(cleared), 1, cleared)
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
+        self.assertEqual((self.head(), self.overlay_head()), (new, tip))
+
+    def test_a_missing_overlay_is_one_line_and_holds_nothing(self) -> None:
+        shutil.rmtree(self.overlay)
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.head(), new)
+        self.assertIn(
+            "overlay: ~/.dotfiles has no private overlay of its own (~/.dotfiles/.secrets does not exist); none followed",
+            lines,
+        )
+        self.assertEqual(self.state_data()["tools_ok_head"], new)
+        self.assertEqual(self.state_data()["incidents"], {})
+
+    def test_a_plain_secrets_directory_is_no_overlay(self) -> None:
+        shutil.rmtree(self.overlay)
+        (self.overlay / "dotfiles").mkdir(parents=True)
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.head(), new)
+        self.assertIn(
+            "overlay: ~/.dotfiles has no private overlay of its own (~/.dotfiles/.secrets is not a git checkout of its"
+            " own); none followed",
+            lines,
+        )
+
+    def test_a_failed_overlay_fetch_holds_nothing_and_is_reported_after_the_grace(self) -> None:
+        self.sh("git", "remote", "set-url", "origin", str(self.home / "missing.git"), cwd=self.overlay)
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        self.assertEqual(self.run_follow(now=1_000_000.0), [])
+        self.assertEqual(self.head(), new)
+        self.assertEqual(self.run_follow(now=1_000_600.0), [])
+        messages = self.run_follow(now=1_001_200.0)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: `git -C ~/.dotfiles/.secrets fetch` failed on the last 3 runs", messages[0])
+        self.assertEqual(self.head(), new)
+
+    def test_an_overlay_ahead_of_its_upstream_is_left_as_it_is(self) -> None:
+        (self.overlay / "dotfiles/extra").write_text("x\n")
+        self.sh("git", "add", "dotfiles/extra", cwd=self.overlay)
+        self.sh("git", "commit", "-q", "-m", "an unpushed overlay commit", cwd=self.overlay)
+        ahead = self.overlay_head()
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        self.assertEqual(self.run_follow(), [])
+        self.assertEqual((self.head(), self.overlay_head()), (new, ahead))
+
+    def test_a_diverged_overlay_is_reported_and_the_checkout_still_moves(self) -> None:
+        self.commit_overlay("upstream's overlay commit", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        (self.overlay / "dotfiles/extra").write_text("x\n")
+        self.sh("git", "add", "dotfiles/extra", cwd=self.overlay)
+        self.sh("git", "commit", "-q", "-m", "a local overlay commit", cwd=self.overlay)
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        messages = self.run_follow()
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
+        self.assertIn("this tool never rebases", messages[0])
+
+    def test_an_overlay_fast_forward_alone_runs_the_tools_step(self) -> None:
+        """The overlay's rules, links and installer change with it, so a run that fast-forwards
+        only the overlay runs the tools step again; control: a run that moves nothing does not."""
+        self.assertEqual(self.run_follow(now=1_000_000.0), [])
+        self.assertEqual(self.run_follow(now=1_000_600.0), [])
+        self.assertEqual(len(self.systemctl_log.read_text().splitlines()), 1, "control: tools ran once, at HEAD")
+        tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        lines = self.logged_run(1_001_200.0)
+        self.assertEqual(self.overlay_head(), tip)
+        self.assertEqual(len(self.systemctl_log.read_text().splitlines()), 2, lines)
+        self.assertIn(TOOLS_PASSED, lines)
+
+
+class OverlayHoldsNothing(Harness):
+    """The overlay's state never holds or fails the checkout's own update: a public change is
+    judged and moved as on main 5da7740d, which had no overlay step, and the overlay's problem is
+    its own condition, PRIVATE OVERLAY NOT FOLLOWED, said once.
+
+    On 5da7740d each case below, run as main() runs it, exits 0. The unrelated change
+    fast-forwards and reports nothing, with or without a .secrets clone; the change to
+    secrets.env leaves HEAD and the copy as they were, with one report: DOTFILES NOT FOLLOWING
+    MAIN, MAIN CHANGES A KEPT FILE."""
+
+    def follow_main(self) -> tuple[int, list[str]]:
+        """One run of main() as the unit starts it, on this case's state: (its exit code, its reports)."""
+        reports: list[str] = []
+        run_once = FOLLOW.run_once
+
+        def recorded(options: argparse.Namespace) -> list[str]:
+            reports.extend(run_once(options))
+            return reports
+
+        with (
+            unittest.mock.patch.object(sys, "argv", ["dotfiles-follow", "--state", str(self.state)]),
+            unittest.mock.patch.object(FOLLOW.time, "time", lambda: 1_000_000.0),
+            unittest.mock.patch.object(FOLLOW, "run_once", recorded),
+        ):
+            code = FOLLOW.main()
+        return code, reports
+
+    def test_an_overlay_with_no_upstream_lets_an_unrelated_change_move_as_on_main(self) -> None:
+        overlay = self.overlay_head()
+        self.sh("git", "branch", "--unset-upstream", cwd=self.overlay)
+        new = self.commit_upstream("an unrelated change", **{"other.txt": "an unrelated change\n"})
+        code, reports = self.follow_main()
+        self.assertEqual((code, self.head(), self.overlay_head()), (0, new, overlay))
+        self.assertEqual((self.repo / "other.txt").read_text(), "an unrelated change\n")
+        self.assertEqual(self.state_data()["tools_ok_head"], new, "the tools step ran at the new HEAD")
+        self.assertEqual(len(reports), 1, reports)
+        self.assertIn("is on main, but its private overlay is not followed", reports[0].splitlines()[0])
+        self.assertEqual(reports[0].count("PRIVATE OVERLAY NOT FOLLOWED: "), 1, reports[0])
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: ~/.dotfiles/.secrets has no upstream branch", reports[0])
+        self.assertIn(f"It fast-forwarded the checkout to {new[:12]} and changed nothing else", reports[0])
+        self.assertEqual(sorted(self.state_data()["incidents"]), ["overlay"])
+
+    def test_no_overlay_lets_an_unrelated_change_move_as_on_main(self) -> None:
+        shutil.rmtree(self.overlay)
+        new = self.commit_upstream("an unrelated change", **{"other.txt": "an unrelated change\n"})
+        code, reports = self.follow_main()
+        self.assertEqual((code, self.head()), (0, new))
+        self.assertEqual(self.state_data()["tools_ok_head"], new, "the tools step ran at the new HEAD")
+        self.assertEqual(reports, [])
+        self.assertEqual(self.state_data()["incidents"], {})
+
+    def test_a_change_to_a_kept_file_is_held_as_on_main_beside_an_overlay_with_no_upstream(self) -> None:
+        old = self.head()
+        self.sh("git", "branch", "--unset-upstream", cwd=self.overlay)
+        self.commit_upstream("rotate a key", **{"secrets.env": "COMMITTED=2\n"})
+        code, reports = self.follow_main()
+        self.assertEqual((code, self.head()), (0, old))
+        self.assertEqual((self.repo / "secrets.env").read_text(), "COMMITTED=1\nWORKING_COPY=1\n")
+        self.assertEqual(len(reports), 1, reports)
+        self.assertIn("DOTFILES NOT FOLLOWING MAIN", reports[0].splitlines()[0])
+        self.assertIn("MAIN CHANGES A KEPT FILE: ", reports[0])
+        self.assertIn("changes secrets.env, which differs here on purpose", reports[0])
+        self.assertEqual(reports[0].count("PRIVATE OVERLAY NOT FOLLOWED: "), 1, reports[0])
+        self.assertNotIn("is not fast-forwarded while its overlay is not current", reports[0])
+        self.assertEqual(sorted(self.state_data()["incidents"]), ["kept-file", "overlay"])
+
+
+OVERLAY_INSTALLER = """#!/bin/sh
+echo "overlay install $DOTFILES_DIR" >> "$FAKE_LOG"
+[ "${FAKE_OVERLAY_RC:-0}" = 0 ] || echo "overlay: a step failed" >&2
+exit "${FAKE_OVERLAY_RC:-0}"
+"""
+
+RECORDING_RELINK = """#!/bin/sh
+reloaded=no
+[ ! -e "$FAKE_SYSTEMCTL_LOG" ] || reloaded=yes
+echo "relink $DOTFILES_DIR reloaded=$reloaded" >> "$FAKE_LOG"
+echo "overlay-relink: a link moved"
+exit "${FAKE_RELINK_RC:-0}"
+"""
+
+
+class ToolsHooks(Harness):
+    """The tools step's parts beside mise and Bun, for ~/.dotfiles: the user manager's reload
+    first, Claude Code's plugin updater, and the overlay's installer last."""
+
+    def with_overlay_installer(self) -> None:
+        self.commit_overlay("an installer", **{"dotfiles/install.sh": OVERLAY_INSTALLER})
+        self.sh("git", "pull", "-q", "--ff-only", cwd=self.overlay)
+
+    def fake_lines(self) -> list[str]:
+        return self.fake_log.read_text().splitlines() if self.fake_log.exists() else []
+
+    def test_the_overlay_installer_runs_last_with_dotfiles_dir(self) -> None:
+        self.with_overlay_installer()
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.head(), new)
+        fake = self.fake_lines()
+        self.assertEqual(fake[-2:], ["ls --missing", f"overlay install {self.repo}"])
+        self.assertIn("overlay: bash .secrets/dotfiles/install.sh passed", lines)
+        self.assertIn(TOOLS_PASSED, lines)
+
+    def test_a_failing_overlay_installer_fails_the_tools_step(self) -> None:
+        self.with_overlay_installer()
+        os.environ["FAKE_OVERLAY_RC"] = "3"
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        messages = self.run_follow()
+        self.assertEqual(self.head(), new)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("is on main, but a post-update step failed", messages[0].splitlines()[0])
+        self.assertIn("TOOLS NOT INSTALLED: `bash .secrets/dotfiles/install.sh` in ~/.dotfiles exited 3:", messages[0])
+        self.assertIn("overlay: a step failed", messages[0])
+        os.environ["FAKE_OVERLAY_RC"] = "0"
+        cleared = self.run_follow(now=1_000_600.0)
+        self.assertEqual(len(cleared), 1, cleared)
+        self.assertIn("TOOLS NOT INSTALLED cleared", cleared[0])
+
+    def test_an_overlay_without_an_installer_runs_none(self) -> None:
+        self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertIn("overlay: ~/.dotfiles has no .secrets/dotfiles/install.sh; nothing to run", lines)
+        self.assertFalse([line for line in self.fake_lines() if line.startswith("overlay install")])
+        self.assertIn(TOOLS_PASSED, lines)
+
+    def test_another_checkout_runs_no_overlay_installer_and_reloads_nothing(self) -> None:
+        other = self.other_checkout()
+        (other / ".secrets/dotfiles").mkdir(parents=True)
+        (other / ".secrets/dotfiles/install.sh").write_text(OVERLAY_INSTALLER)
+        lines = self.logged_run(1_000_000.0, repo=other)
+        self.assertIn(f"overlay: {other} is not ~/.dotfiles; its .secrets/dotfiles/install.sh not run", lines)
+        self.assertIn(f"units: {other} is not ~/.dotfiles; user manager not reloaded", lines)
+        self.assertFalse([line for line in self.fake_lines() if line.startswith("overlay install")])
+        self.assertFalse(self.systemctl_log.exists())
+        self.assertIn(tools_passed_in(other), lines)
+
+    def test_a_legion_profile_skips_only_the_omp_plugin_commands(self) -> None:
+        """A machine whose omp profile file says legion runs no omp plugin command; Claude Code's
+        updater, the pin check and the overlay's installer run, and install_tools returns what it
+        returns for the default profile. Before, the skip returned a failure ahead of them."""
+        self.with_overlay_installer()
+        updater = self.repo / "scripts/claude-plugins-update"
+        updater.write_text('#!/bin/sh\necho "claude-plugins-update $DOTFILES_DIR" >> "$FAKE_LOG"\n')
+        updater.chmod(0o755)
+        profile = Path(os.environ["XDG_CONFIG_HOME"]) / "omp/profile"
+        profile.parent.mkdir(parents=True)
+        skipped = "plugins: omp plugin commands are not run because the machine profile is legion"
+        results: dict[str, tuple[str, list[str]]] = {}
+        said: dict[str, bool] = {}
+        for name in ("default", "legion"):
+            profile.write_text(f"{name}\n")
+            self.fake_log.unlink(missing_ok=True)
+            with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
+                why = FOLLOW.install_tools(self.repo, self.options())
+            ran = [line for line in self.fake_lines() if line.startswith(("claude-plugins-update", "ls --missing", "overlay install"))]
+            results[name] = (why, ran)
+            said[name] = skipped in [call.args[0] for call in logged.call_args_list]
+        self.assertEqual(results["legion"], results["default"])
+        self.assertEqual(
+            results["legion"],
+            ("", [f"claude-plugins-update {self.repo}", "ls --missing", f"overlay install {self.repo}"]),
+        )
+        self.assertEqual(said, {"default": False, "legion": True})
+
+    def test_the_user_manager_is_reloaded_first(self) -> None:
+        self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.systemctl_log.read_text().splitlines(), ["systemctl --user daemon-reload"])
+        self.assertIn("units: systemctl --user daemon-reload passed", lines)
+
+    def test_a_machine_with_no_user_manager_skips_the_reload(self) -> None:
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"
+        os.environ["FAKE_SYSTEMCTL_OUT"] = "Failed to connect to user scope bus via local transport: No such file or directory"
+        self.commit_upstream("change a tool", scripts__tool="v2\n")
+        lines = self.logged_run(1_000_000.0)
+        self.assertIn(
+            "units: no user manager to reload here: Failed to connect to user scope bus via local transport: No such file or directory",
+            lines,
+        )
+        self.assertIn(TOOLS_PASSED, lines)
+
+    def test_a_failed_reload_fails_the_tools_step(self) -> None:
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"
+        os.environ["FAKE_SYSTEMCTL_OUT"] = "Failed to reload daemon: Access denied"
+        self.commit_upstream("change a tool", scripts__tool="v2\n")
+        messages = self.run_follow()
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("TOOLS NOT INSTALLED: `systemctl --user daemon-reload` exited 1:", messages[0])
+        self.assertIn("Access denied", messages[0])
+        self.assertNotIn("install", self.fake_lines(), "nothing after the reload ran")
+
+    def test_a_failed_claude_plugin_update_fails_the_tools_step(self) -> None:
+        updater = '#!/bin/sh\necho "claude update $DOTFILES_DIR" >> "$FAKE_LOG"\necho "claude: no such plugin" >&2\nexit 2\n'
+        self.commit_upstream("an updater", **{"scripts/claude-plugins-update": updater})
+        (self.upstream / "scripts/claude-plugins-update").chmod(0o755)
+        self.commit_upstream("make it executable")
+        messages = self.run_follow()
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("TOOLS NOT INSTALLED: `scripts/claude-plugins-update` exited 2:", messages[0])
+        self.assertIn("claude: no such plugin", messages[0])
+        self.assertIn(f"claude update {self.repo}", self.fake_lines())
+
+    def with_relink(self) -> str:
+        self.commit_upstream("a relinker", **{"scripts/overlay-relink": RECORDING_RELINK})
+        (self.upstream / "scripts/overlay-relink").chmod(0o755)
+        return self.commit_upstream("make it executable")
+
+    def test_overlay_relink_runs_before_the_reload_and_mise(self) -> None:
+        new = self.with_relink()
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.head(), new)
+        fake = self.fake_lines()
+        self.assertIn(f"relink {self.repo} reloaded=no", fake, "the user manager reloads after the relink")
+        self.assertEqual(self.systemctl_log.read_text().splitlines(), ["systemctl --user daemon-reload"])
+        self.assertLess(fake.index(f"relink {self.repo} reloaded=no"), fake.index("install"), fake)
+        self.assertIn("relink: overlay-relink: a link moved", lines)
+        self.assertIn(TOOLS_PASSED, lines)
+
+    def test_a_failed_overlay_relink_fails_the_tools_step(self) -> None:
+        os.environ["FAKE_RELINK_RC"] = "4"
+        self.with_relink()
+        messages = self.run_follow()
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("TOOLS NOT INSTALLED: `scripts/overlay-relink` in ~/.dotfiles exited 4:", messages[0])
+        self.assertNotIn("install", self.fake_lines(), "nothing after the relink ran")
+        self.assertFalse(self.systemctl_log.exists(), "no reload after a failed relink")
+
+    def test_another_checkout_runs_no_overlay_relink(self) -> None:
+        self.with_relink()
+        other = self.other_checkout()
+        self.assertTrue((other / "scripts/overlay-relink").is_file(), "control: the clone has it")
+        self.logged_run(1_000_000.0, repo=other)
+        self.assertFalse([line for line in self.fake_lines() if line.startswith("relink ")])
+
+    def overlay_installs(self) -> int:
+        return len([line for line in self.fake_lines() if line.startswith("overlay install")])
+
+    def test_an_overlay_a_person_updated_by_hand_runs_the_tools_step_again(self) -> None:
+        """The review's case: a tools pass kept by HEAD alone let the recovery that
+        dotfiles_overlay_missing names, `git -C ~/.dotfiles/.secrets pull --ff-only`, leave HEAD
+        where it was, the run said ok, and the overlay's installer never ran. The pass is kept by
+        the pair (HEAD, the overlay's HEAD). Control: a run that moves neither skips the step."""
+        self.with_overlay_installer()
+        before = self.overlay_head()
+        self.assertEqual(self.run_follow(now=1_000_000.0), [])
+        self.assertEqual(self.overlay_installs(), 1)
+        self.assertEqual(self.state_data()["tools_ok_overlay"], before)
+        lines = self.logged_run(1_000_600.0)
+        self.assertEqual(self.overlay_installs(), 1, "control: nothing moved, so the tools step is skipped")
+        self.assertNotIn(TOOLS_PASSED, lines)
+        head = self.head()
+        tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        self.sh("git", "pull", "-q", "--ff-only", cwd=self.overlay)
+        lines = self.logged_run(1_001_200.0)
+        self.assertEqual((self.head(), self.overlay_head()), (head, tip))
+        self.assertTrue([line for line in lines if "; overlay: current;" in line], "the run itself moved nothing")
+        self.assertEqual(self.overlay_installs(), 2, lines)
+        self.assertIn(
+            f"tools: the private overlay is at {tip[:12]}, and the last tools pass at this HEAD had it at"
+            f" {before[:12]}; the tools step runs again",
+            lines,
+        )
+        self.assertIn(TOOLS_PASSED, lines)
+        self.assertEqual((self.state_data()["tools_ok_overlay"], self.state_data()["last_outcome"]), (tip, "ok"))
+        self.logged_run(1_001_800.0)
+        self.assertEqual(self.overlay_installs(), 2, "the new pair is recorded, so the next run skips the step")
+
+    def test_an_overlay_that_appears_runs_the_tools_step_again(self) -> None:
+        self.with_overlay_installer()
+        aside = Path(self.tmp.name) / "overlay-aside"
+        self.overlay.rename(aside)
+        lines = self.logged_run(1_000_000.0)
+        self.assertIn(
+            "overlay: ~/.dotfiles has no private overlay of its own (~/.dotfiles/.secrets does not exist); none followed",
+            lines,
+        )
+        self.assertEqual(self.state_data()["tools_ok_overlay"], "absent")
+        self.assertEqual(self.overlay_installs(), 0)
+        aside.rename(self.overlay)
+        lines = self.logged_run(1_000_600.0)
+        self.assertEqual(self.overlay_installs(), 1, lines)
+        self.assertEqual(self.state_data()["tools_ok_overlay"], self.overlay_head())
+
+    def test_a_state_file_from_before_the_pair_runs_the_tools_step_once(self) -> None:
+        self.with_overlay_installer()
+        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.overlay_installs(), 1, lines)
+        self.assertIn(
+            f"tools: the private overlay is at {self.overlay_head()[:12]}, and the last tools pass at this HEAD"
+            " had it at no recorded commit; the tools step runs again",
+            lines,
+        )
+        self.logged_run(1_000_600.0)
+        self.assertEqual(self.overlay_installs(), 1, "the pair is recorded now, so the next run skips the step")
+
+    def test_a_condition_still_open_for_a_new_reason_logs_the_reason_once(self) -> None:
+        """A condition is reported once, when it opens. A later run that finds it for another reason
+        logs one line with that reason and sends nothing; a run that finds the same reason logs none."""
+        os.environ["FAKE_MISE_RC"] = "1"
+        messages = self.run_follow(now=1_000_000.0)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("TOOLS NOT INSTALLED: `mise install` in ~/.dotfiles exited 1:", messages[0])
+        os.environ["FAKE_MISE_RC"] = "0"
+        os.environ["FAKE_BUN_RC"] = "1"
+        lines = self.logged_run(1_000_600.0)
+        still = [line for line in lines if line.startswith("TOOLS NOT INSTALLED is still open, now because: ")]
+        self.assertEqual(len(still), 1, lines)
+        self.assertIn("`bun install --frozen-lockfile` in ~/.dotfiles/omp/plugins exited 1:", still[0])
+        self.assertEqual(self.state_data()["incidents"]["tools"]["why"], still[0].partition("now because: ")[2])
+        self.assertEqual(self.state_data()["incidents"]["tools"]["opened_at"], 1_000_000.0)
+        lines = self.logged_run(1_001_200.0)
+        self.assertEqual([line for line in lines if "is still open" in line], [], "the same reason again: no line")
+
+
 STATE_PRIOR = {"last_run": 990_000.0, "incidents": {"tools": {"why": "open", "opened_at": 1.0}}}
 
 
@@ -690,7 +1198,7 @@ class StateFile(Harness):
 
 
 class DefaultStateFile(Harness):
-    """The state file of a run with no --state is per checkout (dispatch://INFRA-3365): ~/.dotfiles
+    """The state file of a run with no --state is per checkout: ~/.dotfiles
     keeps DEFAULT_STATE, the timer's file, and any other checkout gets a file of its own beside it.
     Before, the default did not depend on --repo, and --repo defaults to $DOTFILES_DIR, so a run of
     another checkout on the default opened and cleared ~/.dotfiles's conditions, overwrote its head,
@@ -806,7 +1314,7 @@ class DefaultStateFile(Harness):
 
 class TargetBytes(Harness):
     """A tracked file edited in place to exactly the bytes main holds: on 2026-11-03 a hand install
-    of pi-envoy 15.5.0 on sami-devbox wrote main's new omp/plugins/package.json and bun.lock 69 s
+    of pi-envoy 15.5.0 on a dev box wrote main's new omp/plugins/package.json and bun.lock 69 s
     after the pin was pushed, and the follower stopped until a person discarded the edits."""
 
     def pin_upstream(self) -> str:
@@ -893,9 +1401,9 @@ REGISTRY_RECORD = Path(".config/knives/repos.toml.source-sha256")
 
 
 def add_registry_render(upstream: Path) -> None:
-    """Put the real scripts/knives-registry-render (its mode kept) and the installers/lib.sh it
-    sources into UPSTREAM; the caller commits them."""
-    for name in ("scripts/knives-registry-render", "installers/lib.sh"):
+    """Put the real scripts/knives-registry-render (its mode kept) and the installers/lib.sh and
+    scripts/overlay-env.sh it sources into UPSTREAM; the caller commits them."""
+    for name in ("scripts/knives-registry-render", "scripts/overlay-env.sh", "installers/lib.sh"):
         (upstream / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(DOTFILES / name, upstream / name)
 
@@ -974,7 +1482,7 @@ class RegistryCopy:
 
 class KnivesRegistry(RegistryCopy, Harness):
     """A dev box's copy of the knives registry, ~/.config/knives/repos.toml, follows the committed
-    knives/repos.toml with no person's command (dispatch://INFRA-3365, R5): every run at HEAD runs
+    knives/repos.toml with no person's command: every run at HEAD runs
     the real scripts/knives-registry-render --if-changed after any fast-forward."""
 
     def setUp(self) -> None:
@@ -995,6 +1503,16 @@ class KnivesRegistry(RegistryCopy, Harness):
 
     def pull_registry_v2(self) -> str:
         return self.commit_upstream("knives: a new oh-my-pi release branch", **{"knives/repos.toml": REGISTRY_V2})
+
+    def registry_status(self, logged: unittest.mock.Mock) -> str:
+        """The one line the render logged about the copy. The fixture has no overlay, so the render
+        also logs one line saying the copy leaves out the work entries; no other registry line."""
+        rendered = [call.args[0] for call in logged.call_args_list if call.args[0].startswith("registry: ")]
+        overlay = [line for line in rendered if "leaves out the work entries" in line]
+        self.assertEqual(len(overlay), 1, rendered)
+        status = [line for line in rendered if line not in overlay]
+        self.assertEqual(len(status), 1, rendered)
+        return status[0]
 
     def test_a_pull_that_changes_the_registry_writes_the_copy_in_the_fast_forward_run(self) -> None:
         self.first_render()
@@ -1025,10 +1543,9 @@ class KnivesRegistry(RegistryCopy, Harness):
         with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
             self.assertEqual(self.run_follow(now=1_001_200.0), [])
         self.assertEqual((self.identity(self.copy), self.identity(self.render_record)), written)
-        rendered = [call.args[0] for call in logged.call_args_list if call.args[0].startswith("registry: ")]
-        self.assertEqual(len(rendered), 1)
-        self.assertIn("~/.config/knives/repos.toml unchanged:", rendered[0])
-        self.assertTrue(rendered[0].endswith("; wrote nothing"), rendered[0])
+        status = self.registry_status(logged)
+        self.assertIn("~/.config/knives/repos.toml unchanged:", status)
+        self.assertTrue(status.endswith("; wrote nothing"), status)
 
     def test_a_copy_rendered_without_the_big_disk_is_rendered_again_once_it_is_there(self) -> None:
         self.nvme_root = Path(self.tmp.name) / "nvme"
@@ -1095,9 +1612,7 @@ class KnivesRegistry(RegistryCopy, Harness):
         with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
             self.assertEqual(self.run_follow(now=1_001_200.0), [])
         self.assertEqual((self.identity(self.copy), self.identity(self.render_record)), written)
-        rendered = [call.args[0] for call in logged.call_args_list if call.args[0].startswith("registry: ")]
-        self.assertEqual(len(rendered), 1)
-        self.assertIn("~/.config/knives/repos.toml unchanged:", rendered[0])
+        self.assertIn("~/.config/knives/repos.toml unchanged:", self.registry_status(logged))
 
     def test_a_pull_that_changes_another_file_leaves_a_hand_edited_copy_as_it_is(self) -> None:
         self.first_render()
@@ -1238,16 +1753,15 @@ class KnivesRegistry(RegistryCopy, Harness):
     def test_a_checkout_that_is_not_home_dotfiles_writes_no_copy(self) -> None:
         other = self.other_checkout()
         skipped = f"registry: {other} is not ~/.dotfiles; knives registry copy not written"
-        provision = other / "devbox/sami-devbox-provision"
         with self.subTest(copy="none yet"):
-            lines = self.logged_run(1_000_000.0, repo=other, provision=provision)
+            lines = self.logged_run(1_000_000.0, repo=other)
             self.assertFalse(self.copy.exists(), lines)
             self.assertIn(skipped, lines)
         self.assertEqual(self.run_follow(now=1_000_300.0), [])
         self.assert_copy_renders(REGISTRY_V1)
         written = (self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record))
         with self.subTest(copy="written by ~/.dotfiles", named="--repo"):
-            lines = self.logged_run(1_000_600.0, repo=other, provision=provision)
+            lines = self.logged_run(1_000_600.0, repo=other)
             self.assertEqual((self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record)), written)
             self.assertIn(skipped, lines)
         with self.subTest(copy="written by ~/.dotfiles", named="DOTFILES_DIR"):
@@ -1259,7 +1773,7 @@ class KnivesRegistry(RegistryCopy, Harness):
             bare = Path(self.tmp.name) / "bare-home"
             bare.mkdir()
             with unittest.mock.patch.dict(os.environ, {"HOME": str(bare)}):
-                lines = self.logged_run(1_001_200.0, repo=other, provision=provision)
+                lines = self.logged_run(1_001_200.0, repo=other)
             self.assertFalse((bare / REGISTRY_COPY).exists(), lines)
             self.assertIn(skipped, lines)
 
@@ -1308,7 +1822,7 @@ class KnivesRegistry(RegistryCopy, Harness):
         held = (self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record))
         other = self.other_checkout(**{"knives/repos.toml": REGISTRY_V1})
         with self.subTest(run="another checkout"):
-            lines = self.logged_run(1_001_200.0, repo=other, provision=other / "devbox/sami-devbox-provision")
+            lines = self.logged_run(1_001_200.0, repo=other)
             self.assertIn(f"registry: {other} is not ~/.dotfiles; knives registry copy not written", lines)
             self.assertEqual(self.state_data()["incidents"].get("registry"), incident)
             self.assertEqual((self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record)), held)
@@ -1326,7 +1840,7 @@ class KnivesRegistry(RegistryCopy, Harness):
             source = next(registries)
             new = self.commit_upstream("knives: another registry", **{"knives/repos.toml": source})
             with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
-                messages = self.run_follow(now=now, repo=repo, provision=repo / "devbox/sami-devbox-provision")
+                messages = self.run_follow(now=now, repo=repo)
             lines = [call.args[0] for call in logged.call_args_list]
             self.assertEqual(messages, [])
             self.assertEqual(self.head(), new)
@@ -1351,20 +1865,18 @@ from pathlib import Path
 repo = Path(__file__).resolve().parents[1]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write("omp " + " ".join(sys.argv[1:]) + " in " + str(repo) + "\\n")
-if sys.argv[1:] == ["plugin", "marketplace", "list"]:
-    sys.stdout.write("Configured Marketplaces:\\n\\n  verification-skills  theorem-labs/verification-skills\\n")
-if sys.argv[1:] == ["plugin", "marketplace", "update", "verification-skills"]:
-    cached = repo / "omp/plugins/cache/marketplaces/verification-skills"
-    plugin = cached / "dev-infra"
+if sys.argv[1:] == ["plugin", "marketplace", "update", "example-skills"]:
+    cached = repo / "omp/plugins/cache/marketplaces/example-skills"
+    plugin = cached / "example-plugin"
     manifest = plugin / ".claude-plugin/plugin.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(json.dumps({"name": "dev-infra", "version": "2.0.0"}))
+    manifest.write_text(json.dumps({"name": "example-plugin", "version": "2.0.0"}))
     skill = plugin / "skills/example/SKILL.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
-    skill.write_text("Synthetic dev-infra skill\\n")
+    skill.write_text("Synthetic example-plugin skill\\n")
     (cached / "marketplace.json").write_text(json.dumps({
-        "name": "verification-skills",
-        "plugins": [{"name": "dev-infra", "source": "./dev-infra", "version": "2.0.0"}],
+        "name": "example-skills",
+        "plugins": [{"name": "example-plugin", "source": "./example-plugin", "version": "2.0.0"}],
     }))
 if sys.argv[1:3] == ["plugin", "upgrade"]:
     plugins = repo / "omp/plugins"
@@ -1373,8 +1885,8 @@ if sys.argv[1:3] == ["plugin", "upgrade"]:
     installed["plugins"][sys.argv[3]][0]["version"] = want["version"]
     (plugins / "installed_plugins.json").write_text(json.dumps(installed))
 """
-MATRIX_LOCK = json.dumps({"plugins": {"dev-infra": {"version": "2.0.0"}}}) + "\n"
-MATRIX_INSTALLED = json.dumps({"plugins": {"dev-infra@verification-skills": [{"version": "1.0.0"}]}})
+MATRIX_LOCK = json.dumps({"plugins": {"example-plugin": {"version": "2.0.0"}}}) + "\n"
+MATRIX_INSTALLED = json.dumps({"plugins": {"example-plugin@example-skills": [{"version": "1.0.0"}]}})
 
 
 class OneRule(RegistryCopy, Harness):
@@ -1601,8 +2113,7 @@ class OneRule(RegistryCopy, Harness):
 
 
 class SendsNothing(Harness):
-    """dotfiles-follow sends no alert and no message
-    (dispatch://INFRA-2022/comment/0f96263e-1a85-4f29-85b3-ec713e6acf7b): a run that opens a
+    """dotfiles-follow sends no alert and no message: a run that opens a
     condition, started as each unit starts it, makes no request to an Envoy listener, and its report
     is in its own output, which journald keeps."""
 

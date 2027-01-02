@@ -36,35 +36,29 @@ next run.
 
 ### When it speaks
 
-**Where notices go.** The daily sweeps post in Slack's `#fleet-alerts` through
-`scripts/fleet-alert`, as program `box-cleanup`: dispatch://INFRA-7300's approved R2 has alerts
-reach each fan through Slack, and no alert route names a fan's role. The alert sink posts a notice
-as `agent-infra alert from <program>: <message>`, once per key and UTC day.
-`superfans/alert-areas.yaml` in theorem-labs/agent-infra gives each program its fan: the box's
-owner, the cloud fan, whose area is the infrastructure that agents run on, VMs among them, and which
-holds the reset of the dev box (dispatch://INFRA-7300/spec, approved at version 13).
+**Where notices go.** The daily sweeps post in the fleet alert channel through
+`scripts/fleet-alert`, as program `box-cleanup`. Who reads a notice there is the alert sink's
+routing, not this repository's. The alert sink posts a notice once per key and UTC day.
 
-The route is the helper's default: the alert sink's topic, published as the account the sink lets
-publish, the two values theorem-labs/agent-infra's `omp-session-sql/failed.sh` names, so a box
-posts with nothing installed. `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` override them for
-another deployment. The helper counts each notice it could not post in its user's refusal log,
+The route is the alert sink's topic, published as the account the sink lets publish:
+`FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER`, which `scripts/fleet-alert` reads. The helper
+counts each notice it could not post in its user's refusal log,
 `~/.local/state/fleet-alert/refusals.log` (one line each: when, the program, the key and why), and
 its `NOT POSTED` line names the count.
 
 Until this change the daily sweeps sent over Envoy to `notifications.role.lead-box-health`, the
-role of a standing lead that ended (dispatch://INFRA-2397), which no session held, and then to a
-fixed session that had ended: the hub answered the one 202 and the other 404, so their notices
-reached nobody.
+role of a standing lead that ended, which no session held, and then to a fixed session that had
+ended: the hub answered the one 202 and the other 404, so their notices reached nobody.
 
-In `#fleet-alerts` (above), as program `box-cleanup`, through `scripts/fleet-alert` beside it with
+In the fleet alert channel (above), as program `box-cleanup`, through `scripts/fleet-alert` beside it with
 the message on its stdin, under the key `box-cleanup/<host>/step-<step>` for a cleaner that has
 stopped working (each such step's, joined with `+`, when several are said at once) or
 `box-cleanup/<host>/freed-nothing` for the cleaning that freed nothing. What came of a notice is
 said, and is one of two:
 
-- **Posted**: Pub/Sub took it (the helper exited 0): `told #fleet-alerts: <message>`.
+- **Posted**: Pub/Sub took it (the helper exited 0): `told the fleet alert channel: <message>`.
 - **COULD NOT POST**: it was not posted (no access token, a refused publish, or the helper cut off
-  after 120 s), said as `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last stderr
+  after 120 s), said as `COULD NOT POST to the fleet alert channel: fleet-alert exited <n>: <its last stderr
   line>: <message>`. When the helper itself refused (no route, no token, a refused publish), that
   line names the count in its refusal log (above); a helper cut off by the timeout counts nothing.
 

@@ -118,7 +118,7 @@ describe("movedRefusal", () => {
 	function moved(from = "oldbox"): { home: string; transcript: string } {
 		const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbox-moved-"));
 		const transcript = path.join(home, ".omp/agent/sessions/-lane", `2026-11-02T10-00-00-000Z_${sid}.jsonl`);
-		const marker = `from=${from}\nto=sami-devbox\ntime=2026-11-02T12:00:00Z\nsession=${sid}\ntranscript=${transcript}\n`;
+		const marker = `from=${from}\nto=devbox\ntime=2026-11-02T12:00:00Z\nsession=${sid}\ntranscript=${transcript}\n`;
 		fs.mkdirSync(transcript.slice(0, -".jsonl".length), { recursive: true });
 		fs.writeFileSync(`${transcript.slice(0, -".jsonl".length)}/agentbox-moved`, marker);
 		fs.mkdirSync(path.join(home, ".omp/agentbox-moved"), { recursive: true });
@@ -135,20 +135,20 @@ describe("movedRefusal", () => {
 			["omp", "-c", sid.toUpperCase()],
 			["omp", "--session", sid.slice(0, 13)],
 		]) {
-			expect(movedRefusal(argv, home, "oldbox")).toContain("moved to sami-devbox at 2026-11-02T12:00:00Z");
+			expect(movedRefusal(argv, home, "oldbox")).toContain("moved to devbox at 2026-11-02T12:00:00Z");
 		}
 	});
 
 	test("lets the launch go ahead on another machine, for another session and with no resume", () => {
 		const { home, transcript } = moved();
-		expect(movedRefusal(["omp", "--resume", transcript], home, "sami-devbox")).toBeUndefined();
+		expect(movedRefusal(["omp", "--resume", transcript], home, "devbox")).toBeUndefined();
 		expect(movedRefusal(["omp", "--resume", "01a19700-0000-7000-8000-00000000c002"], home, "oldbox")).toBeUndefined();
 		expect(movedRefusal(["omp", "--model", "x"], home, "oldbox")).toBeUndefined();
 		expect(movedRefusal(["omp", "--", "--resume", sid], home, "oldbox")).toBeUndefined();
 	});
 
 	test("a marker another machine wrote, copied here, is inert", () => {
-		const { home, transcript } = moved("sami-leanperf");
+		const { home, transcript } = moved("build-b");
 		expect(movedRefusal(["omp", "--resume", transcript], home, "oldbox")).toBeUndefined();
 	});
 
@@ -161,7 +161,7 @@ describe("movedRefusal", () => {
 			env: { ...process.env, HOME: home, XDG_RUNTIME_DIR: home, AGENTBOX_HOST: "oldbox", AGENTBOX_BOX: "agentbox-test", PATH: `${bin}:${process.env.PATH}` },
 		});
 		expect(run.exitCode).toBe(3);
-		expect(run.stderr.toString()).toContain("this session moved to sami-devbox");
+		expect(run.stderr.toString()).toContain("this session moved to devbox");
 		expect(fs.existsSync(path.join(home, "OMP-RAN"))).toBe(false);
 		expect(fs.readFileSync(path.join(home, ".cache/omp/agentbox/agentbox-test.log"), "utf8")).toContain("refused:");
 	});
@@ -180,7 +180,7 @@ describe("dispatchEnv", () => {
 		return { home: h, bin, envoy };
 	}
 
-	test("a box's omp gets the host session's dispatch environment (BET-561, 2026-11-03)", () => {
+	test("a box's omp gets the host session's dispatch environment (2026-11-03)", () => {
 		const { home: h, bin, envoy } = home();
 		const transcript = `${h}/.omp/agent/sessions/-x/2026-11-03T00-00-00-000Z_${sid}.jsonl`;
 		const env = dispatchEnv(["omp", "--resume", transcript], { HOME: h, PATH: "/usr/bin:/bin" });
@@ -423,11 +423,11 @@ describe("the runner's restart", () => {
 		const file = transcript(box.home);
 		const sessionDir = file.slice(0, -".jsonl".length);
 		fs.mkdirSync(sessionDir);
-		fs.writeFileSync(`${sessionDir}/agentbox-moved`, `from=testhost\nto=sami-devbox\ntime=2026-11-15T12:00:00Z\nsession=${SID}\n`);
+		fs.writeFileSync(`${sessionDir}/agentbox-moved`, `from=testhost\nto=devbox\ntime=2026-11-15T12:00:00Z\nsession=${SID}\n`);
 		report(box, ompPids(box)[0], file);
 		box.runner.kill("SIGUSR1");
 		await until("the answer", () => answers(box).length === 1);
-		expect(answers(box)).toEqual([expect.stringMatching(/^refused this session moved to sami-devbox at 2026-11-15T12:00:00Z/)]);
+		expect(answers(box)).toEqual([expect.stringMatching(/^refused this session moved to devbox at 2026-11-15T12:00:00Z/)]);
 		fs.rmSync(sessionDir, { recursive: true });
 		await expectOmpUntouched(box);
 	}, TEST_LIMIT_MS);
@@ -437,7 +437,7 @@ function throughTheLauncher(home: string): Record<string, string> {
 	const scripts = path.join(home, "dotfiles/scripts");
 	const shims = path.join(home, "shims");
 	for (const dir of [scripts, shims]) fs.mkdirSync(dir, { recursive: true });
-	for (const name of ["omp-session-dsn", "omp-session-adopt.py", "agent-spend-env.sh"]) {
+	for (const name of ["omp-session-dsn", "omp-session-adopt.py", "overlay-env.sh"]) {
 		fs.symlinkSync(path.join(import.meta.dir, name), path.join(scripts, name));
 	}
 	fs.writeFileSync(path.join(scripts, "agent-secrets-session"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });

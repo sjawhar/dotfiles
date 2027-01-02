@@ -148,7 +148,7 @@ describe("agentGoogleCredentials", () => {
 
 	test("keeps a file a launcher chose", () => {
 		const h = home(true);
-		const own = path.join(h, ".config", "gcloud", "legacy_credentials", "sami@theorem.dev", "adc.json");
+		const own = path.join(h, ".config", "gcloud", "legacy_credentials", "someone@example.com", "adc.json");
 		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: own }, NOT_GOOGLE)).toBe(own);
 		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: own }, GOOGLE)).toBe(own);
 	});
@@ -351,7 +351,7 @@ describe("the identity a session exports", () => {
 
 	type Exported = { id: string | null; trailers: string | null; jjConfig: string | null; said: string };
 	async function start(
-		ctx: { kind: "main" | "sub"; file?: string; hasUI?: boolean },
+		ctx: { kind: "main" | "sub"; file?: string; hasUI?: boolean; starts?: number },
 		inherited?: { id: string; jjConfig: string },
 		extraEnv: Record<string, string> = {},
 	): Promise<Exported> {
@@ -366,6 +366,7 @@ describe("the identity a session exports", () => {
 			"GOOGLE_APPLICATION_CREDENTIALS",
 			"AGENT_SECRETS_HELPER_SOCK",
 			"AGENTBOX_BOX",
+			"DOTFILES_DIR",
 		]) {
 			delete env[key];
 		}
@@ -473,6 +474,58 @@ describe("the identity a session exports", () => {
 		);
 		expect(exported.jjConfig).toBe(`${path.join(home, ".config", "jj", "config.toml")}:${path.join(home, ".jjconfig.toml")}:${overlayOf(ROOT)}`);
 	});
+
+	describe("the private overlay's jj config", () => {
+		const OVERLAY_LINE = "comes from the private overlay at";
+		const shared = () => path.join(home, ".jjconfig.toml");
+		const machine = () => path.join(home, ".config", "jj", "config.toml");
+		const place = (checkout: string) => {
+			const file = path.join(checkout, ".secrets", "dotfiles", "jj", "config.toml");
+			mkdirSync(path.dirname(file), { recursive: true });
+			writeFileSync(file, "");
+			return file;
+		};
+		const attributed = (starts = 1) => ({ kind: "main" as const, file: path.join(bucket, `${OWNER}.jsonl`), starts });
+
+		test("a chain the session builds ends with it, after the shared file and before the trailer", async () => {
+			const work = place(path.join(home, ".dotfiles"));
+			const exported = await start(attributed(), undefined, { FAKE_JJ_PATHS: `${shared()}:${machine()}` });
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${work}:${overlayOf(ROOT)}`);
+			expect(exported.said).not.toContain(OVERLAY_LINE);
+		});
+
+		test("the overlay is DOTFILES_DIR's, not the one under HOME", async () => {
+			place(path.join(home, ".dotfiles"));
+			const work = place(path.join(home, "checkout"));
+			const exported = await start(attributed(), undefined, {
+				FAKE_JJ_PATHS: `${shared()}:${machine()}`,
+				DOTFILES_DIR: path.join(home, "checkout"),
+			});
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${work}:${overlayOf(ROOT)}`);
+		});
+
+		test("with jj unable to name the user config, jj's default files come first", async () => {
+			const work = place(path.join(home, ".dotfiles"));
+			const exported = await start(attributed(), undefined, { FAKE_JJ_FAIL: "1" });
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${work}:${overlayOf(ROOT)}`);
+		});
+
+		test("without it the chain is the user's alone, and one line says where it comes from", async () => {
+			const exported = await start(attributed(2), undefined, { FAKE_JJ_PATHS: `${shared()}:${machine()}` });
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${overlayOf(ROOT)}`);
+			const lines = exported.said.split("\n").filter((line) => line.includes(OVERLAY_LINE));
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toContain("jj/config.toml");
+			expect(lines[0]).toContain(path.join(home, ".dotfiles", ".secrets", "dotfiles"));
+		});
+
+		test("an inherited chain stays as its launcher built it, which already holds the overlay's file or said why not", async () => {
+			place(path.join(home, ".dotfiles"));
+			const exported = await start(attributed(), fromLauncher());
+			expect(exported.jjConfig).toBe(`/u/config.toml:${overlayOf(ROOT)}`);
+			expect(exported.said).not.toContain(OVERLAY_LINE);
+		});
+	});
 });
 
 describe("the session file of a box", () => {
@@ -521,9 +574,31 @@ describe("the session file of a box", () => {
 			GH_CONFIG_DIR: path.join(home, "gh"),
 			OMP_AGENTBOX_SESSION_MS: String(intervalMs),
 		};
-		for (const key of ["OMP_SESSION_ID", "PI_COMMIT_TRAILERS", "AGENTBOX_RUNNER_PID", "XDG_CONFIG_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS"]) {
+		for (const key of [
+			"OMP_SESSION_ID",
+			"PI_COMMIT_TRAILERS",
+			"AGENTBOX_RUNNER_PID",
+			"XDG_CONFIG_HOME",
+			"CLOUDSDK_CONFIG",
+			"GOOGLE_APPLICATION_CREDENTIALS",
+			"AGENT_SECRETS_HELPER_SOCK",
+			"DOTFILES_AGENT_SECRETS_URL",
+			"DOTFILES_DIR",
+		]) {
 			delete env[key];
 		}
+		// A switch ends the left session's broker grants through agent-secrets/broker-url.sh. A stand-in that holds no
+		// broker identity keeps that off the caller's broker, and the fixture address keeps the script from refusing
+		// for want of the private overlay.
+		const bin = path.join(home, "bin");
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(
+			path.join(bin, "agent-secrets"),
+			`#!/bin/sh\nprintf '%s\\n' "$*" >> '${path.join(home, "agent-secrets.calls")}'\necho 'agent-secrets: no broker identity' >&2\nexit 1\n`,
+			{ mode: 0o755 },
+		);
+		env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+		env.AGENT_SECRETS_URL = "https://broker.example.invalid";
 		if (runner !== "none") env.AGENTBOX_RUNNER_PID = String(process.pid);
 		const driver = [process.execPath, path.join(import.meta.dir, "session-env-file-driver.ts"), JSON.stringify(script)];
 		const argv = runner === "grandparent" ? ["sh", "-c", '"$@"; exit $?', "sh", ...driver] : driver;
@@ -570,6 +645,8 @@ describe("the session file of a box", () => {
 		expect(snapshots[5]?.ino).not.toBe(snapshots[3]?.ino);
 		expect(seen).toContain(`agentbox-session.${pid}.tmp`);
 		expect(readdirSync(runtime)).toEqual(["agentbox-session"]);
+		// The switch's grant cleanup asked the stand-in, not the caller's broker.
+		expect(readFileSync(path.join(home, "agent-secrets.calls"), "utf8")).toContain("identity --source");
 	}, 30_000);
 
 	const everyTrigger = (agent: Agent, manager: string): Step[] =>

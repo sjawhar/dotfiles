@@ -29,7 +29,7 @@ class BoxStorage(unittest.TestCase):
                               env={**self.env, **env}, text=True, capture_output=True, timeout=30)
 
     def test_disk_default_depends_on_physical_host(self):
-        for host, size in (("sami-devbox", "128g"), ("sami-rocqperf", "32g"), ("laptop", "32g")):
+        for host, size in (("sami-devbox", "128g"), ("devbox-b", "32g"), ("laptop", "32g")):
             with self.subTest(host=host):
                 result = self.run_shell('echo "$BOX_DISK"', AGENTBOX_HOST=host)
                 self.assertEqual(result.returncode, 0, result.stderr)

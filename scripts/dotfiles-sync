@@ -147,7 +147,7 @@ devbox_units_armed() {
 }
 
 tools_step() (
-  local dir limit lock mise bun rules_status=0 render_status=0 timers_status=0 claude_status=0 python_status=0
+  local dir limit lock mise bun rules_status=0 relink_status=0 render_status=0 timers_status=0 claude_status=0 python_status=0
   # shellcheck disable=SC1007
   if ! dir="$(CDPATH= cd -- "$1" 2>/dev/null && pwd)"; then
     echo "dotfiles-sync: tools step: no checkout at $1" >&2
@@ -178,6 +178,11 @@ tools_step() (
     else
       tools_run "omp-link-rules" "$dir" "$limit" env DOTFILES_DIR="$dir" "$dir/scripts/omp-link-rules" || rules_status=$?
     fi
+    # The links installers made to a file whose content moved to the overlay go to its copy,
+    # before expected-timers.sh reloads the user manager's units.
+    if [[ -x "$dir/scripts/overlay-relink" ]]; then
+      tools_run "overlay-relink" "$dir" "$limit" env DOTFILES_DIR="$dir" "$dir/scripts/overlay-relink" || relink_status=$?
+    fi
     if [[ -x "$dir/scripts/knives-registry-render" ]]; then
       tools_run "knives-registry-render --if-changed" "$dir" "$limit" \
         env DOTFILES_DIR="$dir" "$dir/scripts/knives-registry-render" --if-changed || render_status=$?
@@ -191,14 +196,11 @@ tools_step() (
     else
       tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?
     fi
-    if [[ ! -x "$dir/scripts/dotfiles-follow" ]] ||
-      [[ "$("$dir/scripts/dotfiles-follow" --help 2>/dev/null)" != *--catalog-needs-tools* ]]; then
-      if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
-        printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
-      else
-        tools_run "claude-plugins-update" "$dir" "$limit" \
-          env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
-      fi
+    if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
+      printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
+    else
+      tools_run "claude-plugins-update" "$dir" "$limit" \
+        env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
     fi
   fi
   lock="$MISE_DATA_DIR/.dotfiles-install.lock"
@@ -220,19 +222,89 @@ tools_step() (
     tools_run "bun install --frozen-lockfile" "$dir/omp/plugins" "$limit" "$bun" install --frozen-lockfile || return $?
   fi
   if [[ ! "$dir" -ef "$HOME/.dotfiles" ]]; then
-    printf 'tools: %s is not ~/.dotfiles; team catalog not fetched\n' "$dir"
-  elif [[ ! -x "$dir/scripts/dotfiles-follow" ]]; then
-    printf 'tools: %s has no scripts/dotfiles-follow; team catalog not fetched\n' "$dir"
+    printf 'tools: %s is not ~/.dotfiles; the private overlay'"'"'s install.sh not run\n' "$dir"
+  elif [[ ! -f "$dir/.secrets/dotfiles/install.sh" ]]; then
+    printf 'tools: %s has no .secrets/dotfiles/install.sh; nothing of the private overlay to install\n' "$dir"
   else
-    tools_run "dotfiles-follow --team-catalog" "$dir" "$limit" \
-      env DOTFILES_DIR="$dir" "$dir/scripts/dotfiles-follow" --team-catalog --repo "$dir" || return $?
+    tools_run "bash .secrets/dotfiles/install.sh" "$dir" "$limit" \
+      env DOTFILES_DIR="$dir" bash "$dir/.secrets/dotfiles/install.sh" || return $?
   fi
   ((python_status)) && return "$python_status"
   ((rules_status)) && return "$rules_status"
+  ((relink_status)) && return "$relink_status"
   ((timers_status)) && return "$timers_status"
   ((claude_status)) && return "$claude_status"
   return "$render_status"
 )
+
+overlay_limit() {
+  # The deadline, in seconds, of each git call in the overlay: DOTFILES_SYNC_OVERLAY_TIMEOUT, or
+  # 120, the follower's --fetch-timeout.
+  local raw="${DOTFILES_SYNC_OVERLAY_TIMEOUT:-120}"
+  if [[ "$raw" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    printf '%s\n' "$raw"
+    return
+  fi
+  printf 'dotfiles-sync: DOTFILES_SYNC_OVERLAY_TIMEOUT=%s is invalid; using 120\n' "$raw" >&2
+  printf '%s\n' 120
+}
+
+overlay_git() {
+  # git -C OVERLAY ($1) under a deadline of LIMIT ($2) seconds, then git's arguments. The overlay
+  # step runs under the sync lock before the checkout moves, so a call that never returns (a fetch
+  # whose remote never answers) fails at its deadline, as timeout's 124 or 137, like one that errs.
+  local overlay="$1" limit="$2"
+  shift 2
+  GIT_TERMINAL_PROMPT=0 timeout -k 5 "$limit" git -C "$overlay" "$@"
+}
+
+overlay_follow() {
+  # ~/.dotfiles/.secrets, the private overlay, to its upstream's tip by fast-forward only, before
+  # the checkout moves, so a change of main that needs the newer overlay finds it. The overlay's
+  # state never holds or fails the checkout's move, which goes on as it would with no overlay:
+  # each of its git calls has a deadline (overlay_git).
+  # Without one (no .secrets, or one that is not a git checkout of its own) it says so in one line.
+  # One at or past its upstream's tip needs nothing. One behind it that it cannot bring to the tip
+  # (no upstream, a failed or stalled fetch or rev-parse, commits its upstream lacks beside commits
+  # it lacks, a fast-forward git refuses) stays where it is, and one OVERLAY line names what to
+  # run. It always returns 0. It never stashes, resets, rebases or commits.
+  local overlay="$HOME/.dotfiles/.secrets" top upstream head tip limit fetched=0
+  local goes_on="so the overlay is not moved; the checkout's sync goes on."
+  limit=$(overlay_limit)
+  top=$(overlay_git "$overlay" "$limit" rev-parse --show-toplevel 2>/dev/null) || top=""
+  if [ -z "$top" ] || [ ! "$top" -ef "$overlay" ]; then
+    echo "no private overlay: $overlay is not a git checkout of its own, so what comes from it is missing here; clone the overlay repository there"
+    return 0
+  fi
+  if ! upstream=$(overlay_git "$overlay" "$limit" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null); then
+    echo "OVERLAY: $overlay has no upstream branch, $goes_on Check out its main branch (git -C $overlay switch main), then sync again" >&2
+    return 0
+  fi
+  overlay_git "$overlay" "$limit" fetch --quiet || fetched=$?
+  if ((fetched == 124 || fetched == 137)); then
+    echo "OVERLAY: git -C $overlay fetch did not finish in $limit s, $goes_on Make the fetch work, then sync again" >&2
+    return 0
+  elif ((fetched)); then
+    echo "OVERLAY: git -C $overlay fetch failed, $goes_on Make the fetch work, then sync again" >&2
+    return 0
+  fi
+  if ! head=$(overlay_git "$overlay" "$limit" rev-parse HEAD) || ! tip=$(overlay_git "$overlay" "$limit" rev-parse '@{upstream}'); then
+    echo "OVERLAY: git -C $overlay rev-parse HEAD @{upstream} failed, $goes_on Make it work, then sync again" >&2
+    return 0
+  fi
+  if [ "$head" = "$tip" ] || overlay_git "$overlay" "$limit" merge-base --is-ancestor "$tip" "$head"; then
+    return 0
+  fi
+  if ! overlay_git "$overlay" "$limit" merge-base --is-ancestor "$head" "$tip"; then
+    echo "OVERLAY: $overlay has commits $upstream lacks and lacks some of its commits, $goes_on Publish or drop them by hand (git -C $overlay log $upstream...HEAD)" >&2
+    return 0
+  fi
+  if ! overlay_git "$overlay" "$limit" merge --ff-only --quiet "$tip"; then
+    echo "OVERLAY: git -C $overlay merge --ff-only $tip failed, $goes_on Run git -C $overlay pull --ff-only by hand" >&2
+    return 0
+  fi
+  printf 'private overlay %s on %s\n' "$overlay" "$(overlay_git "$overlay" "$limit" rev-parse --short HEAD)"
+}
 
 sync_here() {
   local old="$1"
@@ -247,6 +319,11 @@ sync_here() {
   if ! flock -w "${DOTFILES_SYNC_LOCK_WAIT:-300}" 8; then
     echo "another dotfiles-sync holds $lock; not moved" >&2
     return 1
+  fi
+  # dotfiles-follow fast-forwards the overlay itself before it calls this, and sets the variable.
+  # The overlay step only says what it could not do: it never holds or fails the move below.
+  if [ -z "${DOTFILES_SYNC_SKIP_OVERLAY:-}" ]; then
+    overlay_follow
   fi
   if [ -n "$old" ] && ! git cat-file -e "$old^{commit}" 2>/dev/null; then
     git fetch -q origin "$old"
@@ -341,9 +418,11 @@ sync_here() {
       return 1
     fi
     local own
+    # shellcheck disable=SC2046 # no local main is no argument
     own=$(git rev-list HEAD $(git rev-parse -q --verify refs/heads/main) ^origin/main ${old:+"^$old"})
     if [ -n "$own" ]; then
       echo "LOCAL COMMITS on $(hostname); not moved:" >&2
+      # shellcheck disable=SC2086 # one argument per commit
       git log --oneline --no-walk $own >&2
       return 1
     fi

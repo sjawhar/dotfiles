@@ -13,8 +13,8 @@ nothing in it has been written for 48 hours.
 
 ## Why it exists
 
-The root filesystem of sami-rocqperf reached **0 GiB free at 15:38Z on 2026-10-30**
-(dispatch://INFRA-6). `/tmp` held 26,457 MB of it.
+The root filesystem of an earlier dev box reached **0 GiB free at 15:38Z on 2026-10-30**.
+`/tmp` held 26,457 MB of it.
 
 `TMPDIR` was already redirected: `scripts/agent-session` and `.bashrc` put every agent session
 and every interactive shell on `/mnt/nvme/<user>/session-tmp/<id>`, and `session-scratch-reap`

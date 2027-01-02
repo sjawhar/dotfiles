@@ -3,7 +3,7 @@
 
 The case these were written for: on 2026-11-17 ste-lint gave a hard synonym-rotation
 finding for `launch` against a `start` in the prose, where `launch` was a word of a
-link's fragment (`[Statement](dispatch://INFRA-3839/artifact/level-two-final-level-two-md
+link's fragment (`[Statement](tracking://ISSUE-3839/artifact/level-two-final-level-two-md
 #daemon-refused-registration-costs-no-launch-attempt).`), and seven more like it in two
 statement files. An address is a name, not prose, as a code span is: a rule that counts or
 compares words reads neither, and a finding after one keeps its column in the source.
@@ -27,7 +27,7 @@ assert SPEC is not None
 STE = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(STE)
 
-FRAGMENT = "dispatch://INFRA-3839/artifact/level-two-final-level-two-md#"
+FRAGMENT = "tracking://ISSUE-3839/artifact/level-two-final-level-two-md#"
 REPRO = (
     ("Start the job.", "daemon-refused-registration-costs-no-launch-attempt"),
     ("Show the result.", "display-views-use-the-servers-reading-of-stored-text"),
@@ -64,9 +64,9 @@ class SteLintTest(unittest.TestCase):
                 text = f"{keeper}\n\n[Statement]({FRAGMENT}{fragment}).\n"
                 self.assertEqual(self.findings(text), [])
 
-    def test_a_bare_dispatch_link_with_a_fragment(self):
+    def test_a_bare_link_of_another_scheme_with_a_fragment(self):
         text = ("Start the job.\n"
-                "Read dispatch://INFRA-3839/artifact/one#launch-attempt first; then stop.\n")
+                "Read tracking://ISSUE-3839/artifact/one#launch-attempt first; then stop.\n")
         self.assertEqual(self.findings(text), [(2, 61, "semicolon", ";")])
 
     def test_an_https_url_with_a_path_of_words(self):
@@ -98,14 +98,14 @@ class SteLintTest(unittest.TestCase):
     def test_a_link_in_a_table_cell(self):
         text = ("| Step | Source |\n"
                 "| --- | --- |\n"
-                "| Start | [guide](dispatch://INFRA-1/artifact/a#launch-it); "
-                "then dispatch://INFRA-1/artifact/b#initiate-it |\n")
+                "| Start | [guide](tracking://ISSUE-1/artifact/a#launch-it); "
+                "then tracking://ISSUE-1/artifact/b#initiate-it |\n")
         self.assertEqual(self.findings(text), [(3, 59, "semicolon", ";")])
 
     def test_a_link_at_the_start_and_at_the_end_of_a_line(self):
         text = ("Start the job.\n"
                 "https://example.test/launch-page holds the steps; "
-                "read dispatch://INFRA-1/artifact/c#initiate-steps\n"
+                "read tracking://ISSUE-1/artifact/c#initiate-steps\n"
                 "[The steps](https://example.test/begin-here) are short; read them.\n")
         self.assertEqual(self.findings(text), [
             (2, 49, "semicolon", ";"),
@@ -115,12 +115,12 @@ class SteLintTest(unittest.TestCase):
     def test_two_links_on_one_line(self):
         text = ("Stop the job.\n"
                 "Read [one](https://example.test/halt-now) and "
-                "dispatch://INFRA-1/artifact/b#terminate-now; then stop.\n")
+                "tracking://ISSUE-1/artifact/b#terminate-now; then stop.\n")
         self.assertEqual(self.findings(text), [(2, 90, "semicolon", ";")])
 
     def test_a_link_in_a_code_span_is_not_read_as_before(self):
         text = ("Start the job.\n"
-                "Run `ste-lint dispatch://INFRA-1/artifact/c#launch-it` now.\n")
+                "Run `ste-lint tracking://ISSUE-1/artifact/c#launch-it` now.\n")
         self.assertEqual(self.findings(text), [])
 
     def test_a_finding_after_a_code_span_keeps_its_column(self):
@@ -197,7 +197,7 @@ class SteLintTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "identifier-only.md"
             path.write_text("Start the session.\n\n"
-                            "[Evidence](dispatch://INFRA-3839/artifact/one#launch).\n", encoding="utf-8")
+                            "[Evidence](tracking://ISSUE-3839/artifact/one#launch).\n", encoding="utf-8")
             run = subprocess.run([sys.executable, str(SCRIPT), str(path)],
                                  capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

@@ -38,7 +38,7 @@ def launch(tmp_path: Path) -> Fixture:
     runtime = tmp_path / "runtime"
     scripts = tmp_path / "dotfiles/scripts"
     scripts.mkdir(parents=True)
-    for name in ("agent-spend-env.sh", "omp-session-adopt.py", "omp-session-dsn"):
+    for name in ("omp-session-adopt.py", "omp-session-dsn"):
         (scripts / name).symlink_to(DOTFILES / "scripts" / name)
     executable(scripts / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
     executable(tmp_path / "bin/logger", "#!/bin/sh\nexit 0\n")
@@ -705,7 +705,7 @@ def test_missing_importer_blocks_resume(launch: Fixture) -> None:
     importer.unlink()
     got = run("--resume", SID)
     assert got.returncode != 0
-    assert "omp-session-sql/install.sh" in got.stderr
+    assert "importer missing at" in got.stderr and "install the session store's importer" in got.stderr
     assert rows.read_text() == "{}"
     assert got.stdout == ""
 
@@ -724,7 +724,7 @@ def test_fresh_import_requires_an_importer_with_part_fingerprints(launch: Fixtur
     old = importer.read_text().replace("def write_import_script_with_parts(", "def write_import_script(")
     _ = importer.write_text(old)
     got = run("--resume", SID)
-    assert got.returncode == 3 and "reinstall the sweep" in got.stderr, got.stderr
+    assert got.returncode == 3 and "reinstall the session store's importer and its sweep" in got.stderr, got.stderr
     assert not got.stdout and json.loads(rows.read_text()) == {}
 
 
@@ -1414,7 +1414,7 @@ def test_dsn_writer_writes_no_dsn_in_a_box(launch: Fixture, tmp_path: Path) -> N
 @pytest.mark.parametrize("held", [False, True])
 def test_file_storage_knob_keeps_one_host_launch_on_file_storage(launch: Fixture, tmp_path: Path, held: bool) -> None:
     """OMP_SESSION_FILE_STORAGE=1 resumes a file-storage session on file storage on a host with the
-    route (the host's restart loop of INFRA-9191 ran a copy of this script with its SQL tests set
+    route (a host's restart loop ran a copy of this script with its SQL tests set
     false). It is unset for omp, the SQL settings a caller passed are dropped, nothing is adopted,
     and the live-writer guard still applies. The same launch without it uses SQL."""
     run, dsn, transcript, _, rows, _ = launch

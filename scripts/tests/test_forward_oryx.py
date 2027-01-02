@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Tests for forward-oryx's private Cloudflare Access connection."""
+"""Tests for forward-oryx's private Cloudflare Access connection.
+
+oryx's host-key alias and its pinned key come from the private overlay (ssh/config and
+ssh/known_hosts); each case that runs the wrapper gives it a fixture overlay beside a copy of
+forward/, and one case takes the overlay away.
+"""
 
 from __future__ import annotations
 
 import os
-import pwd
 import re
 import shutil
 import signal
@@ -26,11 +30,30 @@ NO_TOKEN_MESSAGE = (
     "forward-oryx: no Cloudflare Access token in ~/.config/forward/tunnel-oryx.env; "
     "run bash ~/.dotfiles/installers/forward.sh daemon"
 )
+OVERLAY_ALIAS = "oryx.example.ts.net"
+OVERLAY_SSH_CONFIG = f"Host oryx oryx-ssm\n  HostKeyAlias {OVERLAY_ALIAS}\n"
+OVERLAY_KNOWN_HOSTS = f"{OVERLAY_ALIAS} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureFixtureFixtureFixtureFixtureFixtur\n"
 BROWSER_REFUSED_MESSAGE = (
     "forward-oryx: cloudflared asked for a browser sign-in, so Cloudflare Access "
     "refused or lacks the service token; no browser was opened; "
     "run bash ~/.dotfiles/installers/forward.sh daemon"
 )
+
+
+def dotfiles_with_overlay(root: Path) -> Path:
+    """ROOT/dotfiles holding forward-oryx's files, scripts/overlay-env.sh and a fixture overlay; the
+    wrapper finds its overlay from its own path, as it does in ~/.dotfiles/forward."""
+    dotfiles = root / "dotfiles"
+    (dotfiles / "forward").mkdir(parents=True)
+    (dotfiles / "scripts").mkdir()
+    for name in ("forward-oryx.ssh-config", "config-daemon-oryx.toml"):
+        shutil.copyfile(FORWARD / name, dotfiles / "forward" / name)
+    shutil.copyfile(DOTFILES / "scripts" / "overlay-env.sh", dotfiles / "scripts" / "overlay-env.sh")
+    ssh = dotfiles / ".secrets" / "dotfiles" / "ssh"
+    ssh.mkdir(parents=True)
+    (ssh / "config").write_text(OVERLAY_SSH_CONFIG, encoding="utf-8")
+    (ssh / "known_hosts").write_text(OVERLAY_KNOWN_HOSTS, encoding="utf-8")
+    return dotfiles
 
 
 def normalized_forward(value: str) -> str:
@@ -97,12 +120,15 @@ class ForwardOryxSshConfig(unittest.TestCase):
             for value in (TOKEN_ID, TOKEN_SECRET):
                 self.assertFalse(value in text, f"{stream} holds the fake token")
 
-    def test_settings_forwards_and_pinned_key(self) -> None:
+    def test_settings_and_forwards(self) -> None:
+        """The public file's own settings. It names no host-key alias and no known-hosts file: the
+        wrapper puts the overlay's before it (ForwardOryxWrapper.test_ssh_reads_the_overlays_alias_and_pinned_key)."""
         values = values_from_ssh_g(self.config, self.home)
         self.assertEqual(values["hostname"], ["oryx.thecybermonk.com"])
         self.assertEqual(values["user"], ["agent"])
         self.assertEqual(values["proxycommand"], ["cloudflared access ssh --hostname %h"])
-        self.assertEqual(values["hostkeyalias"], ["oryx.tail12ec1c.ts.net"])
+        self.assertNotIn("hostkeyalias", values)
+        self.assertNotIn("UserKnownHostsFile", self.config.read_text(encoding="utf-8"))
         self.assertEqual(values["globalknownhostsfile"], ["none"])
         self.assertEqual(values["stricthostkeychecking"], ["true"])
         self.assertEqual(values["identityfile"], ["~/.ssh/oryx-tunnel"])
@@ -117,15 +143,6 @@ class ForwardOryxSshConfig(unittest.TestCase):
         self.assertEqual(values["exitonforwardfailure"], ["yes"])
         self.assertEqual(values["serveraliveinterval"], ["15"])
         self.assertEqual(values["serveralivecountmax"], ["4"])
-        passwd_home = pwd.getpwuid(os.getuid()).pw_dir
-        self.assertEqual(
-            values["userknownhostsfile"],
-            [f"{passwd_home}/.dotfiles/forward/forward-oryx.known_hosts"],
-        )
-        self.assertFalse(
-            any(str(self.home) in value for value in values["userknownhostsfile"]),
-            "ssh -G resolved UserKnownHostsFile under the scratch HOME",
-        )
         self.assertCountEqual(
             [normalized_forward(value) for value in values["remoteforward"]],
             [
@@ -147,14 +164,6 @@ class ForwardOryxSshConfig(unittest.TestCase):
                 "127.0.0.1:47820 127.0.0.1:47820",
             ],
         )
-
-        phone = (DOTFILES / "phone" / "termux-setup").read_text(encoding="utf-8")
-        phone_match = re.search(r'^known_hosts_line="([^"]+)"$', phone, re.MULTILINE)
-        self.assertIsNotNone(phone_match)
-        phone_key = phone_match.group(1).split()[1:]
-        known_host = (FORWARD / "forward-oryx.known_hosts").read_text(encoding="utf-8").split()
-        self.assertEqual(known_host[0], "oryx.tail12ec1c.ts.net")
-        self.assertEqual(known_host[1:], phone_key)
 
     def test_proxycommand_uses_token_environment_without_arguments(self) -> None:
         fake_bin = self.root / "bin"
@@ -248,16 +257,14 @@ class ForwardOryxWrapper(unittest.TestCase):
         self.home = self.root / "home"
         self.runtime.mkdir()
         self.home.mkdir()
-        self.wrapper = self.root / "forward-oryx"
-        self.daemon = self.root / "forward-daemon"
+        self.dotfiles = dotfiles_with_overlay(self.root)
+        self.wrapper = self.dotfiles / "forward" / "forward-oryx"
+        self.daemon = self.dotfiles / "forward" / "forward-daemon"
         self.ssh = self.root / "ssh"
         self.daemon_record = self.root / "daemon-record"
         self.ssh_record = self.root / "ssh-record"
         self.daemon_pid = self.root / "daemon-pid"
         self.ssh_pid = self.root / "ssh-pid"
-        shutil.copyfile(FORWARD / "forward-oryx.ssh-config", self.root / "forward-oryx.ssh-config")
-        shutil.copyfile(FORWARD / "forward-oryx.known_hosts", self.root / "forward-oryx.known_hosts")
-        shutil.copyfile(FORWARD / "config-daemon-oryx.toml", self.root / "config-daemon-oryx.toml")
         self.write_stubs()
 
     def tearDown(self) -> None:
@@ -318,6 +325,7 @@ fi
     printf 'BROWSER=%%s\\n' "${BROWSER+x}"
     printf 'HOME=%%s\\n' "$HOME"
     printf 'PATH=%%s\\n' "$PATH"
+    printf 'ARGV=%%s\\n' "$*"
 } > "$SSH_RECORD"
 if [[ "${SSH_RUN_XDG_OPEN:-}" == 1 ]]; then
     xdg-open https://login.example.invalid || true
@@ -432,6 +440,63 @@ for ((i = 0; i < 300; i++)); do [[ -s "$DAEMON_PID" && -s "$SSH_PID" ]] && break
                 self.assertEqual(result.stderr, NO_TOKEN_MESSAGE + "\n")
                 self.assertFalse(self.daemon_record.exists(), "daemon started without a token")
                 self.assertFalse(self.ssh_record.exists(), "ssh started without a token")
+
+    def test_without_the_overlay_it_starts_nothing_and_systemd_does_not_restart_it(self) -> None:
+        self.write_wrapper(ssh_path=self.ssh)
+        overlay = self.dotfiles / ".secrets" / "dotfiles" / "ssh"
+        for missing in ("config", "known_hosts", "both"):
+            with self.subTest(missing=missing):
+                shutil.rmtree(self.dotfiles / ".secrets", ignore_errors=True)
+                overlay.mkdir(parents=True)
+                if missing != "config":
+                    (overlay / "config").write_text(OVERLAY_SSH_CONFIG, encoding="utf-8")
+                if missing != "known_hosts":
+                    (overlay / "known_hosts").write_text(OVERLAY_KNOWN_HOSTS, encoding="utf-8")
+                if missing == "both":
+                    shutil.rmtree(self.dotfiles / ".secrets")
+                result = self.run_wrapper(TUNNEL_SERVICE_TOKEN_ID=TOKEN_ID, TUNNEL_SERVICE_TOKEN_SECRET=TOKEN_SECRET)
+                self.assertEqual(result.returncode, 78, result.stderr)
+                self.assertEqual(result.stdout, "")
+                lines = result.stderr.splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith(
+                    "forward-oryx: the pinned host key of oryx comes from the private overlay at"
+                    f" {self.dotfiles}/.secrets/dotfiles, "), lines[0])
+                self.assertFalse(self.daemon_record.exists(), "daemon started without the overlay")
+                self.assertFalse(self.ssh_record.exists(), "ssh started without the overlay")
+                self.assertFalse((self.runtime / "ssh-config").exists())
+        unit = (FORWARD / "forward-oryx.service").read_text(encoding="utf-8").splitlines()
+        self.assertIn("RestartPreventExitStatus=78", unit)
+
+    def test_ssh_reads_the_overlays_alias_and_pinned_key(self) -> None:
+        self.write_wrapper(ssh_path=self.ssh)
+        result = self.run_wrapper(TUNNEL_SERVICE_TOKEN_ID=TOKEN_ID, TUNNEL_SERVICE_TOKEN_SECRET=TOKEN_SECRET,
+                                  SSH_EXIT_STATUS="7")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        config = self.runtime / "ssh-config"
+        self.assertIn(f"ARGV=-F {config} -N oryx\n", self.ssh_record.read_text(encoding="utf-8"))
+        values = values_from_ssh_g(config, self.home)
+        overlay = self.dotfiles / ".secrets" / "dotfiles" / "ssh"
+        self.assertEqual(values["hostkeyalias"], [OVERLAY_ALIAS])
+        self.assertEqual(values["userknownhostsfile"], [str(overlay / "known_hosts")])
+        self.assertEqual(values["globalknownhostsfile"], ["none"])
+        self.assertEqual(values["stricthostkeychecking"], ["true"])
+        public = values_from_ssh_g(self.dotfiles / "forward" / "forward-oryx.ssh-config", self.home)
+        for key in ("hostname", "user", "proxycommand", "identityfile", "identitiesonly", "batchmode",
+                    "remoteforward", "localforward", "exitonforwardfailure"):
+            with self.subTest(key=key):
+                self.assertEqual(values[key], public[key])
+
+    def test_an_overlay_that_weakens_the_host_key_check_does_not(self) -> None:
+        """The wrapper's own lines come first, and ssh keeps the first value it reads."""
+        overlay = self.dotfiles / ".secrets" / "dotfiles" / "ssh"
+        (overlay / "config").write_text(OVERLAY_SSH_CONFIG + "  StrictHostKeyChecking no\n"
+                                        "  UserKnownHostsFile /dev/null\n", encoding="utf-8")
+        self.write_wrapper(ssh_path=self.ssh)
+        self.run_wrapper(TUNNEL_SERVICE_TOKEN_ID=TOKEN_ID, TUNNEL_SERVICE_TOKEN_SECRET=TOKEN_SECRET, SSH_EXIT_STATUS="7")
+        values = values_from_ssh_g(self.runtime / "ssh-config", self.home)
+        self.assertEqual(values["stricthostkeychecking"], ["true"])
+        self.assertEqual(values["userknownhostsfile"], [str(overlay / "known_hosts")])
 
     def test_unwritable_runtime_stops_before_children(self) -> None:
         self.write_wrapper(ssh_path=self.ssh)
@@ -693,7 +758,7 @@ class ForwardOryxLiveUnit(unittest.TestCase):
         self.name = f"forward-oryx-test-{uuid.uuid4().hex}.service"
         self.unit = self.root / self.name
         self.token_file = self.root / "tunnel-oryx.env"
-        self.wrapper = self.root / "forward-oryx"
+        self.wrapper = self.root / "dotfiles" / "forward" / "forward-oryx"
         self.daemon_pid_file = self.root / "daemon-pid"
         self.ssh_pid_file = self.root / "ssh-pid"
         self.ssh_stub = self.root / "ssh"
@@ -745,7 +810,7 @@ class ForwardOryxLiveUnit(unittest.TestCase):
         environment_old = "EnvironmentFile=%h/.config/forward/tunnel-oryx.env\n"
         environment_new = f"EnvironmentFile={self.token_file}\n"
         exec_old = "ExecStart=%h/.dotfiles/forward/forward-oryx\n"
-        exec_new = f"ExecStart={self.wrapper}\n"
+        exec_new = f"ExecStart=/usr/bin/env DOTFILES_DIR={self.root / 'dotfiles'} {self.wrapper}\n"
         changed_unit = self.replace_one_line(original_unit, environment_old, environment_new)
         changed_unit = self.replace_one_line(changed_unit, exec_old, exec_new)
         self.assert_only_line_changes(
@@ -755,6 +820,7 @@ class ForwardOryxLiveUnit(unittest.TestCase):
         )
         self.unit.write_text(changed_unit, encoding="utf-8")
 
+        dotfiles_with_overlay(self.root)
         original_wrapper = (FORWARD / "forward-oryx").read_text(encoding="utf-8")
         ssh_old = "ssh=/usr/bin/ssh\n"
         ssh_new = f"ssh={self.ssh_stub}\n"
@@ -762,15 +828,13 @@ class ForwardOryxLiveUnit(unittest.TestCase):
         self.assert_only_line_changes(original_wrapper, changed_wrapper, [(ssh_old, ssh_new)])
         self.wrapper.write_text(changed_wrapper, encoding="utf-8")
         self.wrapper.chmod(0o755)
-        for name in ("forward-oryx.ssh-config", "forward-oryx.known_hosts", "config-daemon-oryx.toml"):
-            shutil.copyfile(FORWARD / name, self.root / name)
         self.token_file.write_text(
             f"TUNNEL_SERVICE_TOKEN_ID={TOKEN_ID}\nTUNNEL_SERVICE_TOKEN_SECRET={TOKEN_SECRET}\n",
             encoding="utf-8",
         )
         self.token_file.chmod(0o600)
         write_executable(
-            self.root / "forward-daemon",
+            self.wrapper.parent / "forward-daemon",
             f'''printf '%s\\n' "$$" > "{self.daemon_pid_file}"
 trap 'exit 0' TERM INT
 while :; do sleep 300 & wait "$!"; done''',

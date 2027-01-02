@@ -16,7 +16,7 @@ description: "Use when you write, send or publish text a person reads: an ask, a
 Do both in your first draft. Before any review reads it, check that each decision in it has its link and each term has its exact name or its instance.
 
 1. Do not simply quote a person. Explain what they asked for and the context. If possible, include a link to where they said it. Nothing a person said is a rule unless they called it one.
-   - When writing in Dispatch, use the `dispatch://ref` style to link to the original source.
+   - When writing in Dispatch, link to the original source in Dispatch's own link form; `dispatch read --help` lists the forms under `--ref`.
 2. Use precise language. Technical terminology can often be clearer than coined phrases of your own. Jargon can be useful. Avoid vague verbs like "names" and "pays".
 3. Even if they're an expert on the domain, the reader has not been following your task. Explain the details needed to catch them up.
 

@@ -112,7 +112,7 @@ type BrokerItem = { grant_id?: string; request_id?: string; session_id?: string 
 type Notice = { message: string; type: "info" | "warning" };
 
 // Ends the grants and cancels the pending requests of session `left` at a switch, so the next session asks for its
-// own keys (dispatch://INFRA-9191/ask/411b032c-3c4f-4a8e-8cd2-a96206cf718e). The broker names an item by its session
+// own keys. The broker names an item by its session
 // (`attributed`), or under a helper by the name this process registered (`held`); an omp inside another session's
 // tree ends nothing. Each revoke or cancel is sent as the session the item names, the only one the broker obeys.
 async function endGrants(left: string, attributed: string | undefined, held: typeof helperName, deadline: number): Promise<Notice[]> {
@@ -256,18 +256,46 @@ export function sharedConfigLast(chain: string, env: NodeJS.ProcessEnv = process
 	return entries.includes(shared) ? [...entries.filter((entry) => entry !== shared), shared].join(":") : chain;
 }
 
+/** CHAIN, then the private overlay's jj/config.toml (the work identity's scope), as .bashrc and
+ * scripts/agentbox end JJ_CONFIG. The overlay is ${DOTFILES_DIR:-$HOME/.dotfiles}/.secrets/dotfiles, the
+ * place scripts/overlay-env.sh's dotfiles_overlay_file reads. Without the file, `lacking` is the one line
+ * that says so, in dotfiles_overlay_missing's words. */
+export function withOverlayJjConfig(chain: string, env: NodeJS.ProcessEnv = process.env): { chain: string; lacking?: string } {
+	const secrets = path.join(env.DOTFILES_DIR || path.join(env.HOME || homedir(), ".dotfiles"), ".secrets");
+	const file = path.join(secrets, "dotfiles", "jj", "config.toml");
+	if (isRegularFile(file)) return { chain: chain.split(":").includes(file) ? chain : `${chain}:${file}` };
+	return {
+		chain,
+		lacking: `session-env: jj's config for the work identity (jj/config.toml) comes from the private overlay at ${path.join(secrets, "dotfiles")}, which this machine lacks or holds an old copy of: clone the overlay repository to ${secrets}, or update it with \`git -C ${secrets} pull --ff-only\`.`,
+	};
+}
+
+let jjOverlayLacking: string | undefined;
+
 function jjConfigBase(): Promise<string> {
 	const { JJ_CONFIG: _ignored, ...env } = process.env;
 	basePromise ??= inheritedJjConfig
 		? Promise.resolve(inheritedJjConfig)
-		: userConfigChain(JJ_CONFIG_PATH_TIMEOUT_MS, env).then((chain) =>
-				sharedConfigLast((chain && withoutOverlays(chain)) || defaultUserConfigChain(env), env),
-			);
+		: userConfigChain(JJ_CONFIG_PATH_TIMEOUT_MS, env).then((chain) => {
+				const user = sharedConfigLast((chain && withoutOverlays(chain)) || defaultUserConfigChain(env), env);
+				const { chain: base, lacking } = withOverlayJjConfig(user, env);
+				jjOverlayLacking = lacking;
+				return base;
+			});
 	return basePromise;
 }
 
 async function dropOverlays(): Promise<void> {
 	process.env.JJ_CONFIG = (process.env.JJ_CONFIG ? withoutOverlays(process.env.JJ_CONFIG) : "") || (await jjConfigBase());
+}
+
+/** Say, once a process, that the jj chain this extension built lacks the overlay's jj config. */
+function sayJjOverlayLacking(ctx: SessionContext): void {
+	const line = jjOverlayLacking;
+	jjOverlayLacking = undefined;
+	if (!line) return;
+	if (ctx.hasUI && ctx.ui) ctx.ui.notify(line, "warning");
+	else process.stderr.write(`${line}\n`);
 }
 
 const IN_BOX = !!process.env.AGENTBOX_RUNNER_PID && process.env.AGENTBOX_RUNNER_PID === String(process.ppid);
@@ -331,6 +359,7 @@ export default function (pi: ExtensionAPI) {
 			process.env.OMP_SESSION_ID = "";
 			process.env.PI_COMMIT_TRAILERS = "";
 			await dropOverlays();
+			sayJjOverlayLacking(ctx);
 			// Commits stay unattributed, but a helper signs this session's grants by its own id, so a switch can end them.
 			const own = file && ctx.sessionManager?.getSessionId?.();
 			if (own) nameSessionToHelper(own, report);
@@ -345,6 +374,7 @@ export default function (pi: ExtensionAPI) {
 		process.env.PI_COMMIT_TRAILERS = `Omp-Session: ${id}`;
 		if (file && TOP_LEVEL_TRANSCRIPT.test(path.basename(file))) nameSessionToHelper(id, report);
 		const base = await jjConfigBase();
+		sayJjOverlayLacking(ctx);
 		const overlay = path.join(OVERLAY_DIR, `omp-attribution-${id}.toml`);
 		if (process.env.JJ_CONFIG?.split(":").includes(overlay)) return;
 		try {

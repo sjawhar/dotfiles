@@ -308,7 +308,7 @@ def passwd_home_sdk(binary: str) -> Path:
 def sdk_binary(binary: str) -> Path:
     """BINARY as shims/gcloud and shims/bq find it in a test pane: the first on the pane's system dirs,
     else the Cloud SDK under the passwd home. sami-devbox has Google's apt google-cloud-cli in /usr/bin
-    since 2026-12-18 (dispatch://INFRA-586: the snap's gcloud makes a systemd scope per call), so there
+    since 2026-12-18 (the snap's gcloud makes a systemd scope per call), so there
     the pane's gcloud and bq are those; a CI runner's copies are removed (.github/actions/dev-box-tools)."""
     found = shutil.which(binary, path=SYSTEM_PATH)
     return Path(found) if found is not None else passwd_home_sdk(binary)
@@ -323,8 +323,8 @@ class SiblingShimsInATestPane(MovedHome):
         result = self.launch(argv, cwd=self.root, env=env)
         return result.returncode, (result.stdout.splitlines() or [""])[0], result.stderr
 
-    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None) -> None:
-        env = self.pane(SHIMS / shim, shim, path=path)
+    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None, **extra: str) -> None:
+        env = self.pane(SHIMS / shim, shim, path=path, **extra)
         want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
         self.assertEqual(want[0], 0, f"{real} itself failed: {want[2]}")
         got = self.first_line([shim, *args], env)
@@ -346,7 +346,9 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("az", mise_which("az"), "--version")
 
     def test_ctx(self) -> None:
-        self.assert_runs_the_real("ctx", mise_which("ctx"), "--version")
+        """The shim refuses to run the pinned ctx without a memory-graph address (CTX_SERVER, the
+        caller's or the private overlay's); a test pane has no overlay, so it brings its own."""
+        self.assert_runs_the_real("ctx", mise_which("ctx"), "--version", CTX_SERVER="http://ctx.example.invalid")
 
     def test_pulumi(self) -> None:
         self.assert_runs_the_real("pulumi", mise_which("pulumi"), "version")

@@ -3,14 +3,8 @@
 	name = Sami Jawhar
 [include]
 	path = ~/.config/git/identity.gitconfig
-[includeIf "hasconfig:remote.*.url:https://github.com/theorem-labs/**"]
-	path = theorem-identity.gitconfig
-[includeIf "hasconfig:remote.*.url:https://*@github.com/theorem-labs/**"]
-	path = theorem-identity.gitconfig
-[includeIf "hasconfig:remote.*.url:git@github.com:theorem-labs/**"]
-	path = theorem-identity.gitconfig
-[includeIf "hasconfig:remote.*.url:ssh://git@github.com/theorem-labs/**"]
-	path = theorem-identity.gitconfig
+[include]
+	path = .secrets/dotfiles/git/config
 [includeIf "hasconfig:remote.*.url:https://github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
 	path = cybermonk-identity.gitconfig
 [includeIf "hasconfig:remote.*.url:https://*@github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]

@@ -3,7 +3,7 @@
 
 The case these were written for: on 2026-10-30, eight children of
 ~/.worktrees/<task repo> each held an object store of its own, 19.0 GB for one
-repository whose history is 4.8 GB, and the root filesystem of sami-rocqperf reached 14 MiB
+repository whose history is 4.8 GB, and the root filesystem of a dev box reached 14 MiB
 free. The tests build the same shape in miniature and check the six things the provisioner
 must get right: the default shares, the flag that does not is the flag, removal clears the
 registration the source keeps, removal takes off the lock shims/git puts on an agent session's
@@ -700,7 +700,7 @@ class BranchAndBaseTest(WorkspaceCase):
 
     On 2026-12-13 `new ctx-memory t6-review-phase --independent --branch feat/review-phase
     --base <commit>` made a clone on `main` and said nothing, and a worker built on the wrong
-    base until it noticed (dispatch://INFRA-7449/comment/2600e862-3e77-4fb2-b38f-96a4aacbb32e).
+    base until it noticed.
     The jj path dropped both options the same way.
     """
 
@@ -881,7 +881,7 @@ class BranchAndBaseTest(WorkspaceCase):
 class WorkspaceRootTest(WorkspaceCase):
     """Which root a new tree lands in, and that a tree in the old one keeps working.
 
-    The root filesystem of sami-rocqperf, 495 GiB shared by about a hundred sessions, reached
+    The root filesystem of a dev box, 495 GiB shared by about a hundred sessions, reached
     about 1 GiB free at 05:19Z on 2026-11-01 from new checkouts alone, so the default root is
     the machine's big disk. Nothing already under ~/.worktrees is moved: `git worktree move`
     across devices fails with `Invalid cross-device link`.

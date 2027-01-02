@@ -387,7 +387,6 @@ class UserLogin(unittest.TestCase):
         dotfiles = self.tmp / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         shutil.copy(AGENT_CONFIG, dotfiles / "scripts" / "gh-agent-config")
-        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(self.bin / "print-env", 'printf "%s\\n" "$GH_CONFIG_DIR"')
         env = {**self.env, "DOTFILES_DIR": str(dotfiles), "PATH": f"{self.bin}:/usr/bin:/bin",
@@ -415,7 +414,6 @@ class UserLogin(unittest.TestCase):
         dotfiles = self.tmp / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         shutil.copy(AGENT_CONFIG, dotfiles / "scripts" / "gh-agent-config")
-        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         config = self.home / ".config"
         user_cfg, agent_cfg, elsewhere = config / "gh", config / "gh-agent", self.tmp / "elsewhere"

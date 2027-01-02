@@ -39,7 +39,7 @@ else
     if [[ -n "$ts_tags" ]]; then
         ts_up+=(--force-reauth)
     fi
-    echo "tailscale.sh: sign in as sami@theorem.dev at the login URL tailscale up prints below"
+    echo "tailscale.sh: sign in at the login URL tailscale up prints below, as the account that owns this tailnet"
     "${ts_up[@]}"
     echo "tailscale.sh: joined the tailnet as $ts_host, untagged"
 fi
