@@ -58,8 +58,9 @@ probe="" probe_pid="" launching="" stopping=""
 # empty file:// bucket; no git configuration or GIT_* setting of the caller, and git looks no higher than the probe;
 # stdin from /dev/null; at most 120 s, and a KILL 10 s after a TERM it does not end on. CMD runs under `timeout`, in a
 # process group of its own, as a job whose PID is probe_pid while it runs: a stop signal that comes before that PID is
-# kept waits until it is, a signal to the installer ends the `wait` at once, and the EXIT trap stops that job and then
-# kills what is left in its process group.
+# kept waits until it is, a signal to the installer ends the `wait` at once, and the EXIT trap stops that job. Once CMD
+# has ended, by itself or stopped, what is left in its process group is killed: timeout's -k KILL does not come once
+# CMD itself has exited.
 in_probe() {
     local dir="$1" status=0
     shift
@@ -73,6 +74,7 @@ in_probe() {
     launching=""
     [[ -z "$stopping" ]] || stop "$stopping"
     wait "$probe_pid" || status=$?
+    kill -KILL -- "-$probe_pid" 2> /dev/null || true
     probe_pid=""
     return "$status"
 }
@@ -199,22 +201,23 @@ check_copy() {
 }
 
 staging="" container="" pulled=no
-# cleanup: the EXIT trap. It ignores stop signals, so that they cannot cut it short. It stops a check that still runs,
-# then kills what is left in that check's process group, as timeout's -k KILL does not come once the check itself has
-# exited. Each docker call runs under the system's timeout, in a process group of its own, so that a signal to the
-# installer's process group cannot stop it, and a daemon that does not answer holds it for 35 s at most.
+# cleanup: the EXIT trap. It ignores stop signals and SIGPIPE, so that they cannot cut it short, and a warning it cannot
+# write does not stop it. It stops a check that still runs, then kills what is left in that check's process group. Each
+# docker call runs under the system's timeout, in a process group of its own, so that a signal to the installer's
+# process group cannot stop it, and a daemon that does not answer holds it for 35 s at most.
 cleanup() {
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM PIPE
     if [[ -n "$probe_pid" ]]; then
         kill -TERM "$probe_pid" 2> /dev/null || true
         wait "$probe_pid" 2> /dev/null || true
         kill -KILL -- "-$probe_pid" 2> /dev/null || true
     fi
     if [[ -n "$container" ]] && ! command -p timeout -k 5 30 docker rm -f "$container" > /dev/null 2>&1; then
-        echo "codegraph-base: docker did not remove the container $container; docker rm -f $container removes it" >&2
+        echo "codegraph-base: docker did not remove the container $container; docker rm -f $container removes it" >&2 \
+            || true
     fi
     if [[ "$pulled" != no ]] && ! command -p timeout -k 5 30 docker image rm "$image" > /dev/null 2>&1; then
-        echo "codegraph-base: docker did not remove $image, which this run pulled" >&2
+        echo "codegraph-base: docker did not remove $image, which this run pulled" >&2 || true
     fi
     [[ -z "$staging" ]] || rm -rf -- "$staging"
     [[ -z "$probe" ]] || rm -rf -- "$probe"

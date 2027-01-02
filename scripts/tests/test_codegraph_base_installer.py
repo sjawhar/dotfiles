@@ -14,11 +14,12 @@ agent box, gets nothing.
 
 Technique: each case runs a copy of the installer whose pin line is the case's, beside the real installers/lib.sh,
 so no case depends on the pin the repository holds. docker is a stand-in that records its calls and serves a
-stand-in image from a scratch directory; DOCKER_HOOK, when set, runs after each call. The image's codegraph-base
-stand-in answers classify from its config, as the real one does. Its CodeGraph CLI is the stock wrapper's shape: it
-runs the bundle's node on lib/dist/bin/codegraph.js, and the stand-in node fails as Node does when that script is
-missing. Its launcher needs codegraph-base's lib/intercept.mjs for the pod step and CodeGraph's engine for stock init,
-and refuses a pod step that could reach the buckets, the metadata server or a real store.
+stand-in image from a scratch directory; DOCKER_HOOK, when set, runs after each call, and DOCKER_FAIL names a call
+("rm -f") that fails. The image's codegraph-base stand-in answers classify from its config, as the real one does. Its
+CodeGraph CLI is the stock wrapper's shape: it runs the bundle's node on lib/dist/bin/codegraph.js, and the stand-in
+node fails as Node does when that script is missing. Its launcher needs codegraph-base's lib/intercept.mjs for the pod
+step and CodeGraph's engine for stock init, and refuses a pod step that could reach the buckets, the metadata server
+or a real store.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ DIGEST_B = "b" * 64
 
 DOCKER = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$DOCKER_LOG"
+[[ "${DOCKER_FAIL:-}" != "$1 ${2:-}" ]] || exit 1
 case "$1 ${2:-}" in
     "image inspect") [[ -e "$FAKE_IMAGES/${3##*@sha256:}.present" ]] ;;
     "pull --quiet") : ;;
@@ -91,19 +93,22 @@ if [ "$2" = --version ]; then printf '%s\\n' "$FAKE_VERSION"; exit @VERSION_EXIT
 LISTED = ("github.com/cybermonklabs/legion", "github.com/theorem-labs/agent-infra")
 # codegraph-base: it reads its config.json beside itself, or CODEGRAPH_BASE_CONFIG; classify says listed (0) for a
 # checkout whose origin the config names (in any case, as the real one reads it), unlisted (10) otherwise, and error
-# (2) with no config. While @HOLD@ exists, classify first makes @HOLD@.held (its PID) and waits; while
-# @HOLD@.stubborn exists too, it outlives TERM, and notes each TERM in @HOLD@.term; while @HOLD@.orphan exists too, it
-# first starts a process that ignores TERM, notes its PID in @HOLD@.orphan.pid and runs while @HOLD@.orphan exists.
+# (2) with no config. While @HOLD@.orphan exists, the first classify of a run starts a process that ignores TERM and
+# runs while @HOLD@.orphan exists, and goes on once that process has put its PID in @HOLD@.orphan.pid. While @HOLD@
+# exists, classify then makes @HOLD@.held (its PID) and waits; while @HOLD@.stubborn exists too, it outlives TERM, and
+# notes each TERM in @HOLD@.term.
 CODEGRAPH_BASE = """#!/bin/sh
 d="$(cd "$(dirname "$0")" && pwd -P)"
 config="${CODEGRAPH_BASE_CONFIG:-$d/config.json}"
 [ -f "$config" ] || { echo '{"state":"error"}'; exit 2; }
 [ "$1" = classify ] || exit 2
+if [ -e "@HOLD@.orphan" ] && [ ! -e "@HOLD@.orphan.started" ]; then
+    : > "@HOLD@.orphan.started"
+    sh -c 'trap "" TERM; echo "$$" > "$0.pid"; while [ -e "$0" ]; do sleep 0.1; done' "@HOLD@.orphan" &
+    while [ ! -s "@HOLD@.orphan.pid" ]; do sleep 0.05; done
+fi
 [ ! -e "@HOLD@" ] || {
     [ ! -e "@HOLD@.stubborn" ] || trap ': > "@HOLD@.term"' TERM
-    if [ -e "@HOLD@.orphan" ]; then
-        sh -c 'trap "" TERM; echo "$$" > "$0.pid"; while [ -e "$0" ]; do sleep 0.1; done' "@HOLD@.orphan" &
-    fi
     echo "$$" > "@HOLD@.held"
     while [ -e "@HOLD@" ]; do sleep 0.1; done
 }
@@ -639,6 +644,45 @@ class CodegraphBaseInstaller(unittest.TestCase):
                 process.kill()
                 _ = process.wait()
         self.assertEqual(sorted(p.name for p in self.data.iterdir()), [], "the stopped run left its scratch")
+
+    def test_a_check_that_ends_by_itself_leaves_no_process_in_its_process_group(self) -> None:
+        """A check that exits by itself (when it is done, or at its 120 s limit) but started a process that ignores
+        TERM: no stop signal comes, and the installer kills what is left in the check's process group."""
+        self.image(DIGEST_A)
+        orphan = self.root / "hold.orphan"
+        orphan.touch()
+        try:
+            result = self.install(f"{REPOSITORY}@sha256:{DIGEST_A}")
+            left = int((self.root / "hold.orphan.pid").read_text(encoding="utf-8"))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(gone(left, 3), "a process the check started still runs after the installer exited")
+        finally:
+            orphan.unlink(missing_ok=True)
+
+    def test_a_warning_that_cannot_be_written_does_not_cut_the_cleanup_short(self) -> None:
+        """A run that worked, whose container or pulled image docker does not remove, with the installer's stderr on
+        /dev/full or on a pipe nobody reads: the cleanup cannot write its warning, still makes its other docker call,
+        and the run exits 0."""
+        self.image(DIGEST_A)
+        for name, failing in (("the container, /dev/full", "rm -f"), ("the image, a pipe nobody reads", "image rm")):
+            with self.subTest(name):
+                shutil.rmtree(self.data, ignore_errors=True)
+                self.log.unlink(missing_ok=True)
+                if name.endswith("/dev/full"):
+                    stderr = os.open("/dev/full", os.O_WRONLY)
+                else:
+                    unread, stderr = os.pipe()
+                    os.close(unread)
+                try:
+                    result = subprocess.run(["bash", str(self.installer(f"{REPOSITORY}@sha256:{DIGEST_A}"))],
+                                            env=self.environment(DOCKER_FAIL=failing), cwd=self.root,
+                                            stdout=subprocess.DEVNULL, stderr=stderr, check=False, timeout=60)
+                finally:
+                    os.close(stderr)
+                self.assertEqual(result.returncode, 0)
+                removals = [call for call in self.calls() if call in ("rm -f", "image rm")]
+                self.assertEqual(removals, ["rm -f", "image rm"])
+                self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted([DIGEST_A, "current"]))
 
     def test_a_stop_signal_to_the_process_group_does_not_stop_the_cleanup_s_docker_calls(self) -> None:
         """INT or TERM to the installer's process group while the cleanup of a run that worked removes its container or
