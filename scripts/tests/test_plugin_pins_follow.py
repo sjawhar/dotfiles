@@ -60,14 +60,14 @@ def moved_blob(path: str) -> str:
 
 class FakeGitHub(ppf.GitHub):
     def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
-                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None):
+                 commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(), noticed=False):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
         self.blobs = blobs or {}
         self.commits, self.parent, self.status_, self.mode_ = commits, parent, status, mode
         self.runs = dispatched if dispatched is not None else {w: [{"conclusion": "success", "head_branch": ppf.BRANCH, "event": "workflow_dispatch"}] for w in ppf.CI_WORKFLOWS}
         self.writes: list[tuple] = []
-        self.merge_error = merge_error
+        self.merge_error, self.comments_, self.noticed_ = merge_error, list(comments), noticed
 
     def open_pull(self):
         return self.pr
@@ -111,6 +111,12 @@ class FakeGitHub(ppf.GitHub):
 
     def comment(self, number, text):
         self.writes.append(("comment", number, text))
+
+    def comments(self, number):
+        return self.comments_
+
+    def noticed(self, url, head):
+        return self.noticed_
 
     def create_pull(self, title, body):
         self.writes.append(("create", title, body))
@@ -186,17 +192,23 @@ class PassTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(published[0][1], True)  # a fresh head even when the pin files did not change
         kinds = [w[0] for w in gh.writes]
-        self.assertEqual(kinds[:4], ["merge", "comment", "close", "create"])
-        self.assertIn("HTTP 405", gh.writes[1][2])
-        self.assertIn("replaces", gh.writes[3][2])
-        notices = [w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]
-        self.assertEqual(len(notices), 1)
-        self.assertEqual(notices[0][2], "main")
-        self.assertIn("HTTP 405", notices[0][3]["text"])
-        self.assertIn("replaced by https://github.com/sjawhar/dotfiles/pull/7", notices[0][3]["text"])
+        self.assertEqual(kinds[:5], ["merge", "dispatch", "comment", "close", "create"])
+        self.assertEqual(gh.writes[1][1:3], (ppf.NOTICE_WORKFLOW, "main"))
+        self.assertIn(f"the merge of https://github.com/sjawhar/dotfiles/pull/7 at {HEAD} was refused: HTTP 405", gh.writes[1][3]["text"])
+        self.assertIn("HTTP 405", gh.writes[2][2])
+        self.assertIn("replaces", gh.writes[4][2])
+        self.assertEqual(len([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.NOTICE_WORKFLOW]), 1)
+        # A pass after a partial failure (notice sent, comment written, close failed) repeats only the close.
+        marker = f"<!-- plugin-pins-follow: merge refused at {HEAD} -->"
+        again = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused,
+                           comments=[{"body": f"x\n\n{marker}"}], noticed=True)
+        self.run_pass(again, self.newer())
+        self.assertEqual([w[0] for w in again.writes][:3], ["merge", "close", "create"])
+        self.assertNotIn(ppf.NOTICE_WORKFLOW, [w[1] for w in again.writes if w[0] == "dispatch"])
 
     def test_a_lost_merge_answer_closes_nothing(self):
-        for error in (urllib.error.URLError("timed out"), urllib.error.HTTPError("merge", 502, "Bad Gateway", {}, None)):
+        for error in (urllib.error.URLError("timed out"), urllib.error.HTTPError("merge", 502, "Bad Gateway", {}, None),
+                      urllib.error.HTTPError("merge", 409, "Head branch was modified", {}, None)):
             gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=error)
             with self.assertRaises(urllib.error.URLError):
                 self.run_pass(gh, self.newer())

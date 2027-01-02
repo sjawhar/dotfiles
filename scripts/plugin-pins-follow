@@ -16,8 +16,9 @@ never taken.
      names the pull request and the head, and the owner's proxy reads its end on Envoy
      (notifications.github.sjawhar.dotfiles.workflow.plugin-pins-ready_yml.completed), checks the
      pull request and approves it.
-     When GitHub refuses that merge, the pass comments why, closes the pull request, makes a fresh one
-     from main in step 2, and starts plugin-pins-notice.yml, whose run title says what failed.
+     When GitHub refuses that merge (405, 422), the pass starts plugin-pins-notice.yml, whose run
+     title says what was refused, comments why, closes the pull request and makes a fresh one from main
+     in step 2; a pass after a partial failure repeats only the steps not done.
   2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
      install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
      (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease, unless that
@@ -67,7 +68,7 @@ REQUIRED_CHECK = "install"  # omp-plugins-install.yml: bun install --frozen-lock
 PASSING = {"success", "skipped", "neutral"}
 READY_WORKFLOW = "plugin-pins-ready.yml"
 NOTICE_WORKFLOW = "plugin-pins-notice.yml"
-REFUSED = {405, 409, 422}  # the answers of a merge GitHub refused; any other may follow a merge  # its run title tells the owner's proxy what went wrong
+REFUSED = {405, 422}  # GitHub refused the merge; 409 (the head moved) and any other answer leave the pull request  # its run title tells the owner's proxy what went wrong
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -279,6 +280,15 @@ class GitHub:
 
     def edit_pull(self, number: int, title: str, body: str) -> None:
         self.call("PATCH", f"/pulls/{number}", {"title": title, "body": body})
+
+    def comments(self, number: int) -> list[dict[str, Any]]:
+        return self.pages(f"/issues/{number}/comments")
+
+    def noticed(self, url: str, head: str) -> bool:
+        """Whether a run of main already told the owner's proxy that the merge of url at head was refused."""
+        prefix = f"plugin pins notice: the merge of {url} at {head} "
+        runs = self.pages(f"/actions/workflows/{NOTICE_WORKFLOW}/runs?branch=main&event=workflow_dispatch", "workflow_runs")
+        return any((r.get("display_title") or "").startswith(prefix) and r.get("head_branch") == "main" for r in runs)
 
     def comment(self, number: int, text: str) -> None:
         self.call("POST", f"/issues/{number}/comments", {"body": text})
@@ -507,9 +517,14 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
                 # GitHub refused the merge (a conflict with a newer main, a rule): a person need not act.
                 # This pass closes the pull request and opens a fresh one from main; the owner's proxy
                 # is told once, by a plugin-pins-notice run, and approves the new head as usual.
-                failed = f"the merge of {pr['html_url']} at {head} failed: HTTP {error.code} {error.reason}"
+                # Each step is skipped when done, so a pass after a partial failure repeats only the rest.
+                failed = f"the merge of {pr['html_url']} at {head} was refused: HTTP {error.code} {error.reason}"
                 print(failed)
-                gh.comment(pr["number"], f"{failed}. plugin-pins-follow closes this pull request and opens a fresh one from main.")
+                if not gh.noticed(pr["html_url"], head):
+                    gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{failed}; plugin-pins-follow closes it and opens a fresh pull request from main"})
+                marker = f"<!-- plugin-pins-follow: merge refused at {head} -->"
+                if not any(marker in (c.get("body") or "") for c in gh.comments(pr["number"])):
+                    gh.comment(pr["number"], f"{failed}. plugin-pins-follow closes this pull request and opens a fresh one from main.\n\n{marker}")
                 gh.close_pull(pr["number"])
                 pr, replaced = None, failed
         elif not gh.signaled(pr["number"], head):
@@ -517,8 +532,6 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
             print(f"started {READY_WORKFLOW} for {pr['html_url']} at {head}")
     move = moves(current_pins(root), latest)
     if not move:
-        if replaced:
-            gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{replaced}; main already pins the newest releases"})
         if pr and not dry_run:
             gh.close_pull(pr["number"])
             print(f"closed {pr['html_url']}: main already pins the newest releases")
@@ -536,8 +549,6 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
         gh.edit_pull(pr["number"], title, body)
     elif not pr:
         pr = gh.create_pull(title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body)
-    if replaced:
-        gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{replaced}; replaced by {pr['html_url']} at {head}"})
     started = start_checks(gh, head)
     print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {pr['html_url']}: {title}; started {started or 'no checks'}")
     return 0
