@@ -196,10 +196,11 @@ class PassTest(unittest.TestCase):
         self.assertIn("replaced by https://github.com/sjawhar/dotfiles/pull/7", notices[0][3]["text"])
 
     def test_a_lost_merge_answer_closes_nothing(self):
-        gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=urllib.error.URLError("timed out"))
-        with self.assertRaises(urllib.error.URLError):
-            self.run_pass(gh, self.newer())
-        self.assertEqual([w[0] for w in gh.writes], ["merge"])
+        for error in (urllib.error.URLError("timed out"), urllib.error.HTTPError("merge", 502, "Bad Gateway", {}, None)):
+            gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=error)
+            with self.assertRaises(urllib.error.URLError):
+                self.run_pass(gh, self.newer())
+            self.assertEqual([w[0] for w in gh.writes], ["merge"])
 
     def test_a_green_head_without_a_code_owner_approval_tells_the_proxy_once(self):
         for reviews in ([], [review("someone", "APPROVED")], [review("sjawhar", "APPROVED", OLD_HEAD)],

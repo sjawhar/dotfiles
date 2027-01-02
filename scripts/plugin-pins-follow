@@ -66,7 +66,8 @@ CI_WORKFLOWS = ("omp-plugins-install.yml", "omp-extensions-test.yml", "scripts-t
 REQUIRED_CHECK = "install"  # omp-plugins-install.yml: bun install --frozen-lockfile and the lock comparison
 PASSING = {"success", "skipped", "neutral"}
 READY_WORKFLOW = "plugin-pins-ready.yml"
-NOTICE_WORKFLOW = "plugin-pins-notice.yml"  # its run title tells the owner's proxy what went wrong
+NOTICE_WORKFLOW = "plugin-pins-notice.yml"
+REFUSED = {405, 409, 422}  # the answers of a merge GitHub refused; any other may follow a merge  # its run title tells the owner's proxy what went wrong
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -501,6 +502,8 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
                 print(f"merged {pr['html_url']} at {head}")
                 return 0
             except urllib.error.HTTPError as error:
+                if error.code not in REFUSED:
+                    raise  # maybe merged (a 5xx): the next pass reads the pull request again
                 # GitHub refused the merge (a conflict with a newer main, a rule): a person need not act.
                 # This pass closes the pull request and opens a fresh one from main; the owner's proxy
                 # is told once, by a plugin-pins-notice run, and approves the new head as usual.
