@@ -3,18 +3,21 @@ name: omp-plugins-install
 on:
   # plugin-pins-follow starts it on plugin-pins/follow: a push by GitHub Actions starts no workflow.
   workflow_dispatch:
+  # Everything bun install reads: omp/plugins/ (package.json, bun.lock, omp-plugins.lock.json, and
+  # .npmrc, bunfig.toml and patches when they exist), and a package.json above it, which can make a
+  # workspace root. scripts/tests/test_workflow_paths.py checks both lists.
   push:
     branches: [main]
     paths:
-      - "omp/plugins/package.json"
-      - "omp/plugins/bun.lock"
-      - "omp/plugins/omp-plugins.lock.json"
+      - "omp/plugins/**"
+      - "omp/package.json"
+      - "package.json"
       - ".github/workflows/omp-plugins-install.yml"
   pull_request:
     paths:
-      - "omp/plugins/package.json"
-      - "omp/plugins/bun.lock"
-      - "omp/plugins/omp-plugins.lock.json"
+      - "omp/plugins/**"
+      - "omp/package.json"
+      - "package.json"
       - ".github/workflows/omp-plugins-install.yml"
 
 permissions:

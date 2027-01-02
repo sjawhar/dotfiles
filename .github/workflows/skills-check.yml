@@ -1,12 +1,45 @@
 name: skills-check
 
 on:
-  # No path filter: a skill links files anywhere in the repository (scripts/, .github/actions/), and
-  # the whole check takes seconds.
+  # A push to main runs the check with no path filter.
   push:
     branches: [main]
+  # A pull request runs it when it changes a file the check or the skills' tests read (measured with
+  # strace). scripts/tests/test_workflow_paths.py, which scripts-tests runs on every pull request, fails
+  # when a file here is missing, or when a SKILL.md links a file outside the skills that this list misses.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "plugins/sjawhar/skills/**"
+      # The files outside the skills that a SKILL.md links: check_skill.py fails when one is gone.
+      - "docs/plans/2026-10-03-chat-hub-design.md"
+      - "scripts/agent-session"
+      - "scripts/cld"
+      - "scripts/ste-lint"
+      # The steps: the uv pin in mise.toml, the pytest action and the skip-list guard it runs.
+      - "mise.toml"
+      - ".github/actions/pytest-guarded/**"
+      - "scripts/pytest-expected-skips"
+      - ".github/workflows/skills-check.yml"
+      # The pytest and uv configuration files, which they read when they exist: in the checkout root,
+      # plugins/ and plugins/sjawhar/.
+      - "conftest.py"
+      - "__init__.py"
+      - "pytest.ini"
+      - ".pytest.ini"
+      - "pytest.toml"
+      - ".pytest.toml"
+      - "pyproject.toml"
+      - "tox.ini"
+      - "setup.cfg"
+      - "setup.py"
+      - "uv.toml"
+      - ".python-version"
+      - ".python-versions"
+      - "plugins/*"
+      - "plugins/.*"
+      - "plugins/sjawhar/*"
+      - "plugins/sjawhar/.*"
 
 permissions:
   contents: read

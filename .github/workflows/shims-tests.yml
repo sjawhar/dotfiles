@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+  # No path filter: the shims run scripts/ and read omp/, .claude/ and mise.toml, and two tests run
+  # the shims from a copy of the whole checkout.
   pull_request:
 
 permissions:

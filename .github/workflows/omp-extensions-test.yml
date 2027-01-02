@@ -3,6 +3,7 @@ name: omp-extensions-test
 on:
   # plugin-pins-follow starts it on plugin-pins/follow: a push by GitHub Actions starts no workflow.
   workflow_dispatch:
+  # scripts/tests/test_workflow_paths.py checks both lists against the files the tests read.
   push:
     branches: [main]
     paths:
@@ -15,6 +16,11 @@ on:
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "omp/plugins/package.json"
+      - "agent-secrets/broker-url.sh"
+      - "agent-secrets/broker.env"
+      - "bunfig.toml"
+      - "package.json"
+      - "omp/package.json"
       - ".github/workflows/omp-extensions-test.yml"
   pull_request:
     paths:
@@ -27,6 +33,13 @@ on:
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "omp/plugins/package.json"
+      # session-env.ts runs the broker client through these two.
+      - "agent-secrets/broker-url.sh"
+      - "agent-secrets/broker.env"
+      # bun test reads these when they exist.
+      - "bunfig.toml"
+      - "package.json"
+      - "omp/package.json"
       - ".github/workflows/omp-extensions-test.yml"
 
 permissions:
