@@ -27,13 +27,14 @@ if [[ -n "${AGENTBOX_BOX:-}" || -e "${AGENTBOX_IDENTITY_FILE:-/etc/agentbox-iden
 fi
 root="$HOME/.local/share/codegraph-base"
 if [[ -z "$image" ]]; then
-    if trial="$(readlink -- "$root/current" 2> /dev/null)"; then
+    trial="$(readlink -- "$root/current" 2> /dev/null || true)"
+    if [[ -n "$trial" && -x "$root/current/codegraph/bin/codegraph" ]]; then
         echo "codegraph-base: no Legion worker release is pinned yet (LEGION_WORKER_IMAGE in $0); $root/current" \
             "still names $trial (a trial), which host sessions run. Remove $root/current to go back to the" \
             "codegraph on PATH"
     else
         echo "codegraph-base: no Legion worker release is pinned yet (LEGION_WORKER_IMAGE in $0), so host sessions" \
-            "keep the codegraph on PATH"
+            "keep the codegraph on PATH${trial:+ ($root/current names $trial, which has no launcher)}"
     fi
     exit 0
 fi
@@ -44,11 +45,24 @@ fi
 digest="${BASH_REMATCH[1]}"
 dest="$root/$digest"
 
+# in_probe DIR CMD...: CMD in DIR, offline and inside the probe: its own temporary directory, no Node compile cache, no
+# metadata server, an empty file:// bucket, a store of its own, no git configuration of the host, and at most 120 s.
+in_probe() {
+    local dir="$1"
+    shift
+    (cd "$dir" && TMPDIR="$probe/tmp" NODE_DISABLE_COMPILE_CACHE=1 CODEGRAPH_BASES_METADATA=off \
+        CODEGRAPH_BASES_BACKEND="file://$probe/buckets" CODEGRAPH_BASES_STORE="$probe/store" \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 timeout 120 "$@" < /dev/null)
+}
+
 # check_copy DIR: DIR/codegraph holds the launcher, CodeGraph's CLI, the build lock, codegraph-base and its own Node;
-# codegraph-base calls a directory outside any repository unlisted (exit 10), as worker.Dockerfile checks it; and
-# CodeGraph's CLI answers --version on the copy's Node, so its script is there and that Node runs on this host.
+# codegraph-base calls a directory outside any repository unlisted (exit 10), as worker.Dockerfile checks it;
+# CodeGraph's CLI answers --version with a version on the copy's Node, so its script is there and that Node runs on
+# this host; and the launcher's `init` in a scratch checkout of legion runs the pod step and, with no base in the
+# probe's empty bucket, says base-missing and exits 3, so the pod step's modules load. Everything runs in a scratch
+# directory under ROOT, removed afterwards.
 check_copy() {
-    local copy="$1/codegraph" path probe rc=0 version
+    local copy="$1/codegraph" path probe rc=0 version init=0 said="" missing=no
     for path in bin/codegraph libexec/codegraph libexec/codegraph-base/codegraph-base libexec/codegraph-base/intercept \
         node; do
         if [[ ! -f "$copy/$path" || ! -x "$copy/$path" || -L "$copy/$path" && "$path" == node ]]; then
@@ -61,17 +75,41 @@ check_copy() {
         echo "codegraph-base: $image has no /opt/codegraph/libexec/codegraph-build-lock.py" >&2
         return 1
     }
-    probe="$(mktemp -d)"
-    "$copy/libexec/codegraph-base/codegraph-base" classify "$probe" > /dev/null 2>&1 || rc=$?
-    version="$(cd "$probe" && "$copy/libexec/codegraph" --version < /dev/null 2> /dev/null)" || version=""
+    probe="$(mktemp -d "$root/.probe.XXXXXXXX")" || {
+        echo "codegraph-base: cannot make a scratch directory in $root to check the copy" >&2
+        return 1
+    }
+    if ! mkdir "$probe/tmp" "$probe/buckets" "$probe/store" "$probe/empty" "$probe/legion" \
+        || ! in_probe "$probe/legion" git init -q . \
+        || ! in_probe "$probe/legion" git remote add origin https://github.com/cybermonklabs/legion.git \
+        || ! echo "probe" > "$probe/legion/README" \
+        || ! in_probe "$probe/legion" git add README \
+        || ! in_probe "$probe/legion" git -c user.name=codegraph-base -c user.email=codegraph-base@localhost \
+            commit -qm probe; then
+        echo "codegraph-base: cannot make a scratch checkout in $probe to check the copy" >&2
+        rm -rf -- "$probe"
+        return 1
+    fi
+    in_probe "$probe/empty" "$copy/libexec/codegraph-base/codegraph-base" classify "$probe/empty" > /dev/null 2>&1 \
+        || rc=$?
+    version="$(in_probe "$probe/empty" "$copy/libexec/codegraph" --version 2> /dev/null)" || version=""
+    in_probe "$probe/legion" "$copy/bin/codegraph" init --yes "$probe/legion" > /dev/null 2> "$probe/init.err" \
+        || init=$?
+    said="$(grep -m1 -v '^[[:space:]]*$' "$probe/init.err" || true)"
+    grep -q '^CodeGraph base: base-missing for github.com/cybermonklabs/legion' "$probe/init.err" && missing=yes
     rm -rf -- "$probe"
     if ((rc != 10)); then
         echo "codegraph-base: the copy's codegraph-base classify of an empty directory exited $rc, not 10 (unlisted)" >&2
         return 1
     fi
-    if [[ -z "$version" ]]; then
-        echo "codegraph-base: the copy's CodeGraph CLI does not answer --version: its lib/dist/bin/codegraph.js is" \
-            "missing, or its Node does not run on this host" >&2
+    if [[ ! "$version" =~ ^[[:space:]]*v?[0-9]+\.[0-9]+ ]]; then
+        echo "codegraph-base: the copy's CodeGraph CLI does not answer --version with a version: its" \
+            "lib/dist/bin/codegraph.js is missing, or its Node does not run on this host" >&2
+        return 1
+    fi
+    if [[ "$init" != 3 || "$missing" != yes ]]; then
+        echo "codegraph-base: the copy's launcher did not run the pod step: init in an offline scratch checkout of" \
+            "legion exited $init, not 3 with base-missing${said:+ ($said)}" >&2
         return 1
     fi
 }

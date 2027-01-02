@@ -10,7 +10,9 @@ removes it. The box image keeps the launcher and CodeGraph's own CLI, so a box b
 
 The host's copy of the release and its store (installers/codegraph-base.sh, shims/codegraph) stay out of a box as
 well: agentbox/mounts binds neither them, nor a directory that holds them, nor a directory inside them, in any spelling
-of the path.
+of the path. scripts/agentbox binds `readlink -f "$HOME/<entry>"` for each entry, so the check joins each entry to a
+HOME the same way (a leading slash, `.` and `..` included). A symlink on a host that aliases another path to the copy
+or the store is out of this check's sight; no committed entry names one.
 
 Technique: the Dockerfile's RUN instructions that name /opt/codegraph are carried out as docker would, on a stand-in
 of the worker image's /opt/codegraph under a scratch root (each such instruction may name no other absolute path).
@@ -37,10 +39,14 @@ KEPT_PATHS = ("bin/codegraph", "libexec/codegraph", "libexec/codegraph-build-loc
 HOST_ONLY = (".local/share/codegraph-base", ".cache/codegraph-shared")
 
 
+HOME = "/home/user"
+
+
 def binds_into(bound: str, host_only: str) -> bool:
-    """True when a bind of ~/BOUND puts ~/HOST_ONLY, a directory that holds it, or a directory inside it in a box."""
-    bind, path = posixpath.normpath(bound), posixpath.normpath(host_only)
-    return bind in (".", path) or path.startswith(bind + "/") or bind.startswith(path + "/")
+    """True when a bind of the entry BOUND puts ~/HOST_ONLY, a directory that holds it, or a directory inside it in a
+    box. The bind's source is "$HOME/BOUND" as scripts/agentbox writes it, with its `.` and `..` resolved."""
+    bind, path = posixpath.normpath(f"{HOME}/{bound}"), posixpath.normpath(f"{HOME}/{host_only}")
+    return bind in ("/", path) or path.startswith(bind + "/") or bind.startswith(path + "/")
 
 
 def instructions(dockerfile: Path) -> list[tuple[str, str]]:
@@ -95,9 +101,10 @@ class AgentBoxImageHasNoCodegraphBase(unittest.TestCase):
         """The check below holds every spelling of a path, and a bind of a directory inside the store or the copy, and
         passes over the binds beside them."""
         caught = (".local/share/./codegraph-base", ".cache/codegraph-shared/bases", ".local/share/codegraph-base/",
-                  ".local/share", ".cache/", "./.cache", ".local/../.local/share", ".")
+                  ".local/share", ".cache/", "./.cache", ".local/../.local/share", ".", "/.cache/codegraph-shared",
+                  "..", "../user/.cache", ".cache/../.cache/codegraph-shared", "//.local/share")
         passed = (".cache/omp", ".local/share/uv", ".local/bin", ".cache/codegraph-shared-other",
-                  ".local/share/codegraph")
+                  ".local/share/codegraph", "/.cache/omp", "../other-user/.cache")
         for bound in caught:
             with self.subTest(bound=bound):
                 self.assertTrue(any(binds_into(bound, h) for h in HOST_ONLY), f"a bind of {bound} was not caught")
