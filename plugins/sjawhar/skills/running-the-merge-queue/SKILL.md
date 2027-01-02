@@ -56,7 +56,7 @@ Before you declare READY or merge, read [review evidence](references/review-evid
 - CI, mergeability, holds, the base, the file and commit scope and the Dispatch key at the head: check each as [merge mechanics](references/merge-mechanics.md) lists them.
 - Review: an independent review artifact on the PR, with every blocking finding closed and every other one dispositioned. Your approval is not one.
 - Runtime code, CI configuration, scripts, Dockerfiles and infrastructure: after the ordinary review rounds, the owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, then the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once. Never waived. Order and exceptions: [review evidence](references/review-evidence.md).
-- Acceptance: every change to what runs needs its changed end-to-end scenarios run before merge. A `.md` or `.yaml` suffix does not make an operative change prose-only: the scenario runs through the program that reads that file. Prose that changes nothing that runs needs no scenario and no oracle. Read [acceptance](references/acceptance.md) before you check that evidence.
+- Acceptance: in every change to what runs, each changed scenario that can run before merge has run before merge. For behaviour only the deployment shows, the PR names the post-deployment check, its expected result and the job that runs it. A `.md` or `.yaml` suffix does not make an operative change prose-only: the scenario runs through the program that reads that file. Prose that changes nothing that runs needs no scenario and no oracle. Read [acceptance](references/acceptance.md) before you check that evidence.
 
 ## 6. Merge through the protected, pinned path
 

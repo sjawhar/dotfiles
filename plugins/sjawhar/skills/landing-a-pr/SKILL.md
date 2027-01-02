@@ -28,7 +28,7 @@ Read `references/repo-merge-rules.md` before you change an enabled auto-merge, j
 - Work in your own workspace (`using-jj`), on a fresh child of the published head, and check the working-copy commit and bookmark before you edit. Do not run `gh pr checkout`, `git checkout`, `git stash`, `git reset` or a local `git merge`: they move or discard work in a shared checkout. Pass `-R <owner>/<repo>` to `gh`; set no `GIT_DIR` or `GIT_WORK_TREE`.
 - If the head moved and you did not push it, push nothing and do not enable auto-merge. Message whoever pushed (commit author, `Omp-Session:` trailer) and wait until they answer who owns the branch.
 - In a stack, watch only the lowest unmerged PR, one babysitter per stack. Do not restack, reorder, split or rewrite it; ask the stack's owner.
-- Every change to what runs (application, infrastructure, tasks, agents, harnesses, and skills or docs that agents or users execute) needs `opening-a-pr`'s step 4 proof. Unit tests, a preview and green CI are not that proof: they do not run the changed path as users do. Only prose that nothing executes has no scenario.
+- Every change to what runs (application, infrastructure, tasks, agents, harnesses, and skills or docs that agents or users execute) needs `opening-a-pr`'s step 4 proof. A test or CI run counts only as that proof's `RAN` allows: it drives the shipped path of the affected behaviour, with a control. A preview, a mocked unit test or an unrelated green run is not that proof. Only prose that nothing executes has no scenario.
 
 Before you claim coverage, a guard, no regression or "cannot happen", read `references/proof-and-claims.md` and `references/guard-probes.md`. Read the first also before you certify or select proof or affected callers, prove a change that deploys, state the limits of evidence, handle a blocked or skipped scenario, or bump a fork pin. Read `references/history-and-pushes.md` before you resolve a conflict, integrate a base, push, or change a stack.
 
@@ -57,7 +57,7 @@ CI:
 ## 5. Report readiness
 
 1. Reread the live PR, checks, reviews, mergeability and deploy claims.
-2. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario has neither passed nor been waived by the person who owns the work. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
+2. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario that can run before the merge has neither passed nor been waived by the person who owns the work. A scenario only the deployment shows does not block once the PR names its post-deployment check, expected result and job. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
 3. Write the report as `references/readiness-report.md` says.
 4. Once ready, enable auto-merge (or merge a migration by hand). Then change the head only for a failed check or review.
 
