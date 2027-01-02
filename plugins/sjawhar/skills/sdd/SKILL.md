@@ -29,10 +29,10 @@ Where `subagent-driven-development` or `executing-plans` disagrees, follow this 
 In Dispatch, write each task as a `:::plan_task` block in the issue's `plan.md` (`skill://dispatch-writing-specs`): `serves` (its requirements) and `needs` (the tasks it waits for) as attributes, and text its lead can act on alone: Owner, State (newest fact, dated), outcome, files, design, inputs and Done means. On a GitHub issue, give each task a full section; a table is only their index.
 
 - **Plan the whole request.** Every requirement has a task. A smaller first version is not the plan.
-- **Each task ships** merged work that the requester uses on its real surface (a command, page, endpoint or job). Cut by end-to-end path, not by layer: the first usable path first, then the riskiest and most valuable.
-- **Cut over completely.** Migrate every caller; delete the old path, its shims, aliases and dead code unless the issue owner asked to keep it.
+- **Each task ships** merged work that the requester uses on its real surface (a command, page, endpoint or job). Cut by end-to-end path, not by layer: the first usable path, then the riskiest and most valuable.
+- **Cut over completely.** Migrate every caller; delete the old path and its shims unless the issue owner asked to keep them.
 - **A task waits only for work it needs.** Before any lead starts, give each shared contract (interface, schema, file format) one owning task.
-- **Done means names the case, command, expected observation and smallest place the fault can show** (a test first; staging or production only for what is nowhere else), and the test identity, account and data that affect the outcome: a test account an agent makes stands in for each person. A task whose data does not exist is blocked: point it at existing data with the same behaviour.
+- **Done means names the case, command, expected observation and smallest place the fault can show** (a test first, then a local stack or test token; staging or production only for what neither has), and the test identity, account and data that affect the outcome: a test account an agent makes stands in for each person. A task whose data does not exist is blocked: point it at existing data with the same behaviour.
 - **Review the plan once.** Before the first lead starts, have a fresh `task` subagent check it against every requirement; fix each gap it backs with evidence. Later edits need no review or approval.
 - **Keep the plan current.** Update a task when its lead reports, then the todo list.
 
