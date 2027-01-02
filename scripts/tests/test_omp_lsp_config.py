@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """omp/lsp.json: omp lays the gopls entry over its own default gopls entry and starts the server as `command`
-followed by `args`. Started that way, the entry runs `gopls serve` with GOMEMLIMIT=3GiB in its environment, and it
+followed by `args`. Started that way, the entry runs `gopls serve` with GOMEMLIMIT=6GiB in its environment, and it
 leaves to omp's default the keys that decide whether omp starts gopls at all."""
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ class GoplsServerTest(unittest.TestCase):
             _ = subprocess.run([gopls["command"], *gopls.get("args", [])], env=env, check=True, timeout=30)
             started = cast(Started, json.loads(Path(f"{stub}.json").read_text(encoding="utf-8")))
         self.assertEqual(started["argv"], ["serve"])
-        self.assertEqual(started["gomemlimit"], "3GiB")
+        self.assertEqual(started["gomemlimit"], "6GiB")
 
 
 if __name__ == "__main__":
