@@ -217,9 +217,10 @@ class DailySweeps(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual((notification["program"], notification["key"]),
                          ("box-cleanup", f"box-cleanup/{HOST}/freed-nothing"))
-        self.assertTrue(notification["summary"].startswith(f"THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS on {HOST}: "),
+        self.assertTrue(notification["subject"].startswith(f"THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS on {HOST}: "),
                         notification)
-        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['subject'].removesuffix('…')}", r.stdout)
+        self.assertIn("run box-cleanup --only <step> by hand to see one.", r.stdout)
         self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
         self.assertEqual(self.state()["alerted_at_days"], 3)
         self.assertNotIn("notices_not_taken", self.state())
@@ -230,9 +231,9 @@ class DailySweeps(unittest.TestCase):
         notification = post["notification"]
         self.assertEqual((notification["program"], notification["key"]),
                          ("box-cleanup", f"box-cleanup/{HOST}/step-tmp-empty-prune"))
-        self.assertTrue(notification["summary"].startswith(
+        self.assertTrue(notification["subject"].startswith(
             f"A CLEANER HAS STOPPED WORKING on {HOST}: tmp-empty-prune (3 runs, last exit 3)."), notification)
-        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['subject'].removesuffix('…')}", r.stdout)
         self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 3)
 
     def test_a_notice_that_could_not_be_posted_is_said_and_said_again_the_next_day(self) -> None:

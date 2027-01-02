@@ -178,21 +178,41 @@ units `(failed runs told by <handler>)`.
 What it gives up: a unit whose handler is broken, or says nothing, has its failed runs said by
 nobody.
 
+## When a notice comes
+
+The line in #fleet-alerts names the machine and the first condition. Nothing is repaired by itself:
+this watch only reports.
+
+1. On that machine, read the whole text and the report's path:
+
+   ```sh
+   journalctl --user -u unit-health-watch --since -1d -g 'fleet-alerts|report:'
+   ```
+
+2. For a timer or its service, open the report. For each condition it gives the counts, the last
+   error, the command that shows more, and the advice. Repair the unit. If the timer should be
+   gone, take its line out of `devbox/expected-timers.txt`. With no report, run
+   `unit-health-watch --report`.
+3. For `SESSION GONE AND NOT RESTARTED`, open the entry file that the text names. It has the resume
+   command and what the session had promised. Resume the session, or delete the entry when nobody
+   needs the session again.
+
+The condition ends by itself once it is repaired, and no second line says so.
+
 ## What a notice says
 
-All of one run's news is one message of at most 600 characters:
+All of one run's news is one line of at most 200 characters:
 
-- `UNIT RUNS NOT COMPLETING on <host>, for the box's owner:` and one item per new condition,
+- `UNIT RUNS NOT COMPLETING on <host>:` and one item per new condition,
   `<service> <CONDITION> - <why>`; items that do not fit are counted (`N more in the report.`);
   conditions that cleared in the same run follow as `also <service> <CONDITION> cleared after
   <time>`;
 - when the run found nothing about a unit's runs and only something about the expected list,
   the first words are that condition instead, so the reader is not sent to the
-  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>, for the box's owner:
-  <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
-  manager has no such timer (not-found); nothing starts its service, and nothing will say so.
-  Full report: <path>`;
-- and last, always, `Full report: <path>`.
+  journal of a unit that is not there: `EXPECTED TIMER MISSING on <host>: <timer> EXPECTED TIMER
+  MISSING - <timer> (owner <who>) is in <list> but this user manager has no such timer`.
+
+The line's link opens "When a notice comes" above. The log names the run's report: `report: <path>`.
 
 A run that only clears posts nothing: fleet-alert cannot reply in the thread of the alert it
 clears, and a clear posted alone in #fleet-alerts reads as a new alert there. Its
@@ -211,17 +231,16 @@ of a unit already open is. A unit whose timer is gone (removed, or a transient t
 its conditions closed with that said. An older expected-timer incident without a recorded scope
 uses its timer's current list scope, or user scope if the timer is no longer listed.
 
-An earlier version was replayed every 5 min over the user journal (2026-11-01 10:50Z to
-11-03 03:46Z, 41 h; timers' run starts, ends and stops rebuilt from it, a stopped timer taken
-as disabled). It sent 45 messages, 26 a day, against the version before it sending 81, 48 a day:
-13 → 5 RUN NEVER ENDS, 17 → 8 NO RUN COMPLETED and 7 → 6 RUNS KILLED (units with an `OnFailure=` handler:
-omp-session-sql-sweep, transcript-mirror), no repeat after 2 h (7 before), and every message at
-most 600 characters (the previous longest 5,020). In 2026-11-02 14:29Z to 11-03 01:50Z, while
-the previous version ran on the box, the replay gives it 33 messages against the 34 the SRE
-session received, and this one 20. The rest is mostly TIMER STOPPED FIRING (10 in the replay,
-7 of them in one stall at 2026-11-01 17:25-17:40Z) and the clears. What it gives up: a run that
-hangs in a long unit is said later (transcript-import at twice its p99, at most at 51.5 min, its
-TimeoutStartSec + TimeoutStopSec, where the floor said 22 min), and a condition that lasts for
+An earlier version was replayed every 5 min over the user journal (2026-11-01 10:50Z to 11-03
+03:46Z, 41 h; timers' run starts, ends and stops rebuilt from it, a stopped timer taken as
+disabled). It sent 45 messages, 26 a day, against the version before it sending 81, 48 a day: 13 → 5
+RUN NEVER ENDS, 17 → 8 NO RUN COMPLETED and 7 → 6 RUNS KILLED (units with an `OnFailure=` handler:
+omp-session-sql-sweep, transcript-mirror), and no repeat after 2 h (7 before). In 2026-11-02 14:29Z
+to 11-03 01:50Z, while the previous version ran on the box, the replay gives it 33 messages against
+the 34 the SRE session received, and this one 20. The rest is mostly TIMER STOPPED FIRING (10 in the
+replay, 7 of them in one stall at 2026-11-01 17:25-17:40Z) and the clears. What it gives up: a run
+that hangs in a long unit is said later (transcript-import at twice its p99, at most at 51.5 min,
+its TimeoutStartSec + TimeoutStopSec, where the floor said 22 min), and a condition that lasts for
 days is said once.
 
 ## Where notices go
@@ -229,9 +248,8 @@ days is said once.
 Slack's #fleet-alerts, through `scripts/fleet-alert` beside the script, as program
 `unit-health-watch`: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack,
 and no alert route names a fan's role. `superfans/alert-areas.yaml` in theorem-labs/agent-infra
-gives the program its fan. The alert sink posts `agent-infra alert from unit-health-watch: <the
-message>`, one line per key and UTC day. A run's message has the key
-`unit-health-watch/<short host>/<UTC run stamp>`, so every message the watch decides to send is
+gives the program its fan. The alert sink posts one line per key and UTC day. A run's message has the
+key `unit-health-watch/<short host>/<UTC run stamp>`, so every message the watch decides to send is
 posted: it says each fact once by itself. A gone session's has
 `unit-health-watch/<short host>/session-gone/<id>`.
 
@@ -323,14 +341,13 @@ session, and the message says which it was.
 
 Each newly gone id is **one notice naming its id, title, its own role and the `lead=` its entry
 names, its last transcript write and its `owner_note`** — the promise about to be inherited by
-nobody, which gets whatever room is left of the 600 characters, with the entry file named for the
-rest and for the resume command. It is posted in #fleet-alerts like every notice here, under its
-own key. The role and the `lead=` are named so that whoever reads it can hand it on, and neither
-is where it goes: `role` is the dead session's *own* role, so sending there reaches the session
-that just died, and a `lead=` names a standing lead's role, and those leads are retired
-(dispatch://INFRA-2397). A notice that could not be posted is not counted as said, so the next pass
-tells it again. The sink posts one line per key and UTC day, so a session that dies twice in one
-day is posted once.
+nobody — and the entry file with the resume command. It is posted in #fleet-alerts like every notice
+here, under its own key: the first 200 characters, with the whole text in the log. The role and the
+`lead=` are named so that whoever reads it can hand it on, and neither is where it goes: `role` is
+the dead session's *own* role, so sending there reaches the session that just died, and a `lead=`
+names a standing lead's role, and those leads are retired (dispatch://INFRA-2397). A notice that
+could not be posted is not counted as said, so the next pass tells it again. The sink posts one line
+per key and UTC day, so a session that dies twice in one day is posted once.
 
 An id that comes back — written again, or held again — clears, so a later death is said again.
 A `fuser` that cannot run (no passwordless sudo, no binary, a timeout) answers nothing and no

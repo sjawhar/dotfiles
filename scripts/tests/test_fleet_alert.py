@@ -15,6 +15,7 @@ from pathlib import Path
 
 from gcloud_stub import FLEET_ALERT, PUBLISHER, TOPIC, calls, gcloud_env, published, refusals
 
+URL = "https://example.com/box-cleanup.md#when-a-notice-comes"
 DEFAULT_TOPIC = "projects/theorem-agent-infra/topics/alerts-to-slack"
 DEFAULT_PUBLISHER = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
 
@@ -26,11 +27,10 @@ class FleetAlert(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = {"HOME": str(self.root / "home"), **gcloud_env(self.root)}
 
-    def post(self, message: str = "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", *extra: str,
-             **env: str) -> subprocess.CompletedProcess[str]:
+    def post(self, message: str = "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(FLEET_ALERT), "--program", "box-cleanup", "--key", "box-cleanup/box/failed",
-             "--message-file", "-", *extra],
+             "--url", URL, "--message-file", "-"],
             input=message, capture_output=True, text=True, check=False, timeout=60,
             env={**self.env, **env},
         )
@@ -45,7 +45,7 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(post["token"], "minted-token")
         self.assertEqual(post["notification"], {
             "origin": "agent-infra", "program": "box-cleanup", "key": "box-cleanup/box/failed", "state": "firing",
-            "summary": "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", "instructions": ""})
+            "level": "notification", "subject": "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", "url": URL})
 
     def test_the_token_is_in_memory_where_the_machine_can_and_gone_after_the_post(self) -> None:
         tmpdir = self.root / "tmp"
@@ -60,19 +60,24 @@ class FleetAlert(unittest.TestCase):
                 self.assertEqual(directory.parent, Path("/dev/shm") if in_memory else tmpdir)
                 self.assertFalse(directory.exists())
 
-    def test_the_summary_is_cut_to_600_characters_and_instructions_are_carried(self) -> None:
-        instructions = self.root / "instructions.txt"
-        _ = instructions.write_text("Read journalctl -u box-cleanup.", encoding="utf-8")
-        r = self.post("x" * 700, "--instructions-file", str(instructions))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        [post] = published(self.root)
-        self.assertEqual(post["notification"]["summary"], "x" * 600)
-        self.assertEqual(post["notification"]["instructions"], "Read journalctl -u box-cleanup.")
+    def test_the_subject_is_one_line_of_at_most_200_characters_whatever_the_callers_locale(self) -> None:
+        for message, subject in (
+            ("two lines\n\tof one  notice\n", "two lines of one notice"),
+            ("é" * 200, "é" * 200),
+            ("é" * 201, "é" * 199 + "…"),
+            ("word " * 60, "word " * 38 + "word…"),
+        ):
+            with self.subTest(message=message):
+                r = self.post(message, LC_ALL="C", LANG="C")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(published(self.root)[-1]["notification"]["subject"], subject)
 
-    def test_the_summary_is_cut_by_characters_not_bytes_whatever_the_callers_locale(self) -> None:
-        r = self.post("…" * 700, LC_ALL="C", LANG="C")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(published(self.root)[0]["notification"]["summary"], "…" * 600)
+    def test_a_message_of_blanks_alone_is_refused_and_counted(self) -> None:
+        r = self.post(" \n\t")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("fleet-alert: NOT POSTED: the message is empty", r.stderr)
+        self.assertEqual(calls(self.root), [])
+        self.assertEqual(len(refusals(self.root)), 1)
 
     def test_a_mint_that_fails_falls_back_to_the_application_default_token(self) -> None:
         r = self.post(STUB_GCLOUD_MINT_EXIT="1")
@@ -132,7 +137,7 @@ class FleetAlert(unittest.TestCase):
 
     def test_with_no_override_every_box_takes_the_sinks_topic_and_publisher(self) -> None:
         env = {k: v for k, v in self.env.items() if k not in ("FLEET_ALERT_TOPIC", "FLEET_ALERT_PUBLISHER")}
-        r = subprocess.run([str(FLEET_ALERT), "--program", "p", "--key", "k", "--message-file", "-"],
+        r = subprocess.run([str(FLEET_ALERT), "--program", "p", "--key", "k", "--url", URL, "--message-file", "-"],
                            input="m", capture_output=True, text=True, check=False, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls(self.root), [f"mint {DEFAULT_PUBLISHER}", "publish"])
@@ -148,9 +153,9 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(calls(self.root), ["adc", "publish"])
         self.assertEqual(r.stderr, "")
 
-    def test_a_usage_error_exits_2_and_calls_nothing(self) -> None:
-        r = subprocess.run([str(FLEET_ALERT), "--program", "p"], capture_output=True, text=True, check=False,
-                           timeout=60, env=self.env)
+    def test_a_notice_with_no_page_exits_2_and_calls_nothing(self) -> None:
+        r = subprocess.run([str(FLEET_ALERT), "--program", "p", "--key", "k", "--message-file", "-"], input="m",
+                           capture_output=True, text=True, check=False, timeout=60, env=self.env)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(calls(self.root), [])
 

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-usage() { printf 'usage: fleet-alert --program NAME --key KEY --message-file PATH|- [--instructions-file PATH]\n' >&2; exit 2; }
-program='' key='' message_file='' instructions_file=''
+usage() { printf 'usage: fleet-alert --program NAME --key KEY --url URL --message-file PATH|-\n' >&2; exit 2; }
+program='' key='' url='' message_file=''
 while (($#)); do
   (($# >= 2)) || usage
   case $1 in
     --program) program=$2 ;;
     --key) key=$2 ;;
+    --url) url=$2 ;;
     --message-file) message_file=$2 ;;
-    --instructions-file) instructions_file=$2 ;;
     *) usage ;;
   esac
   shift 2
 done
-[[ -n $program && -n $key && -n $message_file ]] || usage
+[[ -n $program && -n $key && -n $url && -n $message_file ]] || usage
 
 refusals=${FLEET_ALERT_REFUSALS:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/fleet-alert/refusals.log}
 not_posted() {
@@ -44,18 +44,16 @@ if [[ $message_file == - ]]; then
 else
   message=$(< "$message_file") || not_posted "could not read the message file $message_file"
 fi
-[[ -n $message ]] || not_posted "the message is empty"
-instructions=''
-if [[ -n $instructions_file ]]; then
-  instructions=$(< "$instructions_file") || not_posted "could not read the instructions file $instructions_file"
-fi
+[[ $message == *[![:space:]]* ]] || not_posted "the message is empty"
 
 for tool in gcloud jq timeout; do
   command -v "$tool" > /dev/null 2>&1 || not_posted "no $tool on PATH"
 done
 payload=$(printf '%s' "$message" | jq -cRs --arg program "$program" --arg key "$key" \
-  --arg instructions "$instructions" \
-  '{origin: "agent-infra", program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||
+  --arg url "$url" \
+  '(gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")) as $line |
+   {origin: "agent-infra", program: $program, key: $key, state: "firing", level: "notification",
+    subject: (if ($line | length) > 200 then ($line[0:199] | sub(" [^ ]*$"; "")) + "…" else $line end), url: $url}') ||
   not_posted "jq could not build the notification"
 
 # /dev/shm is memory: nothing that copies or keeps TMPDIR takes the token along. macOS has none.

@@ -183,6 +183,21 @@ Before you call work in a box slow, read its CPU time and `/sys/fs/cgroup/cpu.st
 Before you ask for more CPU, list your own processes, finished subagents' leftovers included (`ps` twice: supervisors respawn), and compare 30-second `cpu.stat` deltas; stop a runner before its children, and check that each one stopped.
 Then raise one box (`agentbox new --cpus N`), or run the parallel work on the host, as a transient scope over ssh.
 
+## When #fleet-alerts names a move
+
+`agentbox move` posts there when a person has to finish a move. The line names the session and the machine it
+was on. On that machine, read the whole text and the log of the move:
+
+```sh
+grep -rl <session-id> ~/.cache/omp/agentbox/move-to/*.log | xargs -r tail -n 60
+```
+
+- **The session is DOWN:** the move hung it up and the other machine did not start it. The text says why. Resume it
+  on one of the two machines, on one only.
+- **The move did NOT start:** the session still runs where it was. Repair what the text names, then start the move again.
+- **Background services did not stop:** the session moved. Each service that the text names can now run twice. End it
+  on the machine that the session left.
+
 ## What it assumes about the host
 
 - **Box disk.** A sparse ext4 image mounted at `<boxes>/<box>` holds the box's clones, private home,

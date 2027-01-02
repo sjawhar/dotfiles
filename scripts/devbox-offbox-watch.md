@@ -187,14 +187,29 @@ Every one of them goes, deduped to one per condition, to the box's owner and ove
 holder of the session's role. Every restart names the full `--dir` list its resume gave the box: a
 box with too few of them looks healthy and fails hours later at one path (CURL, 2026-11-04).
 
+## When a notice comes
+
+The line in #fleet-alerts says what the watch saw on the watched box. The whole text is in the
+watch's own log, on the machine that runs the watch and not on the watched box:
+
+```sh
+journalctl --user -u devbox-offbox-watch --since -1d -g fleet-alerts
+```
+
+- **The box is down or stalled:** look at the machine first. The watch restarts no session while the
+  box is down or its disks stall.
+- **A session was not restarted:** the text says why. Repair that, or resume the session by hand with
+  the `resume=` line of its entry in the restart registry.
+- **A session was restarted:** nothing is left to do.
+
 ## Where notices go
 
 The box's owner hears its notices in Slack's #fleet-alerts: `--owner` (or `BOX_HEALTH_OWNER`)
 defaults to `fleet-alerts`, which posts each one through `scripts/fleet-alert` beside the script,
 as program `devbox-offbox-watch`. dispatch://INFRA-7300's approved R2 has alerts reach each fan
 through Slack, and no alert route names a fan's role; `superfans/alert-areas.yaml` in
-theorem-labs/agent-infra gives the program its fan. The alert sink posts `agent-infra alert from
-devbox-offbox-watch: <the message>`, one line per key and UTC day. The key is
+theorem-labs/agent-infra gives the program its fan. The alert sink posts the first 200 characters of
+the message with a link to "When a notice comes", one line per key and UTC day. The key is
 `devbox-offbox-watch/<watched host>/<kind>`, with `/<about>` after it for a notice about sessions:
 the session's id for a notice about one (its restart, a refusal of it alone, its after message
 sent), and for a notice about several (`refuse-untestable`, `refuse-stall`, `refuse-limit`,

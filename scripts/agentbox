@@ -274,6 +274,7 @@ envoy_send_text() {
 tell_box_owner() {
     local key="$1" text="$2" err status=0 last host="${AGENTBOX_HOST:-$(hostname -s)}"
     err="$("$DOTFILES_DIR/scripts/fleet-alert" --program agentbox --key "agentbox/${host%%.*}/$key" \
+        --url https://github.com/sjawhar/dotfiles/blob/main/agentbox/README.md#when-fleet-alerts-names-a-move \
         --message-file - <<<"$text" 2>&1 >/dev/null)" || status=$?
     if (( status == 0 )); then
         echo "agentbox: told #fleet-alerts: $text" >&2

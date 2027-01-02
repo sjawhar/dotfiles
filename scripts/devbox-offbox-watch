@@ -127,6 +127,7 @@ DEFAULT_REGISTRY = "/mnt/durable/sami/restart-registry/sessions"
 DEFAULT_TRAIN = "/mnt/nvme/sami/tmp/verified-linux/redesign/merge-train"
 FLEET_ALERTS = "fleet-alerts"
 FLEET_ALERT_PROGRAM = "devbox-offbox-watch"
+FLEET_ALERT_URL = "https://github.com/sjawhar/dotfiles/blob/main/scripts/devbox-offbox-watch.md#when-a-notice-comes"
 FLEET_ALERT_TIMEOUT = 120
 DEFAULT_OWNER = FLEET_ALERTS
 DEFAULT_CHIEF = "notifications.role.chief-of-staff"
@@ -469,7 +470,7 @@ class Reporter:
         key = f"{FLEET_ALERT_PROGRAM}/{self.host.split('.')[0]}/{kind}" + (f"/{about}" if about else "")
         try:
             done = subprocess.run([str(FLEET_ALERT), "--program", FLEET_ALERT_PROGRAM, "--key", key,
-                                   "--message-file", "-"],
+                                   "--url", FLEET_ALERT_URL, "--message-file", "-"],
                                   input=text, capture_output=True, text=True, errors="replace",
                                   timeout=FLEET_ALERT_TIMEOUT)
         except subprocess.TimeoutExpired:

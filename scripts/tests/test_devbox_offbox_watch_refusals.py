@@ -392,8 +392,8 @@ def test_a_box_notice_is_posted_once_to_fleet_alerts(
     [post] = published(gcloud)
     notification = post["notification"]
     assert (notification["program"], notification["key"]) == ("devbox-offbox-watch", STALL_REFUSAL_KEY)
-    assert notification["summary"].startswith("NOT RESTARTED, 1 dead session(s) on sami-devbox: UTIL"), notification
-    assert f"told #fleet-alerts: {notification['summary']}" in capsys.readouterr().out
+    assert notification["subject"].startswith("NOT RESTARTED, 1 dead session(s) on sami-devbox: UTIL"), notification
+    assert f"told #fleet-alerts: {notification['subject'].removesuffix('…')}" in capsys.readouterr().out
     assert not record.exists(), record.read_text()
     assert not (tmp_path / "undelivered").exists()
 
