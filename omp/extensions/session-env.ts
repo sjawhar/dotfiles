@@ -114,10 +114,12 @@ type Notice = { message: string; type: "info" | "warning" };
 // Ends the grants and cancels the pending requests of session `left` at a switch, so the next session asks for its
 // own keys (dispatch://INFRA-9191/ask/411b032c-3c4f-4a8e-8cd2-a96206cf718e). The broker names an item by its session
 // (`attributed`), or under a helper by the name this process registered (`held`); an omp inside another session's
-// tree ends nothing. Each revoke or cancel is sent as the session the item names, the only one the broker obeys.
+// tree ends nothing. The broker names every item of a box by the one name the box enrolled under, so the box's own omp
+// ends them all. Each revoke or cancel is sent as the session the item names, the only one the broker obeys.
 async function endGrants(left: string, attributed: string | undefined, held: typeof helperName, deadline: number): Promise<Notice[]> {
 	const yourShell = "from your own shell, run `agent-secrets grant list` and end each grant with `agent-secrets grant revoke <grant_id>`";
-	const failed = (what: string, error: unknown): Notice => ({ message: `session-env: could not ${what} of session ${left} (${failureText(error).split("\n").at(-1)}); ${yourShell}`, type: "warning" });
+	const revokeIt = (grant: string) => `from your own shell, run \`agent-secrets grant revoke ${grant}\``;
+	const failed = (what: string, error: unknown, fix = yourShell): Notice => ({ message: `session-env: could not ${what} of session ${left} (${failureText(error).split("\n").at(-1)}); ${fix}`, type: "warning" });
 	const named = await held;
 	if (named?.own === false) return [];
 	let source: string;
@@ -126,8 +128,9 @@ async function endGrants(left: string, attributed: string | undefined, held: typ
 	} catch (error) {
 		return failureText(error).includes("no broker identity") ? [] : [failed("tell which broker identity holds the grants", error)];
 	}
+	const box = IN_BOX && source.startsWith("key-dir:");
 	const owner = source.startsWith("helper:") ? named?.name : attributed;
-	if (!owner) return [];
+	if (!owner && !box) return [];
 	let self: { grants?: BrokerItem[] | null; pending_requests?: BrokerItem[] | null };
 	try {
 		self = JSON.parse((await agentSecrets(["self", "--json"], undefined, deadline)).stdout);
@@ -137,22 +140,25 @@ async function endGrants(left: string, attributed: string | undefined, held: typ
 	const notices: Notice[] = [];
 	let ended = 0;
 	let cancelled = 0;
-	const grants = (self.grants ?? []).filter(item => item.session_id === owner).map(item => ({ verb: "revoke", id: String(item.grant_id) }));
-	const requests = (self.pending_requests ?? []).filter(item => item.session_id === owner).map(item => ({ verb: "cancel", id: String(item.request_id) }));
+	const mine = (item: BrokerItem) => box || item.session_id === owner;
+	const grants = (self.grants ?? []).filter(mine).map(item => ({ verb: "revoke", id: String(item.grant_id), session: item.session_id ?? undefined }));
+	const requests = (self.pending_requests ?? []).filter(mine).map(item => ({ verb: "cancel", id: String(item.request_id), session: item.session_id ?? undefined }));
 	const items = [...grants, ...requests];
 	// Four at a time, as many as the listing holds.
 	const worker = async () => {
 		for (let item = items.shift(); item; item = items.shift()) {
-			const { verb, id } = item;
+			const { verb, id, session } = item;
 			try {
-				await agentSecrets([verb, id], owner, deadline);
+				await agentSecrets([verb, id], session, deadline);
 				if (verb === "revoke") ended++;
 				else cancelled++;
 			} catch (error) {
 				// The broker cancels only a pending request: one approved since the listing is a grant now.
-				const status = verb === "cancel" ? await agentSecrets(["status", id, "--json"], owner, deadline).then(({ stdout }) => JSON.parse(stdout) as { grant_id?: string } | null).catch(() => undefined) : undefined;
-				if (status?.grant_id && (await agentSecrets(["revoke", status.grant_id], owner, deadline).then(() => true, () => false))) ended++;
-				else notices.push(failed(verb === "revoke" ? `end grant ${id}` : `cancel pending request ${id}`, error));
+				const status = verb === "cancel" ? await agentSecrets(["status", id, "--json"], session, deadline).then(({ stdout }) => JSON.parse(stdout) as { grant_id?: string } | null).catch(() => undefined) : undefined;
+				const grant = status?.grant_id;
+				if (grant) await agentSecrets(["revoke", grant], session, deadline).then(() => ended++, (revokeError: unknown) => notices.push(failed(`end grant ${grant} (approved from pending request ${id})`, revokeError, revokeIt(grant))));
+				else if (verb === "revoke") notices.push(failed(`end grant ${id}`, error, revokeIt(id)));
+				else notices.push(failed(`cancel pending request ${id}`, error, `in this omp, run \`!${session ? `OMP_SESSION_ID=${session} ` : ""}agent-secrets cancel ${id}\``));
 			}
 		}
 	};
@@ -318,6 +324,8 @@ export default function (pi: ExtensionAPI) {
 	if (ghConfigDir) process.env.GH_CONFIG_DIR = ghConfigDir;
 	const googleCredentials = agentGoogleCredentials();
 	if (googleCredentials) process.env.GOOGLE_APPLICATION_CREDENTIALS = googleCredentials;
+	// The OMP_SESSION_ID this process set, not one it inherited from the omp it runs inside: a switch ends only its items.
+	let ownId: string | undefined;
 	const set = async (_event: unknown, ctx: SessionContext) => {
 		if (ctx.agent?.kind === "sub") return;
 		const report = (message: string) => {
@@ -328,7 +336,7 @@ export default function (pi: ExtensionAPI) {
 		const id = file ? attributedSessionId(file) : undefined;
 		if (!id) {
 			if (!file && process.env.OMP_SESSION_ID) return;
-			process.env.OMP_SESSION_ID = "";
+			process.env.OMP_SESSION_ID = ownId = "";
 			process.env.PI_COMMIT_TRAILERS = "";
 			await dropOverlays();
 			// Commits stay unattributed, but a helper signs this session's grants by its own id, so a switch can end them.
@@ -341,7 +349,7 @@ export default function (pi: ExtensionAPI) {
 			else process.stderr.write(`${warning}\n`);
 			return;
 		}
-		process.env.OMP_SESSION_ID = id;
+		process.env.OMP_SESSION_ID = ownId = id;
 		process.env.PI_COMMIT_TRAILERS = `Omp-Session: ${id}`;
 		if (file && TOP_LEVEL_TRANSCRIPT.test(path.basename(file))) nameSessionToHelper(id, report);
 		const base = await jjConfigBase();
@@ -366,9 +374,21 @@ export default function (pi: ExtensionAPI) {
 		await set(event, ctx);
 		current = ctx.sessionManager?.getSessionId?.();
 	};
+	// omp runs a `!` command (or an RPC `bash`) as soon as it reads it, even before session_start, with the copy of
+	// process.env it took at startup. Hold it until this session's OMP_SESSION_ID is set and omp has taken a new copy.
+	const idSet = Promise.withResolvers<void>();
+	const onStart = async (event: unknown, ctx: SessionContext) => {
+		try {
+			await onSession(event, ctx);
+			// Imported here, not with this file: omp serves it, and elsewhere (this file's tests) bun would fetch it from npm.
+			(await import("@oh-my-pi/pi-utils/procmgr")).refreshShellConfigCache();
+		} finally {
+			idSet.resolve();
+		}
+	};
 	const onSwitch = async (event: unknown, ctx: SessionContext) => {
 		if (ctx.agent?.kind === "sub") return onSession(event, ctx);
-		const [leftId, left, held] = [current, process.env.OMP_SESSION_ID, helperName];
+		const [leftId, left, held] = [current, ownId, helperName];
 		const deadline = Date.now() + SWITCH_BUDGET_MS;
 		const cleaned = Promise.withResolvers<void>();
 		// A first helper registration waits until the left session's cleanup, which must sign as that session did.
@@ -384,7 +404,8 @@ export default function (pi: ExtensionAPI) {
 			cleaned.resolve();
 		}
 	};
-	pi.on("session_start", onSession);
+	pi.on("session_start", onStart);
+	pi.on("user_bash", () => idSet.promise);
 	pi.on("session_switch", onSwitch);
 	pi.on("session_branch", onSwitch);
 	if (IN_BOX) {
