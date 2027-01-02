@@ -71,14 +71,14 @@ def moved_blob(path: str) -> str:
 class FakeGitHub(ppf.GitHub):
     def __init__(self, pr=None, files=(str(ppf.PACKAGE),), checks=CHECKS, reviews=(), signaled=False, blobs=None,
                  commits=1, parent=BASE, status="modified", mode="100644", dispatched=None, merge_error=None, comments=(),
-                 notices=(), create_error=None, pulls=None, helpers=(), branch=None):
+                 notices=(), create_error=None, pulls=None, helpers=(), branch=None, close_error=None):
         super().__init__("sjawhar/dotfiles", "token")
         self.pr, self.files_, self.checks, self.reviews_, self.signaled_ = pr, list(files), list(checks), list(reviews), signaled
         self.blobs = blobs or {}
         self.commits, self.parent, self.status_, self.mode_ = commits, parent, status, mode
         self.runs = dispatched if dispatched is not None else {w: [{"conclusion": "success", "head_branch": ppf.BRANCH, "event": "workflow_dispatch"}] for w in ppf.CI_WORKFLOWS}
         self.writes: list[tuple] = []
-        self.merge_error, self.comments_, self.create_error = merge_error, list(comments), create_error
+        self.merge_error, self.comments_, self.create_error, self.close_error = merge_error, list(comments), create_error, close_error
         self.notices = list(notices)  # (text, created_at) of the plugin-pins-notice runs of main, oldest first
         self.pulls = list(pulls) if pulls is not None else [pr]  # open_pull's answers in order; the last one repeats
         self.helpers = set(helpers)  # the check suites of this repository's plugin-pins-* runs at the head
@@ -92,7 +92,7 @@ class FakeGitHub(ppf.GitHub):
         return self.branch
 
     def commit_message(self, sha):
-        assert sha == HEAD
+        assert sha in (HEAD, OLD_HEAD)
         return "plugins: pi-envoy 999.0.0 (plugin-pins-follow)\n\nThe newest releases."
 
     def helper_suites(self, head):
@@ -100,7 +100,7 @@ class FakeGitHub(ppf.GitHub):
         return self.helpers
 
     def compare(self, head):
-        assert head == HEAD
+        assert head in (HEAD, OLD_HEAD)
         return {"total_commits": self.commits, "merge_base_commit": {"sha": BASE},
                 "commits": [{"sha": HEAD, "parents": [{"sha": self.parent}]}] * self.commits,
                 "files": [{"filename": f, "status": self.status_} for f in self.files_]}
@@ -167,6 +167,8 @@ class FakeGitHub(ppf.GitHub):
 
     def close_pull(self, number):
         self.writes.append(("close", number))
+        if self.close_error:
+            raise self.close_error
         self.pulls = [None]
 
 
@@ -215,9 +217,12 @@ class PassTest(unittest.TestCase):
         self.over: list = []  # the head each publish may replace, as the pass judged it
         latest = latest if latest is not None else ppf.current_pins(root)
 
-        def publish(r, message, fresh=False, over=None):
+        def publish(r, message, fresh=False, over=None, stays=None):
+            """As ppf.publish: the git work (before_push), then the last check (stays), then the push."""
             if before_push:
                 before_push()  # what happens between the pass's last read and its push
+            if stays and (why := stays()):
+                raise ppf.Kept(why)
             published.append((message, fresh))
             self.over.append(over)
             return head, pushed
@@ -280,6 +285,25 @@ class PassTest(unittest.TestCase):
         code, published = self.run_pass(again, self.newer())
         self.assertEqual((code, [fresh for _, fresh in published], self.over), (0, [True], [HEAD]))
         self.assertEqual([w[0] for w in again.writes][:3], ["merge", "close", "create"])
+
+    def test_a_close_that_fails_after_the_push_is_done_by_the_next_pass(self):
+        """The pull request whose merge was refused now shows the fresh head. The refusal's marker, at the
+        refused head, tells the next pass to close it and open a new one for that head."""
+        refused = urllib.error.HTTPError("merge", 405, "Pull Request is not mergeable", {}, None)
+        lost = urllib.error.HTTPError("close", 502, "Bad Gateway", {}, None)
+        gh = FakeGitHub(pr=open_pr(), reviews=[review("sjawhar", "APPROVED")], merge_error=refused, close_error=lost)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.run_pass(gh, self.newer(), head=OLD_HEAD)  # pushes OLD_HEAD over the refused HEAD, then the close fails
+        self.assertEqual(([w[0] for w in gh.writes], self.over), (["merge", "dispatch", "comment", "close"], [HEAD]))
+        comments = [{"body": w[2]} for w in gh.writes if w[0] == "comment"]
+        again = FakeGitHub(pr=open_pr(OLD_HEAD), branch=OLD_HEAD, comments=comments, notices=gh.notices, dispatched={})
+        self.assertEqual(self.run_pass(again, self.newer()), (0, []))  # the fresh head's checks have not run: it stays
+        self.assertEqual(again.writes[0], ("close", 7))
+        created = [w for w in again.writes if w[0] == "create"]
+        self.assertEqual([w[1] for w in created], ["plugins: pi-envoy 999.0.0 (plugin-pins-follow)"])
+        self.assertIn(f"was refused at {HEAD}", created[0][2])
+        self.assertEqual([w[1] for w in again.writes if w[0] == "dispatch"], list(ppf.CI_WORKFLOWS))
+        self.assertNotIn("merge", [w[0] for w in again.writes])
 
     def test_a_green_head_without_a_code_owner_approval_tells_the_proxy_once(self):
         for reviews in ([], [review("someone", "APPROVED")], [review("sjawhar", "APPROVED", OLD_HEAD)],
@@ -348,13 +372,17 @@ class PassTest(unittest.TestCase):
             self.assertIn(("edit", 7), [w[:2] for w in gh.writes])
             self.assertEqual([w for w in gh.writes if w[0] == "dispatch" and w[1] == ppf.READY_WORKFLOW], [])
 
-    def test_a_failed_head_whose_check_passes_on_a_rerun_during_the_install_stays(self):
-        """A rerun keeps the head's sha, so the push lease cannot see it: the pass judges the head again before the push."""
+    def test_a_failed_head_whose_check_passes_on_a_rerun_before_the_push_stays(self):
+        """A rerun keeps the head's sha, so the push lease cannot see it: the last step before the push
+        judges a failed head again. The rerun here ends during the install, or during publish's git work."""
         failed = [CHECKS[0], dict(CHECKS[1], conclusion="failure")]
-        for gh in (FakeGitHub(pr=open_pr(), checks=failed), FakeGitHub(branch=HEAD, checks=failed)):
-            code, published = self.run_pass(gh, self.newer(), install=lambda root, gh=gh: setattr(gh, "checks", list(CHECKS)))
-            self.assertEqual((code, published), (0, []))
-            self.assertEqual([w[0] for w in gh.writes if w[0] in ("edit", "create", "close", "merge")], [])
+        for when in ("install", "git work"):
+            for gh in (FakeGitHub(pr=open_pr(), checks=failed), FakeGitHub(branch=HEAD, checks=failed)):
+                rerun = lambda root=None, gh=gh: setattr(gh, "checks", list(CHECKS))
+                code, published = (self.run_pass(gh, self.newer(), install=rerun) if when == "install"
+                                   else self.run_pass(gh, self.newer(), before_push=rerun))
+                self.assertEqual((code, published), (0, []), when)
+                self.assertEqual([w[0] for w in gh.writes if w[0] in ("edit", "create", "close", "merge")], [], when)
 
     def test_a_refused_pull_request_create_asks_the_proxy_to_open_it_once_per_head(self):
         forbidden = urllib.error.HTTPError("create", 403, "Forbidden", {}, None)
@@ -617,6 +645,21 @@ class PublishTest(unittest.TestCase):
             with self.assertRaises(ValueError) as moved:  # a head this pass did not judge replaceable stays
                 ppf.publish(work, "plugins: y (plugin-pins-follow)", fresh=True, over=OLD_HEAD)
             self.assertIn("stays", str(moved.exception))
+            self.assertEqual(subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{ppf.BRANCH}"], cwd=work,
+                                            capture_output=True, text=True).stdout.split()[0], head)
+            seen = []
+
+            def stays():  # a rerun of the judged head's check passed while publish prepared the push
+                last = "commit" if " commit " in log.read_text().splitlines()[-1] else log.read_text().splitlines()[-1]  # publish's last git command
+                seen.append((subprocess.run(["git", "log", "-1", "--format=%s"], cwd=work, capture_output=True, text=True).stdout.strip(), last))
+                return "a rerun of shard 1 of 5 passed"
+
+            pushes = log.read_text().count("push")
+            (work / ppf.PACKAGE).write_text((work / ppf.PACKAGE).read_text() + "\n")  # newer pins to commit
+            with self.assertRaises(ppf.Kept):
+                ppf.publish(work, "plugins: z (plugin-pins-follow)", fresh=True, over=head, stays=stays)
+            self.assertEqual(seen, [("plugins: z (plugin-pins-follow)", "commit")])  # after the last git step before the push
+            self.assertEqual(log.read_text().count("push"), pushes)
             self.assertEqual(subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{ppf.BRANCH}"], cwd=work,
                                             capture_output=True, text=True).stdout.split()[0], head)
             with self.assertRaises(ValueError) as failure:

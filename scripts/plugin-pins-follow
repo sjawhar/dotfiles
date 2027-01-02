@@ -27,21 +27,23 @@ caused, a dispatch excepted):
      checks the pull request and approves it. A kept head gets the check workflows it lacks and,
      without a pull request, one opened from its commit's message (see the refusal in step 2).
      When GitHub refuses the merge (405, 422), the pass starts plugin-pins-notice.yml, whose run
-     title says what was refused, and comments why; in step 2 it pushes a fresh head from main, then
-     closes that pull request and opens a new one. Until that push the pull request stays open, so a
-     pass that fails before it finds the merge refused again; a pass after a partial failure repeats
-     only the steps not done.
+     title says what was refused, and comments why, with a marker that names the refused head; in
+     step 2 it pushes a fresh head from main, then closes that pull request and opens a new one.
+     Until that push the pull request stays open, so a pass that fails before it finds the merge
+     refused again. A pass that finds the marker of another head on the open pull request (the close
+     after the push failed) closes it first, and opens a new one for the branch head. A pass after a
+     partial failure repeats only the steps not done.
   2. When a pin of main is behind its newest release, the pass moves it, installs with bun (no
      install scripts, no token; bun writes bun.lock), puts back knives' full sha in bun.lock
-     (omp/AGENTS.md), judges a failed head again (a rerun of its check keeps its sha, and may have
-     passed meanwhile; such a head stays), commits on plugin-pins/follow from main and pushes with a
-     lease on the head step 1 judged (any other head stays), unless that branch already holds the
-     same pin files. The commit's message is the pull request's title and body. It opens the pull
-     request if none is open, and starts each check workflow that has no run at the branch head (a
-     push by GitHub Actions starts none). When GitHub refuses to open it (403: the repository does not
-     let GitHub Actions open pull requests), the pass starts plugin-pins-notice.yml for that head,
-     asking the owner's proxy to open the pull request from the branch: once, and again each hour
-     while the head waits for it.
+     (omp/AGENTS.md), commits on plugin-pins/follow from main and pushes with a lease on the head step
+     1 judged (any other head stays), unless that branch already holds the same pin files. Its last
+     step before the push judges a failed head again: a rerun of its check keeps its sha, so the lease
+     cannot see that it passed meanwhile, and such a head stays. The commit's message is the pull
+     request's title and body. It opens the pull request if none is open, and starts each check
+     workflow that has no run at the branch head (a push by GitHub Actions starts none). When GitHub
+     refuses to open it (403: the repository does not let GitHub Actions open pull requests), the pass
+     starts plugin-pins-notice.yml for that head, asking the owner's proxy to open the pull request
+     from the branch: once, and again each hour while the head waits for it.
 Changes only the pin files means: one commit on a commit of main, which modifies only the four pin
 files (mode 100644), and in them only the pins of the four plugins; in bun.lock a package a moved
 plugin newly needs or no longer needs may come or go. The four check workflows must each have a
@@ -66,7 +68,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 API = "https://api.github.com"
 NPM = "https://registry.npmjs.org"
@@ -94,6 +96,10 @@ EXISTS = 422  # a pull request from BRANCH is open already (the owner's proxy op
 # No newer release replaces a head that waits for its pull request or its approval, so the owner's
 # proxy is asked again after this long (it may have missed the ask, or acted on it and failed).
 ASK_AGAIN = timedelta(hours=1)
+# The comment a pass leaves on a pull request whose merge GitHub refused at a head. It stays on GitHub, so
+# a later pass that finds it at another head knows a fresh head replaced the refused one.
+REFUSED_MARKER = "<!-- plugin-pins-follow: merge refused at {} -->"
+REFUSED_AT = re.compile(r"<!-- plugin-pins-follow: merge refused at ([0-9a-f]{40}) -->")
 # This pass's own workflows; plugin-pins-wake.yml runs on a review, so its check lands on the pull request's head.
 HELPER_WORKFLOWS = ("plugin-pins-follow.yml", "plugin-pins-wake.yml", READY_WORKFLOW, NOTICE_WORKFLOW)
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -544,12 +550,18 @@ BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
 
-def publish(root: Path, message: str, fresh: bool = False, over: str | None = None) -> tuple[str, bool]:
+class Kept(Exception):
+    """The head a pass judged replaceable stays after all: a rerun of its failed check passed."""
+
+
+def publish(root: Path, message: str, fresh: bool = False, over: str | None = None,
+            stays: Callable[[], str] | None = None) -> tuple[str, bool]:
     """Commits the pin files on BRANCH from main and pushes it, and returns (BRANCH's head, whether
     it is new). over is the head this pass judged replaceable, None when BRANCH had none: any other
     head stays. When BRANCH already holds the same pin files it stays, with its approval: a newer main
     alone does not replace it, unless fresh (after a refused merge). A BRANCH head that this script
-    did not make is never replaced."""
+    did not make is never replaced. stays, the last step before the push, says why over stays after
+    all (raises Kept), or returns "" to push."""
     pins = sorted(PIN_FILES)
     git(root, "add", "--", *pins)
     tip = ""
@@ -569,6 +581,10 @@ def publish(root: Path, message: str, fresh: bool = False, over: str | None = No
     # The credential goes to git by its environment, never its arguments, which an error prints.
     env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
                GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {token}")
+    # A rerun keeps a head's sha, so the lease cannot see a check that passed while this pass worked.
+    # The check state and the push are still not one step: a rerun that ends after this read is pushed over.
+    if stays and (why := stays()):
+        raise Kept(why)
     push = subprocess.run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{tip}", "origin",
                            f"HEAD:refs/heads/{BRANCH}"], cwd=root, env=env, capture_output=True, text=True)
     if push.returncode:
@@ -593,6 +609,12 @@ def start_checks(gh: GitHub, head: str) -> list[str]:
             gh.dispatch(workflow, BRANCH)
             started.append(workflow)
     return started
+
+
+def refused_at(gh: GitHub, pr: dict[str, Any]) -> str:
+    """The head at which GitHub refused the pull request's merge, from its marker comment, or ""."""
+    found = [m.group(1) for c in gh.comments(pr["number"]) for m in REFUSED_AT.finditer(c.get("body") or "")]
+    return found[-1] if found else ""
 
 
 def ago(delta: timedelta) -> str:
@@ -635,9 +657,18 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
              dry_run: bool = False) -> int:
     owners = code_owners((root / ".github/CODEOWNERS").read_text())
     replaced = ""  # why the open pull request gives way (its merge was refused); closed once the fresh head is pushed
+    note = ""  # what a pull request this pass opens replaces
     keep = ""  # why this pass keeps BRANCH's head, so that an approval applies to it
-    failed = False  # the head was judged failed: a rerun during the install may turn it
+    failed = False  # the head was judged failed: a rerun of its check may turn it before the push
     pr = gh.open_pull()
+    if pr and not dry_run and (at := refused_at(gh, pr)) and at != pr["head"]["sha"]:
+        # A pass pushed a fresh head after GitHub refused this pull request's merge at another head, then
+        # failed to close it: the pull request now shows the fresh head. Close it, and open a new one for
+        # that head below, as that pass meant to.
+        gh.close_pull(pr["number"])
+        print(f"closed {pr['html_url']}: its merge was refused at {at}, and a fresh head replaced that one")
+        note = f"This pull request replaces {pr['html_url']}, whose merge was refused at {at}."
+        pr = None
     # BRANCH's head is judged with or without a pull request: opening one moves no branch, so no read
     # or push lease can see the owner's proxy open it just before a push. A head whose checks run or
     # passed therefore stays, pull request or not; only a head judged replaceable is pushed over.
@@ -669,10 +700,11 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
                 # that fails before then finds it open, and its merge refused again. Each step is
                 # skipped when done, so a pass after a partial failure repeats only the rest.
                 replaced = f"the merge of {pr['html_url']} at {head} was refused: HTTP {error.code} {error.reason}"
+                note = f"This pull request replaces another: {replaced}."
                 print(replaced)
                 if not gh.noticed(f"the merge of {pr['html_url']} at {head} "):
                     gh.dispatch(NOTICE_WORKFLOW, "main", {"text": f"{replaced}; plugin-pins-follow closes it and opens a fresh pull request from main"})
-                marker = f"<!-- plugin-pins-follow: merge refused at {head} -->"
+                marker = REFUSED_MARKER.format(head)
                 if not any(marker in (c.get("body") or "") for c in gh.comments(pr["number"])):
                     gh.comment(pr["number"], f"{replaced}. plugin-pins-follow closes this pull request and opens a fresh one from main.\n\n{marker}")
         else:
@@ -693,7 +725,7 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
         started = start_checks(gh, head)
         if not pr:
             title, _, body = gh.commit_message(head).partition("\n\n")
-            pr = open_pull_request(gh, head, title, body, retitle=False)
+            pr = open_pull_request(gh, head, title, f"{body.rstrip()}\n\n{note}\n" if note else body, retitle=False)
         where = pr["html_url"] if pr else "no pull request yet"
         print(f"kept {BRANCH} at {head} for {where}: {keep}; started {started or 'no checks'}")
         return 0
@@ -703,20 +735,28 @@ def run_pass(gh: GitHub, root: Path, latest: dict[str, str], install_fn=install,
     if dry_run:
         print(f"dry run: would push {BRANCH}: {title}")
         return 0
-    if failed and head and (again := judge(gh, pr, owners, head)).state is not State.FAILED:
-        # A rerun keeps the head's sha, so the push lease cannot see a check that passed during the install.
-        print(f"{BRANCH} at {head} is no longer failed ({again.reason or 'every check passed'}): it stays for the next pass")
-        return 0
+    judged, judged_pr = head, pr
+
+    def stays() -> str:
+        """Why a head judged failed stays after all (a rerun of its check passed meanwhile), or "" to push."""
+        if not failed or not judged:
+            return ""
+        again = judge(gh, judged_pr, owners, judged)
+        return "" if again.state is State.FAILED else f"{BRANCH} at {judged} is no longer failed ({again.reason or 'every check passed'})"
+
     # Replaces only the head judged above (failed, stale, or its merge refused), or none when BRANCH had none.
-    head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced), head)
+    try:
+        head, pushed = publish_fn(root, f"{title}\n\n{body}", bool(replaced), head, stays)
+    except Kept as kept:
+        print(f"{kept}: it stays for the next pass")
+        return 0
     if replaced and pr:
-        gh.close_pull(pr["number"])
+        gh.close_pull(pr["number"])  # after the push: a pass that fails before it finds the merge refused again
         pr = None
     if pr and pushed:
         gh.edit_pull(pr["number"], title, body)
     elif not pr:
-        pr = open_pull_request(gh, head, title, f"{body}\nThis pull request replaces another: {replaced}.\n" if replaced else body,
-                               retitle=pushed)
+        pr = open_pull_request(gh, head, title, f"{body.rstrip()}\n\n{note}\n" if note else body, retitle=pushed)
     started = start_checks(gh, head)
     where = pr["html_url"] if pr else "no pull request yet"
     print(f"{'pushed' if pushed else 'kept'} {BRANCH} at {head} for {where}: {title}; started {started or 'no checks'}")
