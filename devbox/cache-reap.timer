@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly: remove build caches nothing can use (cache-reap.service)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

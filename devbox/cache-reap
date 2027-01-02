@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""cache-reap [--dry-run]: remove this user's build caches that nothing can use (devbox/box-cleanup.md).
+A Bazel output base goes when the workspace its DO_NOT_BUILD_HERE names is gone and its lock (Bazel's fcntl
+lock on <base>/lock) can be taken. A CodeGraph index goes when nothing in it was written or read for 3 days,
+or written for 7 where the filesystem records no reads (noatime); the worst case is a rebuild. It prints each
+removal and the free space before and after; it says UNKNOWN and exits 3 when it finds no cache at all."""
+
+import fcntl
+import glob
+import os
+import shutil
+import sys
+import time
+
+HOME, USER = os.environ["HOME"], os.environ["USER"]
+TREES = [f"{HOME}/src/*", f"{HOME}/src/*/.worktrees/*", f"{HOME}/.worktrees/*/*", f"/mnt/nvme/{USER}/*",
+         f"/mnt/nvme/{USER}/worktrees/*/*", f"/mnt/nvme/{USER}/omp-worktrees/branches/*", "/theorem/knives-ws/*/*"]
+if sys.argv[1:] not in ([], ["--dry-run"]):
+    sys.exit("usage: cache-reap [--dry-run]")
+DRY = bool(sys.argv[1:])
+
+
+def free() -> str:
+    s = os.statvfs(HOME)
+    return f"{s.f_bavail * s.f_frsize / 1e9:.1f} GB free"
+
+
+def drop(path: str, why: str) -> int:
+    try:
+        size = sum(os.lstat(p).st_blocks * 512 for top, _, files in os.walk(path)
+                   for p in [top, *(os.path.join(top, f) for f in files)])
+        if not DRY:
+            for top, _, _ in os.walk(path):
+                os.chmod(top, 0o700)  # Bazel makes read-only directories
+            shutil.rmtree(path)
+    except OSError as e:
+        print(f"FAILED to remove {path} ({why}): {e}", flush=True)
+        return -1
+    print(f"{'would remove' if DRY else 'removed'} {path}: {size / 1e9:.1f} GB, {why}", flush=True)
+    return size
+
+
+def gone(base: str) -> str:
+    """The workspace BASE names, when it no longer exists; else ""."""
+    workspace = ""
+    try:
+        with open(f"{base}/DO_NOT_BUILD_HERE") as f:
+            workspace = f.read().strip()
+        os.lstat(workspace)
+    except (FileNotFoundError, NotADirectoryError) as e:
+        return workspace if workspace and str(e.filename) == workspace else ""
+    except OSError:
+        pass
+    return ""
+
+
+print(f"{HOME}: {free()} before", flush=True)
+results: list[int] = []
+bases = [b for b in glob.glob(f"{HOME}/.cache/bazel/_bazel_{USER}/" + "[0-9a-f]" * 32) if not os.path.islink(b)]
+for base in bases:
+    try:  # a dry run creates no lock file; without one no command holds it
+        fd = os.open(f"{base}/lock", os.O_RDWR | (0 if DRY else os.O_CREAT), 0o644)
+    except FileNotFoundError:
+        if not DRY:
+            continue
+        fd = -1
+    except OSError:
+        continue
+    try:
+        if fd >= 0:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if workspace := gone(base):  # checked while the lock is held
+            results.append(drop(base, f"its workspace {workspace} is gone"))
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+names = [".codegraph", ".codegraph-worktree-" + "[0-9a-f]" * 24]
+indexes = sorted({os.path.realpath(p) for t in TREES for n in names for p in glob.glob(f"{t}/{n}")
+                  if os.path.isdir(p) and not os.path.islink(p)})
+for index in indexes:
+    try:
+        reads = not os.statvfs(index).f_flag & os.ST_NOATIME
+        last = max([os.lstat(index).st_mtime, *(max(e.stat().st_mtime, e.stat().st_atime if reads else 0)
+                                                for e in os.scandir(index))])
+    except OSError:  # SQLite removed a side file while it was read
+        continue
+    days = 3 if reads else 7
+    if time.time() - last > days * 86400:
+        results.append(drop(index, f"not {'read or ' if reads else ''}written for {days} days"))
+if not bases and not indexes:
+    print(f"UNKNOWN: no Bazel output base and no CodeGraph index under {HOME} or {' '.join(TREES)}")
+    sys.exit(3)
+print(f"{len(bases)} output bases, {len(indexes)} indexes; {'would remove' if DRY else 'removed'} "
+      + f"{len([r for r in results if r >= 0])} ({sum(r for r in results if r > 0) / 1e9:.1f} GB), "
+      + f"{results.count(-1)} failed; {HOME}: {free()} after", flush=True)
+sys.exit(1 if -1 in results else 0)

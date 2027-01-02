@@ -1,5 +1,6 @@
 unit-health-watch.timer
 
 box-cleanup.timer         max_run=2h
+cache-reap.timer          max_run=1h
 
 launchpadlib-cache-clean.timer skip_ok=yes

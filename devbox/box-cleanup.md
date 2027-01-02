@@ -1,8 +1,9 @@
 # Cleaning the dev box's disks
 
-One timer cleans this box's disks: `box-cleanup.timer`, which runs the daily temporary-file sweeps
-below. `devbox/session-scratch-reap` removes the session directories no process holds when an
-agent runs it by hand (`devbox/session-scratch-reap.md`).
+Two timers clean this box's disks: `box-cleanup.timer`, which runs the daily temporary-file sweeps
+below, and `cache-reap.timer`, which removes build caches nothing can use every hour. `devbox/session-scratch-reap`
+removes the session directories no process holds when an agent runs it by hand
+(`devbox/session-scratch-reap.md`).
 
 ## The daily sweeps (`box-cleanup.timer`)
 
@@ -105,3 +106,12 @@ every update. It arms every timer `devbox/expected-timers.txt` names, and disarm
 linked, however the link is written, to a unit file the repository no longer has, so an update that
 adds or deletes a timer takes effect without running `devbox/install.sh` again. Nothing arms the
 removed `box-cleanup-caps.timer` again.
+
+## Build caches every hour (`cache-reap.timer`)
+
+`devbox/cache-reap` removes a Bazel output base whose workspace is gone, once no Bazel command holds its
+lock, and a CodeGraph index nothing wrote or read for 3 days (7 days of no writes where the disk records no
+reads, as the noatime big disk does). On 2 January 2027 the big disk fell to 109 GB free while such indexes
+held 1,297 GB. It prints each removal and the free space before and after to the journal
+(`journalctl --user -u cache-reap`), and fails with UNKNOWN when it finds no cache at all.
+`devbox/cache-reap --dry-run` prints what it would remove.

@@ -29,6 +29,7 @@ bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
 bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
 
 arm_user_timer devbox box-cleanup
+arm_user_timer devbox cache-reap
 for retired in tmp-empty-prune tmp-stale-reap session-tmp-reap session-scratch-reap gocache-cap \
     nvme-cache-cap docker-cap box-cleanup-caps; do
     disarm_user_timer devbox "$retired"

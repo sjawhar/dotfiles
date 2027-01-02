@@ -1,0 +1,10 @@
+[Unit]
+Description=Remove Bazel output bases of deleted workspaces and unused CodeGraph indexes (devbox/cache-reap)
+Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+ExecStart=/usr/bin/python3 %h/.dotfiles/devbox/cache-reap
