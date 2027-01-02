@@ -114,7 +114,7 @@ class SessionStoreInAgentbox(unittest.TestCase):
         checkout_script.chmod(0o755)
         agent = self.home / ".omp/agent"
         overlay = agent / "config.scopes.theorem.yml"
-        rules = agent / "CLAUDE.global.md"
+        rules = agent / "AGENTS.md"
         _ = overlay.write_text("skills: {customDirectories: [installed]}\n")
         rules.symlink_to(live / ".claude/CLAUDE.md")
         before = (overlay.read_bytes(), rules.readlink())

@@ -239,11 +239,6 @@ pty:
   notify: "off"
 features:
   yieldToAsk: "off"
-# omp 19.9 does not read ~/.claude, and a task subagent gets no file named AGENTS.md. shims/omp
-# links this name to .claude/CLAUDE.md, so that a session and its subagents get it.
-contextFiles:
-  extra:
-    - CLAUDE.global.md
 skills:
   customDirectories:
     - ~/src/dojo/skills
