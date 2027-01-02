@@ -12,11 +12,12 @@ permissions:
 
 # A new push to a pull request cancels this workflow's run of the older head, queued or running:
 # that result decides nothing any more, and its jobs hold runners that every repository of the
-# account shares. A run of main or a workflow_dispatch run takes a group of its own, its run id, so
-# nothing cancels it and it cancels nothing.
+# account shares. Every other run takes a group of its own, its run id and attempt, so nothing
+# cancels it and it cancels nothing: a run of main, a workflow_dispatch run, and a re-run, which
+# can test a head older than the pull request's newest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   scripts-tests-shard:
