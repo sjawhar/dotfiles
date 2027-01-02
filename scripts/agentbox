@@ -1244,15 +1244,27 @@ DNSStubListenerExtra=$NETWORK_GATEWAY"
     fi
     exec {lock}>&-
     wait_for resolved_answers_on_gateway \
-        || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53, which $BOX_DNS_DROP_IN asks of it (journalctl -u systemd-resolved); no box was started"
+        || die "systemd-resolved does not answer on $NETWORK_GATEWAY:53 alone, which $BOX_DNS_DROP_IN asks of it: it must listen there on UDP and TCP, and no other program on port 53 but on loopback (sudo ss -Hlnutp 'sport = :53'; journalctl -u systemd-resolved); no box was started"
     [[ -z "$restarted" ]] || echo "agentbox: systemd-resolved answers boxes on $NETWORK_GATEWAY ($BOX_DNS_DROP_IN)" >&2
     BOX_DNS_ARGS=(--dns "$NETWORK_GATEWAY")
 }
 
 resolved_answers_on_gateway() {
     local sockets
-    sockets="$(sudo -n ss -Hlnutp 'sport = :53' 2>/dev/null | awk -v g="$NETWORK_GATEWAY" '$5 == g ":53" || (index($5, g "%") == 1 && $5 ~ /:53$/)')" || return 1
-    grep -q '^udp ' <<<"$sockets" && grep -q '^tcp ' <<<"$sockets" && ! grep -vqF '(("systemd-resolve",' <<<"$sockets"
+    sockets="$(sudo -n ss -Hlnutp 'sport = :53' 2>/dev/null)" || return 1
+    awk -v g="$NETWORK_GATEWAY" '
+        function resolved_alone(line,   n) {
+            while (match(line, /\("[^"]*",/)) {
+                if (substr(line, RSTART, RLENGTH) != "(\"systemd-resolve\",") return 0
+                n++
+                line = substr(line, RSTART + RLENGTH)
+            }
+            return n > 0
+        }
+        resolved_alone($0) { if ($5 == g ":53") held[$1] = 1; next }
+        $5 !~ /^(127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\])(%lo)?:53$/ { other = 1 }
+        END { exit !(held["udp"] && held["tcp"] && !other) }
+    ' <<<"$sockets"
 }
 
 start_unit() {
