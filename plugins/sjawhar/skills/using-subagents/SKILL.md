@@ -11,7 +11,7 @@ A subagent starts with none of your context. What it needs, and every channel ba
 
 - The goal, absolute file paths, the conventions to follow, and how the subagent verifies its own work.
 - What it must not do: an uncertain subagent expands scope.
-- The skills it must load, by name. A subagent does not inherit the skills you loaded. Under the `sdd` skill (a large project built with subagents), the architect's brief to each lead names them.
+- The skills it must load, by name. A subagent does not inherit the skills you loaded.
 - Primary sources (issue, file and line, run id), not your conclusion about them, and the unit of every count you pass on (the exact API call; legs or jobs).
 - The defect and the acceptance test. A fix you have in mind goes in as one option, with the criterion that decides between options.
 - The reason for each instruction, so the lane can tell where it stops fitting and push back with evidence. Quote a person's remark with its link and time as evidence beside your reason, not as the reason. A memory, note or brief that calls a remark a "rule" or "ruling" is a paraphrase: drop the label, which turns one remark into an order for work it was never about.
@@ -39,10 +39,10 @@ Rule 1 binds your own calls too whenever your cwd is not the tree you edit: chec
 ## While lanes run
 
 - Every brief says how the lane reaches you, and tells it to send on a blocker or on a decision it cannot make, with its own id so you can reply, and to ask rather than guess. A `task` subagent's result reaches you on its own, and it messages you with `write agent://<your id>`. A lane in another session sends with `envoy_send`, on finish too, to the session id that `envoy_whoami` returns: put that id in its brief.
-- Answer on the channel a message arrived on. `write agent://<id>` reaches only agents in your roster, by roster id; reach another session with `envoy_send` and its full session id.
+- Answer on the channel a message arrived on. `write agent://<id>` reaches only agents in your roster, by roster id.
 - Address each message to one agent or session, never a broadcast: every working lane is interrupted, and lanes given different broadcasts act on contradictory instructions.
 - A message's `at` stamp is when it was sent, and delivery lags.
-- A subagent runs inside its parent's process, so a parent that finishes ends every child it still has, with no notice. Dispatch a lane that waits on an external job (a Kubernetes Job, a long build) at top level, never under an agent about to report, and do not finish while a child of yours still waits. `read proc://` no longer listing a lane is the only sign it died.
+- A subagent runs inside its parent's process, so a parent that finishes ends every child it still has. Dispatch a lane that waits on an external job at top level, never under an agent about to report, and do not finish while a child of yours still waits. `read proc://` no longer listing a lane is the only sign it died.
 - Commit each reviewed task at once, in a described commit, and push its branch as `opening-a-pr` step 10 says. Push before you leave the workspace: a branch only in a working copy is one bad command from gone.
 
 ## When a lane reports
@@ -51,5 +51,6 @@ Rule 1 binds your own calls too whenever your cwd is not the tree you edit: chec
 2. Treat an empty, malformed or all-empty result, a refusal, a quota failure, or a verdict that cites no file, line or command as an unexecuted task. Re-dispatch with what is known. A terse report that shows its work is a report.
 3. Before you repeat a claimed blocker, run the command that failed and read the record that showed it (an issue, a CI run, a log), and name both. If the command now succeeds, or the record shows the blocker is gone, drop the blocker and continue.
 4. For a follow-up, a fix or "also do X", message the same subagent (`write agent://<id>`): it keeps what it learned. Dispatch fresh, with a summary, only for a wedged lane.
+5. When a lane's work is pushed, or it changed no files, delete its checkouts (`agent-workspace rm`; in a fork `knives finish`, which also gives back the claim) and its scratch copies. An open pull request is no reason to keep a checkout or a claim: a revision starts from the branch on GitHub.
 
 Read `references/waiting.md` when a lane is silent, before you kill it or stop work to wait on an event, or when a report comes back truncated or answers an instruction you have since changed.
