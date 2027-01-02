@@ -250,3 +250,36 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
                         self.assertEqual((result.returncode, result.stdout),
                                          (0, f"{tool} 1.0.0 args=--version project_env=unset\n"), result.stderr)
                         self.assert_mise_refuses(self.project, links, env, tool)
+
+    def test_in_an_agent_shell_an_npm_install_of_codex_runs_the_pinned_node(self) -> None:
+        """An npm install's launcher runs the node on PATH, as codex's does, and on a pod that node is mise's own shim:
+        under CI or MISE_YES, mise 2026.8.12 trusts and records the caller's mise.toml there, and 2026.10.11 refuses
+        it. shims/claude puts the node mise pins ahead of it. Each caller gets a project of its own, so a trust record
+        one writes fails only its own subtests."""
+        _ = self.config.write_text(
+            f'{SETTINGS}\n[tool_alias]\ncodex = "github:openai/codex"\n\n[tools]\ncodex = "1.0.0"\nnode = "22.0.0"\n',
+            encoding="utf-8")
+        data = self.root / "mise-data"
+        links = data / "shims"
+        links.mkdir(parents=True)
+        _ = write_executable(data / "installs" / "codex" / "1.0.0" / "bin" / "codex",
+                             '#!/bin/sh\nexec node "${0%/*}/codex.js" "$@"\n')
+        _ = write_executable(data / "installs" / "node" / "22.0.0" / "bin" / "node",
+                             '#!/bin/sh\nscript="${1##*/}"\nshift\n'
+                             'echo "node 22.0.0 script=$script args=$* project_env=${PROJECT_ENV-unset}"\n')
+        for tool in ("codex", "node"):
+            (links / tool).symlink_to(self.mise)
+        for caller in ({"CI": "true"}, {"MISE_YES": "1"}):
+            project = self.root / f"project-{next(iter(caller))}"
+            project.mkdir()
+            _ = (project / "mise.toml").write_text(f'[env]\nPROJECT_ENV = "{project}"\n', encoding="utf-8")
+            env = {**self.env, "MISE_DATA_DIR": str(data), **caller,
+                   "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"}
+            for where, cwd in (("outside", self.root), ("project", project)):
+                with self.subTest(caller=caller, where=where):
+                    self.assert_mise_refuses(project, links, env, "codex")
+                    result = self.launch([str(SHIMS / "codex"), "--version"], cwd=cwd, env=env)
+                    self.assertEqual((result.returncode, result.stdout),
+                                     (0, "node 22.0.0 script=codex.js args=--version project_env=unset\n"),
+                                     result.stderr)
+                    self.assert_mise_refuses(project, links, env, "codex")

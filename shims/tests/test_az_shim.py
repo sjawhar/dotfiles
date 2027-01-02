@@ -317,11 +317,11 @@ class AzShimNonInteractiveSsh(unittest.TestCase):
 
 
 class AzShimInAProjectMiseDoesNotTrust(BoundedTestCase):
-    """On 2026-12-24 an agent's az on a Google VM stopped at the sign-in with `az login --service-principal
-    --federated-token as agent-azure (...) failed: mise ERROR ... mise.toml are not trusted`: the az the shim took from
-    PATH was mise's own shim, which reads the mise.toml of the directory it runs in. This class holds the agent's
-    sign-in; test_shims_in_an_untrusted_project.py holds a person's call, the call with no pinned install and the mise
-    the shim asks, for shims/az, shims/secrets and shims/pulumi.
+    """On 2026-12-24 an agent's az on a Google VM stopped at the sign-in as the Azure service principal, with `mise
+    ERROR ... mise.toml are not trusted`: the az the shim took from PATH was mise's own shim, which reads the mise.toml
+    of the directory it runs in. This class holds the agent's sign-in; test_shims_in_an_untrusted_project.py holds a
+    person's call, the call with no pinned install and the mise the shim asks, for shims/az, shims/secrets and
+    shims/pulumi.
 
     Technique: this machine's mise, a mise data dir whose shims/az links to it and whose pipx:azure-cli install is
     FEDERATED_STUB, and a HOME whose ~/.config/mise/config.toml, mise's default global configuration, pins that install

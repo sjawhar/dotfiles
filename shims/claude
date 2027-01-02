@@ -67,6 +67,13 @@ is_mise_shim() {
     [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
 }
 
+mise_pin() {
+    # A trusted project's pin of $1 first, then the global one. Under CI or MISE_YES, mise 2026.8.12 trusts and records
+    # the caller's mise.toml to answer, paranoid or not, so the project lookup runs with both off.
+    CI=false MISE_YES=0 MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which "$1" < /dev/null 2> /dev/null \
+        || MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / "$1" < /dev/null 2> /dev/null
+}
+
 IFS=':' read -ra dirs <<< "${PATH:-}"
 for i in "${!dirs[@]}"; do
     if [[ "${dirs[i]}/$name" -ef "${BASH_SOURCE[0]}" ]]; then
@@ -90,13 +97,15 @@ for dir in ${dirs[@]+"${dirs[@]}"}; do
 done
 if [[ -z "$real" ]]; then
     mise_paths
-    # A trusted project's pin first, then the global one. Under CI or MISE_YES, mise 2026.8.12 trusts and records the
-    # caller's mise.toml to answer, paranoid or not, so the project lookup runs with both off.
-    real="$(CI=false MISE_YES=0 MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which "$name" < /dev/null 2> /dev/null)" \
-        || real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / "$name" < /dev/null 2> /dev/null)" || {
+    real="$(mise_pin "$name")" || {
         echo "$name: ${BASH_SOURCE[0]}: no $name $where other than a wrapper, and $_mise_bin, given $_mise_config and the data dir $_mise_data, has none" >&2
         exit 127
     }
+    # An npm install's launcher runs the node on PATH. mise's own shim there refuses the caller's mise.toml, or, under CI
+    # or MISE_YES, mise 2026.8.12 trusts and records it. So the pinned node, found the same way, goes ahead of it.
+    if node="$(mise_pin node)"; then
+        PATH="${node%/*}:$PATH"
+    fi
 fi
 
 spend_src="${BASH_SOURCE[0]}"
